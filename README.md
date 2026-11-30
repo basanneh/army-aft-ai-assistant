@@ -23,7 +23,7 @@ Currently configured in [backend/pyproject.toml](backend/pyproject.toml):
 | Package & environment manager | [uv](https://docs.astral.sh/uv/) (build backend: `uv_build`) |
 | Web framework | FastAPI, served with Uvicorn |
 | Data validation | Pydantic v2 |
-| PDF processing | PyMuPDF |
+| PDF processing | PyMuPDF (`pymupdf>=2.2,<2.3`), including its bundled PyMuPDF4LLM Markdown and layout engine |
 | Testing | Pytest, pytest-cov |
 | Linting & formatting | Ruff |
 | Notebooks | Jupyter, ipykernel |
@@ -106,6 +106,13 @@ uv run backend
 
 Commit both `pyproject.toml` and `uv.lock` whenever dependencies change.
 
+**Why `pymupdf` is pinned to `>=2.2,<2.3`:** in PyMuPDF 2.x, the `pymupdf4llm`
+module that the extractor imports ships inside the `pymupdf` distribution. The
+separate `pymupdf4llm` package on PyPI is now an empty, deprecated shim, so it is
+not listed as a dependency. The extractor's Markdown, heading levels, and layout
+offsets can change between minor releases, so upgrading past 2.2 is a deliberate
+step. Re-run the integration tests against a real publication when you upgrade.
+
 ## Running Tests
 
 Pytest is configured in `pyproject.toml` to discover `test_*.py` files under
@@ -126,24 +133,66 @@ the `AFT_SAMPLE_PDF` environment variable points to a local PDF:
 AFT_SAMPLE_PDF="../data/raw/ATP 7-22.02.pdf" uv run pytest -m integration
 ```
 
-The generic integration test works with any PDF. It checks only that every page
-is extracted, in order, and numbered from 1, and it assumes no page count. A
-second test verifies the page count of known publications, such as 264 pages for
-`ATP 7-22.02.pdf`. It runs only when `AFT_SAMPLE_PDF` names one of them and is
-skipped for any other PDF.
+Integration tests are also marked `slow`. They extract the whole document once
+(about 2.5 minutes for ATP 7-22.02). `uv run pytest -m "not slow"` gives a quick
+run.
+
+- **Generic tests** work with any PDF and assume no page count. They check page
+  order and numbering, Markdown offsets on every page, and metadata/provenance.
+- **Publication-specific tests** run only when `AFT_SAMPLE_PDF` names a
+  publication listed in `KNOWN_PUBLICATIONS` (for example, 264 pages and blank page
+  263 for `ATP 7-22.02.pdf`). They are skipped for any other PDF. They compare the
+  Markdown with native PyMuPDF text of the same page, which serves as a
+  *comparison baseline* rather than ground truth. The comparisons cover word recall,
+  numeric values, exercise instruction order, headings and captions, and table row
+  and column associations.
 
 ## PDF Extraction
 
-`backend.ingestion` extracts raw text from every page of a PDF using
-[PyMuPDF](https://pymupdf.readthedocs.io/). It preserves physical page numbers
-(starting at 1) and page order, so later pipeline stages can cite source pages.
-Text is returned exactly as extracted. It is not cleaned or chunked.
+`backend.ingestion` converts every page of a PDF to Markdown with
+[PyMuPDF4LLM](https://pymupdf.readthedocs.io/en/latest/pymupdf4llm/)
+(`pymupdf4llm.to_markdown(page_chunks=True)`). The output keeps physical page
+numbers (starting at 1) and page order, so later pipeline stages can cite source
+pages. For each page it also returns:
 
-**Scanned pages:** extraction reads the PDF's text layer and does not perform OCR.
-A scanned page with no text layer (just an image of the page) returns no
-extractable text. Its `text` is empty or whitespace-only, it is reported as blank
-in the logs and in `blank_page_numbers`, and it stays in the output under its page
+- **`page_boxes`:** layout regions with a bounding box, a predicted class (for
+  example `section-header`, `text`, `list-item`, `table`, `caption`,
+  `page-header`, `page-footer`, `picture`), and `pos`, the `[start, end)` offsets
+  of that region in the page's `markdown`. The boxes tile the Markdown end to end.
+  Classes come from a layout model, so treat them as **predictions**, not facts.
+  For example, ATP 7-22.02's Contents pages are classified as tables.
+- **`toc_items`:** the entries of the PDF's embedded outline that point to that
+  page. Some PDFs, ATP 7-22.02 among them, have no embedded outline.
+
+The Markdown is stored exactly as generated and never modified, so the `pos`
+offsets stay valid. It is not cleaned or chunked. Running headers and footers
+stay in the Markdown; their boxes identify them for later cleaning.
+
+**Whole-document extraction:** PyMuPDF4LLM assigns heading levels by comparing
+the pages it processes together. The same heading can come out as `#` when a page
+is extracted on its own and as `###` in a full run. Pages are therefore always
+extracted in one call per document, and re-extracting a single page is not
+equivalent.
+
+**Speed:** the layout model takes roughly 0.5 seconds per page (about 2.5 minutes
+for ATP 7-22.02, compared with about 2 seconds for plain-text extraction). This
+is acceptable because ingestion runs offline.
+
+**OCR is disabled.** PyMuPDF4LLM enables OCR by default whenever an OCR engine
+such as Tesseract is installed, which would make results depend on the machine.
+The extractor passes `use_ocr=False`, so it reads only the PDF's text layer. A
+scanned page with no text layer returns empty Markdown, is reported as blank in
+the logs and in `blank_page_numbers`, and stays in the output under its page
 number.
+
+**Known source artifacts (ATP 7-22.02):**
+
+- Pages 261 and 264 use fonts with no Unicode mapping, so their text comes out as
+  U+FFFD replacement characters (`�`). Native PyMuPDF text is equally unreadable
+  there.
+- On 14 other pages, bullets drawn with a symbol-font glyph appear as `- �`.
+
+Both are left as-is for a later cleaning story.
 
 Source PDFs belong in `data/raw/` and outputs in `data/processed/`. Both
 directories, and all `*.pdf` files, are git-ignored so publications and generated
@@ -173,28 +222,60 @@ print(result.total_pages)          # 264
 print(result.pages[0].page_number) # 1
 print(result.blank_page_numbers)   # pages with no extractable text, e.g. [263]
 
+page = result.pages[75]            # physical page 76
+for box in page.page_boxes:
+    print(box.category, page.box_text(box)[:40])
+
 save_extraction_json(result, "../data/processed/atp-7-22-02.json")
 ```
 
-`extract_pdf` returns an immutable `ExtractionResult` (`filename`, `total_pages`,
-`pages`). Each page is a `PageText` (`page_number`, `text`, `is_blank`).
+`extract_pdf` returns an immutable `ExtractionResult`:
+
+- `filename`, `total_pages`, `extractor` (`ExtractorInfo`), and `metadata` (a
+  read-only mapping of the embedded PDF metadata);
+- `pages`, a tuple of `PageText` objects. Each has `page_number`, `markdown`,
+  `toc_items` (`TocItem`), `page_boxes` (`LayoutBox`), `is_blank`, and
+  `box_text(box)`.
 
 ### JSON output
 
-UTF-8, with non-ASCII characters written as-is:
+UTF-8, with non-ASCII characters written as-is. This is schema version `2.0`:
 
 ```json
 {
+  "schema_version": "2.0",
   "filename": "ATP 7-22.02.pdf",
   "total_pages": 264,
+  "extractor": { "name": "pymupdf4llm", "version": "2.2", "ocr_enabled": false },
+  "metadata": { "format": "PDF 1.6", "title": "...", "author": "...", "creationDate": "..." },
   "pages": [
-    { "page_number": 1, "text": "Extracted page content" }
+    {
+      "page_number": 76,
+      "markdown": "**Chapter 5** \n\n#### **4. SWIMMER** \n\n...",
+      "toc_items": [ { "level": 1, "title": "...", "page_number": 76 } ],
+      "page_boxes": [
+        { "index": 0, "class": "page-header", "bbox": [72.0, 37.0, 119.0, 46.0], "pos": [0, 16] }
+      ]
+    }
   ]
 }
 ```
 
-`filename` is the file name only, never the full local path. Blank pages are kept
-with their raw (whitespace-only) text so page numbering never shifts.
+- `filename` is the file name only, never the full local path.
+- `extractor` records which engine produced the content, and how. It is kept
+  separate from `metadata`, which holds only the PDF's own embedded fields and
+  appears once per document, not per page.
+- `bbox` is `[x0, y0, x1, y1]` in PDF points, with the origin at the top-left of
+  the page.
+- `pos` indexes into that page's `markdown` string:
+  `markdown[pos[0]:pos[1]]` is the box's content.
+- Blank pages are kept, with `"markdown": ""` and no boxes, so page numbering
+  never shifts.
+
+> **Breaking change from the first version (no `schema_version`).** The page
+> field `text` (plain text) was renamed to `markdown` and now holds Markdown.
+> `schema_version`, `extractor`, `metadata`, `toc_items`, and `page_boxes` were
+> added. Old files are not migrated; regenerate them with the CLI.
 
 ### Errors
 
@@ -203,11 +284,17 @@ All errors derive from `PDFExtractionError`:
 | Exception | Raised when |
 | --- | --- |
 | `PDFNotFoundError` (also a `FileNotFoundError`) | The path does not exist or is not a file |
-| `PDFExtractionError` | The file exists but cannot be read (for example, permission denied) |
-| `InvalidPDFError` | The file is corrupted, empty, not a PDF, password-protected, or a page fails to extract |
+| `InvalidPDFError` | The input is not a usable PDF: corrupted, empty, not a PDF, or password-protected |
+| `PDFExtractionError` | The file cannot be read (for example, permission denied), the extraction engine failed, or it returned unexpected output |
 
-If any page fails, the whole document fails. A partial result would break
-page-accurate citations.
+A valid PDF whose extraction fails raises `PDFExtractionError`, not
+`InvalidPDFError`. The original exception is chained as `__cause__` and its
+traceback is logged.
+
+The extractor's output is checked before it is accepted. There must be one chunk
+per physical page, in order, and every box's offsets must lie within its page's
+Markdown. Any violation raises `PDFExtractionError`. A partial or misnumbered
+result would break page-accurate citations, so it is never returned.
 
 **Automatic repair:** PyMuPDF (through MuPDF) silently repairs some damaged PDFs
 when opening them. For example, it rebuilds a broken cross-reference table. Such a
@@ -215,6 +302,41 @@ file opens and extracts without raising an error, so `InvalidPDFError` is raised
 only for damage MuPDF cannot repair. Repaired files are not currently flagged. If
 a publication's output looks wrong, open it in PyMuPDF and check
 `doc.is_repaired`.
+
+## Licensing
+
+This is not legal advice. Get qualified advice before any public deployment.
+
+The project's own code is under the [MIT License](LICENSE). The relevant
+dependencies are:
+
+| Dependency | License |
+| --- | --- |
+| `pymupdf`, which also contains PyMuPDF4LLM, the layout engine, and its ONNX models | **AGPL-3.0**, or a commercial license from Artifex |
+| `onnxruntime`, `tabulate`, `pyyaml` | MIT |
+| `numpy`, `networkx`, `psutil` | BSD-family |
+
+What this means:
+
+- **MIT code with an AGPL dependency.** The project's own files can stay
+  MIT-licensed, because MIT is compatible with the AGPL. But a combined
+  application that ships or runs PyMuPDF has to meet the AGPL's terms. Artifex's
+  stated position is that applications using PyMuPDF must be AGPL-licensed unless
+  a commercial license is bought.
+- **Network use.** AGPL §13 requires offering the corresponding source code to
+  users who interact with the software over a network. If the deployed application
+  includes PyMuPDF, the exact deployed version's source must be available.
+- **Already applied before this change.** AFT-003 already depended on PyMuPDF, so
+  adopting PyMuPDF4LLM does not change the license situation.
+- **The publication.** ATP 7-22.02 is marked "Approved for public release;
+  distribution is unlimited". Publications and generated data are still kept out
+  of Git.
+
+**Future architectural consideration (not implemented):** ingestion runs offline.
+Separating it from the public API runtime, with PyMuPDF only in an ingestion
+dependency group or container, would keep AGPL code out of the deployed web
+service. Today `pymupdf` is a runtime dependency of the same `backend` package
+that will serve the API.
 
 ## Linting and Formatting
 
