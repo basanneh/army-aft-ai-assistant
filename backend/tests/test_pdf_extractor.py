@@ -355,6 +355,13 @@ def test_failed_save_leaves_no_partial_file(
 # ---------------------------------------------------------------------------
 
 
+# Page counts verified for specific publications. Used only by the
+# publication-specific test below. The extractor itself assumes no page count.
+KNOWN_PUBLICATION_PAGE_COUNTS = {
+    "ATP 7-22.02.pdf": 264,
+}
+
+
 @pytest.mark.integration
 def test_real_publication_extracts_every_page() -> None:
     sample = os.environ.get("AFT_SAMPLE_PDF")
@@ -368,3 +375,19 @@ def test_real_publication_extracts_every_page() -> None:
     assert [p.page_number for p in result.pages] == list(
         range(1, result.total_pages + 1)
     )
+
+
+@pytest.mark.integration
+def test_known_publication_has_expected_page_count() -> None:
+    sample = os.environ.get("AFT_SAMPLE_PDF")
+    if not sample or not Path(sample).is_file():
+        pytest.skip("Set AFT_SAMPLE_PDF to a local PDF path to run this test.")
+    expected = KNOWN_PUBLICATION_PAGE_COUNTS.get(Path(sample).name)
+    if expected is None:
+        pytest.skip(f"No known page count for {Path(sample).name}.")
+
+    result = extract_pdf(sample)
+
+    assert result.total_pages == expected
+    assert len(result.pages) == expected
+    assert result.pages[-1].page_number == expected
