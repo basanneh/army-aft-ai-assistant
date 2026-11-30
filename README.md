@@ -65,15 +65,18 @@ The `frontend/` directory is reserved for a future client and contains no code y
 All backend commands are run from the `backend/` directory.
 
 ```bash
-git clone <repository-url>
+git clone https://github.com/basanneh/army-aft-ai-assistant.git
 cd army-aft-ai-assistant/backend
 
 # Create .venv and install all dependencies (including the dev group) from uv.lock
-uv sync
+uv sync --locked
 ```
 
-`uv sync` reads `.python-version`, installs Python 3.12 if needed, creates
-`backend/.venv`, and installs exactly the versions pinned in `uv.lock`.
+`uv sync --locked` reads `.python-version`, installs Python 3.12 if needed,
+creates `backend/.venv`, and installs exactly the versions pinned in `uv.lock`.
+`--locked` makes the command fail instead of silently updating `uv.lock` if the
+lockfile is out of date with `pyproject.toml`. That keeps every environment
+reproducible.
 
 Use `uv run <command>` to run commands inside the environment without activating
 it. If you prefer to activate it:
@@ -123,13 +126,24 @@ the `AFT_SAMPLE_PDF` environment variable points to a local PDF:
 AFT_SAMPLE_PDF="../data/raw/ATP 7-22.02.pdf" uv run pytest -m integration
 ```
 
+The generic integration test works with any PDF. It checks only that every page
+is extracted, in order, and numbered from 1, and it assumes no page count. A
+second test verifies the page count of known publications, such as 264 pages for
+`ATP 7-22.02.pdf`. It runs only when `AFT_SAMPLE_PDF` names one of them and is
+skipped for any other PDF.
+
 ## PDF Extraction
 
 `backend.ingestion` extracts raw text from every page of a PDF using
 [PyMuPDF](https://pymupdf.readthedocs.io/). It preserves physical page numbers
 (starting at 1) and page order, so later pipeline stages can cite source pages.
-Text is returned exactly as extracted. It is not cleaned, chunked, or OCR'd, so
-scanned pages come back blank.
+Text is returned exactly as extracted. It is not cleaned or chunked.
+
+**Scanned pages:** extraction reads the PDF's text layer and does not perform OCR.
+A scanned page with no text layer (just an image of the page) returns no
+extractable text. Its `text` is empty or whitespace-only, it is reported as blank
+in the logs and in `blank_page_numbers`, and it stays in the output under its page
+number.
 
 Source PDFs belong in `data/raw/` and outputs in `data/processed/`. Both
 directories, and all `*.pdf` files, are git-ignored so publications and generated
@@ -194,6 +208,13 @@ All errors derive from `PDFExtractionError`:
 
 If any page fails, the whole document fails. A partial result would break
 page-accurate citations.
+
+**Automatic repair:** PyMuPDF (through MuPDF) silently repairs some damaged PDFs
+when opening them. For example, it rebuilds a broken cross-reference table. Such a
+file opens and extracts without raising an error, so `InvalidPDFError` is raised
+only for damage MuPDF cannot repair. Repaired files are not currently flagged. If
+a publication's output looks wrong, open it in PyMuPDF and check
+`doc.is_repaired`.
 
 ## Linting and Formatting
 
