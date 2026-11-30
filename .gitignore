@@ -228,3 +228,11 @@ __marimo__/
 CLAUDE.local.md
 CLAUDE.md
 .claude/
+
+# Source documents and generated data (never committed)
+*.pdf
+data/raw/*
+data/processed/*
+!data/raw/.gitkeep
+!data/processed/.gitkeep
+notebooks/*.pdf.txt

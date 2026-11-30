@@ -9,9 +9,9 @@ and Holistic Health and Fitness (H2F) assistant.
 
 ## Project Status
 
-Early development. The repository currently contains the project skeleton and a
-configured Python backend environment. Application features are not yet
-implemented.
+Early development. The repository contains the project skeleton, a configured
+Python backend environment, and a PDF text extraction service (the first stage of
+document ingestion). Other application features are not yet implemented.
 
 ## Technology Stack
 
@@ -44,9 +44,14 @@ The `frontend/` directory is reserved for a future client and contains no code y
 .
 ├── backend/                # Python backend (uv project)
 │   ├── src/backend/        # Application package
+│   │   └── ingestion/      # Document ingestion (PDF text extraction)
+│   ├── tests/              # Pytest suite (synthetic PDF fixtures in conftest.py)
 │   ├── pyproject.toml      # Dependencies and tool configuration (Ruff, Pytest, Coverage)
 │   ├── uv.lock             # Locked dependency versions
 │   └── .python-version     # Python version pin (3.12)
+├── data/                   # Local data, git-ignored except .gitkeep files
+│   ├── raw/                # Source PDFs (place publications here)
+│   └── processed/          # Generated outputs such as extraction JSON
 ├── frontend/               # Reserved for the frontend (empty)
 ├── notebooks/              # Jupyter notebooks for experiments
 ├── docs/                   # Project documentation
@@ -111,8 +116,84 @@ uv run pytest -m "not slow"        # Skip slow tests
 uv run pytest --cov                # Run with a coverage report
 ```
 
-> The `tests/` directory does not exist yet. Until tests are added, `pytest`
-> reports that no tests were collected and exits with a non-zero code.
+Tests marked `integration` run against a real publication and are skipped unless
+the `AFT_SAMPLE_PDF` environment variable points to a local PDF:
+
+```bash
+AFT_SAMPLE_PDF="../data/raw/ATP 7-22.02.pdf" uv run pytest -m integration
+```
+
+## PDF Extraction
+
+`backend.ingestion` extracts raw text from every page of a PDF using
+[PyMuPDF](https://pymupdf.readthedocs.io/). It preserves physical page numbers
+(starting at 1) and page order, so later pipeline stages can cite source pages.
+Text is returned exactly as extracted. It is not cleaned, chunked, or OCR'd, so
+scanned pages come back blank.
+
+Source PDFs belong in `data/raw/` and outputs in `data/processed/`. Both
+directories, and all `*.pdf` files, are git-ignored so publications and generated
+data are never committed.
+
+### Command line
+
+From `backend/`:
+
+```bash
+uv run python -m backend.ingestion "../data/raw/ATP 7-22.02.pdf" \
+    --output ../data/processed/atp-7-22-02.json
+```
+
+The command logs progress and any pages without extractable text. It exits with
+`0` on success. It exits with `1` (after logging one error line) if the PDF is
+missing, unreadable, or invalid, or if the output file cannot be written. Output
+is written atomically, so a failed run never leaves a truncated JSON file.
+
+### Python API
+
+```python
+from backend.ingestion import extract_pdf, save_extraction_json
+
+result = extract_pdf("../data/raw/ATP 7-22.02.pdf")
+print(result.total_pages)          # 264
+print(result.pages[0].page_number) # 1
+print(result.blank_page_numbers)   # pages with no extractable text, e.g. [263]
+
+save_extraction_json(result, "../data/processed/atp-7-22-02.json")
+```
+
+`extract_pdf` returns an immutable `ExtractionResult` (`filename`, `total_pages`,
+`pages`). Each page is a `PageText` (`page_number`, `text`, `is_blank`).
+
+### JSON output
+
+UTF-8, with non-ASCII characters written as-is:
+
+```json
+{
+  "filename": "ATP 7-22.02.pdf",
+  "total_pages": 264,
+  "pages": [
+    { "page_number": 1, "text": "Extracted page content" }
+  ]
+}
+```
+
+`filename` is the file name only, never the full local path. Blank pages are kept
+with their raw (whitespace-only) text so page numbering never shifts.
+
+### Errors
+
+All errors derive from `PDFExtractionError`:
+
+| Exception | Raised when |
+| --- | --- |
+| `PDFNotFoundError` (also a `FileNotFoundError`) | The path does not exist or is not a file |
+| `PDFExtractionError` | The file exists but cannot be read (for example, permission denied) |
+| `InvalidPDFError` | The file is corrupted, empty, not a PDF, password-protected, or a page fails to extract |
+
+If any page fails, the whole document fails. A partial result would break
+page-accurate citations.
 
 ## Linting and Formatting
 
