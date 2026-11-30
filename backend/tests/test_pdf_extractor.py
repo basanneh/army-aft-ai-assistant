@@ -1,81 +1,94 @@
-"""Tests for backend.ingestion.pdf_extractor."""
+"""Unit tests for backend.ingestion.pdf_extractor (synthetic PDFs only).
+
+Real-publication tests live in ``test_pdf_extractor_integration.py``.
+"""
 
 import json
 import logging
 import os
 from pathlib import Path
+from typing import Any
 
 import pymupdf
+import pymupdf4llm
 import pytest
+from conftest import SYNTHETIC_METADATA, UNICODE_SAMPLE
 
 from backend.ingestion import (
+    SCHEMA_VERSION,
     ExtractionResult,
     InvalidPDFError,
     PageText,
     PDFExtractionError,
     PDFNotFoundError,
+    TocItem,
     extract_pdf,
     save_extraction_json,
 )
 from backend.ingestion.__main__ import main
 
-UNICODE_SAMPLE = "Café – “quoted” ±5° naïve Ελληνικά 中文"
+LOGGER = "backend.ingestion.pdf_extractor"
+
+
+def _fake_chunks(page_count: int) -> list[dict[str, Any]]:
+    """Minimal, contract-valid PyMuPDF4LLM page_chunks output."""
+    return [
+        {
+            "metadata": {"page_number": number},
+            "toc_items": [],
+            "page_boxes": [
+                {"index": 0, "class": "text", "bbox": (0, 0, 10, 10), "pos": (0, 6)}
+            ],
+            "text": f"Page {number}",
+        }
+        for number in range(1, page_count + 1)
+    ]
 
 
 # ---------------------------------------------------------------------------
-# Successful extraction
+# Pages: count, order, numbering, content
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.unit
-def test_extracts_text_from_single_page_pdf(make_pdf) -> None:
-    pdf = make_pdf(["Hello AFT"], filename="single.pdf")
-
-    result = extract_pdf(pdf)
+def test_extracts_every_page_in_order(synthetic_result: ExtractionResult) -> None:
+    result = synthetic_result
 
     assert isinstance(result, ExtractionResult)
-    assert result.filename == "single.pdf"
-    assert result.total_pages == 1
-    assert len(result.pages) == 1
-    assert "Hello AFT" in result.pages[0].text
+    assert result.filename == "synthetic.pdf"
+    assert result.total_pages == 3
+    assert len(result.pages) == 3
+    assert "Chapter One" in result.pages[0].markdown
+    assert result.pages[1].markdown == ""
+    assert "Alpha step" in result.pages[2].markdown
+
+
+@pytest.mark.unit
+def test_page_numbers_are_one_based_and_sequential(
+    synthetic_result: ExtractionResult,
+) -> None:
+    assert [p.page_number for p in synthetic_result.pages] == [1, 2, 3]
+
+
+@pytest.mark.unit
+def test_content_order_within_page_is_preserved(
+    synthetic_result: ExtractionResult,
+) -> None:
+    markdown = synthetic_result.pages[2].markdown
+
+    assert markdown.index("Alpha step") < markdown.index("Beta step")
 
 
 @pytest.mark.unit
 def test_accepts_string_path(make_pdf) -> None:
-    pdf = make_pdf(["Hello"])
-
-    result = extract_pdf(str(pdf))
+    result = extract_pdf(str(make_pdf(["Hello"])))
 
     assert result.total_pages == 1
 
 
 @pytest.mark.unit
-def test_multiple_pages_preserve_order(make_pdf) -> None:
-    pdf = make_pdf(["Page A", "Page B", "Page C"])
-
-    result = extract_pdf(pdf)
-
-    assert result.total_pages == 3
-    assert [p.text.strip() for p in result.pages] == ["Page A", "Page B", "Page C"]
-
-
-@pytest.mark.unit
-def test_page_numbers_are_one_based_and_sequential(make_pdf) -> None:
-    pdf = make_pdf([f"Page {i}" for i in range(5)])
-
-    result = extract_pdf(pdf)
-
-    assert result.pages[0].page_number == 1
-    assert [p.page_number for p in result.pages] == [1, 2, 3, 4, 5]
-
-
-@pytest.mark.unit
-def test_unicode_text_is_preserved(make_pdf) -> None:
-    pdf = make_pdf([UNICODE_SAMPLE])
-
-    result = extract_pdf(pdf)
-
-    assert result.pages[0].text.strip() == UNICODE_SAMPLE
+def test_unicode_text_is_preserved(synthetic_result: ExtractionResult) -> None:
+    assert UNICODE_SAMPLE in synthetic_result.pages[0].markdown
 
 
 # ---------------------------------------------------------------------------
@@ -87,36 +100,184 @@ def test_unicode_text_is_preserved(make_pdf) -> None:
 def test_blank_page_is_kept_and_reported(make_pdf, caplog) -> None:
     pdf = make_pdf(["First", None, "Third"])
 
-    with caplog.at_level(logging.WARNING, logger="backend.ingestion.pdf_extractor"):
+    with caplog.at_level(logging.WARNING, logger=LOGGER):
         result = extract_pdf(pdf)
 
-    assert result.total_pages == 3
+    blank = result.pages[1]
     assert [p.page_number for p in result.pages] == [1, 2, 3]
-    assert result.pages[1].is_blank
+    assert blank.is_blank
+    assert blank.markdown == ""
+    assert blank.page_boxes == ()
     assert not result.pages[0].is_blank
     assert result.blank_page_numbers == [2]
     assert any("no extractable text" in r.message for r in caplog.records)
 
 
 @pytest.mark.unit
-def test_whitespace_only_text_counts_as_blank() -> None:
-    # Mirrors the real ATP 7-22.02 page 263, which yields only spaces/newlines.
-    assert PageText(page_number=1, text=" \n \n").is_blank
-    assert PageText(page_number=1, text="").is_blank
-    assert not PageText(page_number=1, text=" x ").is_blank
+def test_whitespace_only_markdown_counts_as_blank() -> None:
+    assert PageText(page_number=1, markdown=" \n \n").is_blank
+    assert PageText(page_number=1, markdown="").is_blank
+    assert not PageText(page_number=1, markdown=" x ").is_blank
 
 
 # ---------------------------------------------------------------------------
-# Error handling
+# Metadata, TOC, provenance
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.unit
+def test_embedded_metadata_is_preserved(synthetic_result: ExtractionResult) -> None:
+    metadata = synthetic_result.metadata
+
+    assert metadata["title"] == SYNTHETIC_METADATA["title"]
+    assert metadata["author"] == SYNTHETIC_METADATA["author"]
+    assert "format" in metadata
+
+
+@pytest.mark.unit
+def test_metadata_excludes_local_file_path(
+    synthetic_result: ExtractionResult,
+) -> None:
+    # PyMuPDF4LLM's per-page metadata includes the absolute path; ours must not.
+    assert "file_path" not in synthetic_result.metadata
+    assert str(Path.home()) not in json.dumps(synthetic_result.to_dict())
+
+
+@pytest.mark.unit
+def test_metadata_is_read_only(synthetic_result: ExtractionResult) -> None:
+    with pytest.raises(TypeError):
+        synthetic_result.metadata["title"] = "changed"  # type: ignore[index]
+
+
+@pytest.mark.unit
+def test_toc_items_are_attached_to_their_target_pages(
+    synthetic_result: ExtractionResult,
+) -> None:
+    pages = synthetic_result.pages
+
+    assert pages[0].toc_items == (TocItem(level=1, title="Chapter One", page_number=1),)
+    assert pages[1].toc_items == ()
+    assert pages[2].toc_items == (TocItem(level=2, title="Steps", page_number=3),)
+
+
+@pytest.mark.unit
+def test_extractor_provenance_is_recorded(synthetic_result: ExtractionResult) -> None:
+    extractor = synthetic_result.extractor
+
+    assert extractor.name == "pymupdf4llm"
+    assert extractor.version == pymupdf4llm.__version__
+    assert extractor.ocr_enabled is False
+
+
+# ---------------------------------------------------------------------------
+# Layout boxes and Markdown offsets
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.unit
+def test_box_offsets_are_valid_and_tile_the_markdown(
+    synthetic_result: ExtractionResult,
+) -> None:
+    for page in synthetic_result.pages:
+        boxes = page.page_boxes
+        if not boxes:
+            assert page.is_blank
+            continue
+        assert [b.index for b in boxes] == list(range(len(boxes)))
+        assert boxes[0].start == 0
+        assert boxes[-1].end == len(page.markdown)
+        for box, following in zip(boxes, boxes[1:], strict=False):
+            assert 0 <= box.start <= box.end <= len(page.markdown)
+            assert box.end == following.start  # ordered, contiguous, no overlap
+
+
+@pytest.mark.unit
+def test_box_text_returns_the_covered_markdown(
+    synthetic_result: ExtractionResult,
+) -> None:
+    page = synthetic_result.pages[0]
+
+    for box in page.page_boxes:
+        assert page.box_text(box) == page.markdown[box.start : box.end]
+    assert any("Chapter One" in page.box_text(box) for box in page.page_boxes)
+    assert "".join(page.box_text(b) for b in page.page_boxes) == page.markdown
+
+
+@pytest.mark.unit
+def test_boxes_have_bbox_and_predicted_class(
+    synthetic_result: ExtractionResult,
+) -> None:
+    for page in synthetic_result.pages:
+        for box in page.page_boxes:
+            assert isinstance(box.category, str) and box.category
+            x0, y0, x1, y1 = box.bbox
+            assert x0 <= x1 and y0 <= y1
+
+
+# ---------------------------------------------------------------------------
+# Single extraction pass and extractor options
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.unit
+def test_to_markdown_is_called_once_with_expected_options(
+    make_pdf, monkeypatch
+) -> None:
+    pdf = make_pdf(["One", "Two"])
+    calls: list[dict[str, Any]] = []
+    real_to_markdown = pymupdf4llm.to_markdown
+
+    def spy(*args, **kwargs):
+        calls.append(kwargs)
+        return real_to_markdown(*args, **kwargs)
+
+    monkeypatch.setattr(pymupdf4llm, "to_markdown", spy)
+
+    extract_pdf(pdf)
+
+    assert len(calls) == 1
+    # PyMuPDF4LLM silently ignores unknown keyword arguments, so pin them.
+    assert calls[0] == {
+        "page_chunks": True,
+        "use_ocr": False,
+        "show_progress": False,
+        "header": True,
+        "footer": True,
+        "write_images": False,
+        "embed_images": False,
+    }
+
+
+@pytest.mark.unit
+def test_no_redundant_native_text_extraction(make_pdf, monkeypatch) -> None:
+    # With the extractor replaced by a fake, any native get_text() call can only
+    # come from our own code. (PyMuPDF4LLM's internals are not asserted on.)
+    pdf = make_pdf(["One", "Two"])
+    monkeypatch.setattr(pymupdf4llm, "to_markdown", lambda doc, **_: _fake_chunks(2))
+    get_text_calls = []
+    real_get_text = pymupdf.Page.get_text
+
+    def get_text_spy(self, *args, **kwargs):
+        get_text_calls.append(args)
+        return real_get_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(pymupdf.Page, "get_text", get_text_spy)
+
+    result = extract_pdf(pdf)
+
+    assert get_text_calls == []
+    assert [p.markdown for p in result.pages] == ["Page 1", "Page 2"]
+
+
+# ---------------------------------------------------------------------------
+# Error handling: invalid input -> InvalidPDFError
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.unit
 def test_missing_file_raises_not_found(tmp_path: Path) -> None:
-    missing = tmp_path / "does-not-exist.pdf"
-
     with pytest.raises(PDFNotFoundError) as exc_info:
-        extract_pdf(missing)
+        extract_pdf(tmp_path / "does-not-exist.pdf")
 
     # Callers can also catch it as the built-in exception or our base class.
     assert isinstance(exc_info.value, FileNotFoundError)
@@ -190,47 +351,6 @@ def test_file_removed_before_open_raises_not_found(make_pdf, monkeypatch) -> Non
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize(
-    "error",
-    [
-        RuntimeError("simulated pymupdf failure"),
-        # Low-level MuPDF errors derive from Exception, not RuntimeError.
-        pymupdf.mupdf.FzErrorFormat("simulated damaged content stream"),
-    ],
-    ids=["runtime-error", "fz-error-format"],
-)
-def test_page_text_failure_fails_whole_document(
-    make_pdf, monkeypatch, error: Exception
-) -> None:
-    pdf = make_pdf(["Page 1", "Page 2"])
-
-    def broken_get_text(self, *args, **kwargs):
-        raise error
-
-    monkeypatch.setattr(pymupdf.Page, "get_text", broken_get_text)
-
-    with pytest.raises(InvalidPDFError, match="page 1") as exc_info:
-        extract_pdf(pdf)
-    assert exc_info.value.__cause__ is error
-
-
-@pytest.mark.unit
-def test_page_load_failure_fails_whole_document(make_pdf, monkeypatch) -> None:
-    pdf = make_pdf(["Page 1", "Page 2"])
-    real_load_page = pymupdf.Document.load_page
-
-    def broken_load_page(self, index, *args, **kwargs):
-        if index == 1:  # simulate a broken page tree at the second page
-            raise pymupdf.mupdf.FzErrorFormat("simulated broken page object")
-        return real_load_page(self, index, *args, **kwargs)
-
-    monkeypatch.setattr(pymupdf.Document, "load_page", broken_load_page)
-
-    with pytest.raises(InvalidPDFError, match="page 2"):
-        extract_pdf(pdf)
-
-
-@pytest.mark.unit
 @pytest.mark.skipif(
     not hasattr(os, "geteuid") or os.geteuid() == 0,
     reason="Needs POSIX permissions and a non-root user.",
@@ -249,7 +369,7 @@ def test_unreadable_file_is_not_reported_as_corrupted(make_pdf) -> None:
 @pytest.mark.unit
 def test_failures_are_logged(tmp_path: Path, caplog) -> None:
     with (
-        caplog.at_level(logging.ERROR, logger="backend.ingestion.pdf_extractor"),
+        caplog.at_level(logging.ERROR, logger=LOGGER),
         pytest.raises(PDFNotFoundError),
     ):
         extract_pdf(tmp_path / "missing.pdf")
@@ -258,37 +378,175 @@ def test_failures_are_logged(tmp_path: Path, caplog) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Error handling: engine failure / unexpected output -> PDFExtractionError
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.unit
+def test_engine_failure_raises_extraction_error(make_pdf, monkeypatch, caplog) -> None:
+    pdf = make_pdf(["Page 1"])
+    failure = RuntimeError("simulated layout model failure")
+
+    def broken_to_markdown(*args, **kwargs):
+        raise failure
+
+    monkeypatch.setattr(pymupdf4llm, "to_markdown", broken_to_markdown)
+
+    with (
+        caplog.at_level(logging.ERROR, logger=LOGGER),
+        pytest.raises(PDFExtractionError, match="engine failed") as exc_info,
+    ):
+        extract_pdf(pdf)
+
+    # A valid PDF whose extraction failed is not an "invalid PDF".
+    assert not isinstance(exc_info.value, InvalidPDFError)
+    assert exc_info.value.__cause__ is failure
+    errors = [r for r in caplog.records if r.levelno == logging.ERROR]
+    assert errors and errors[0].exc_info is not None  # traceback is logged
+
+
+def _wrong_count(chunks: list[dict[str, Any]]) -> Any:
+    return chunks[:1]
+
+
+def _wrong_page_number(chunks: list[dict[str, Any]]) -> Any:
+    chunks[1]["metadata"]["page_number"] = 5
+    return chunks
+
+
+def _swapped_order(chunks: list[dict[str, Any]]) -> Any:
+    return [chunks[1], chunks[0]]
+
+
+def _offset_out_of_range(chunks: list[dict[str, Any]]) -> Any:
+    chunks[0]["page_boxes"][0]["pos"] = (0, 999)
+    return chunks
+
+
+def _missing_key(chunks: list[dict[str, Any]]) -> Any:
+    del chunks[0]["page_boxes"]
+    return chunks
+
+
+def _text_not_a_string(chunks: list[dict[str, Any]]) -> Any:
+    chunks[0]["text"] = None
+    return chunks
+
+
+def _not_a_list(chunks: list[dict[str, Any]]) -> Any:
+    return "# whole document as one string"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "corrupt",
+    [
+        _wrong_count,
+        _wrong_page_number,
+        _swapped_order,
+        _offset_out_of_range,
+        _missing_key,
+        _text_not_a_string,
+        _not_a_list,
+    ],
+    ids=lambda f: f.__name__.lstrip("_"),
+)
+def test_unexpected_extractor_output_raises_extraction_error(
+    make_pdf, monkeypatch, corrupt
+) -> None:
+    pdf = make_pdf(["One", "Two"])
+    monkeypatch.setattr(
+        pymupdf4llm, "to_markdown", lambda doc, **_: corrupt(_fake_chunks(2))
+    )
+
+    with pytest.raises(PDFExtractionError, match="Unexpected extractor output") as e:
+        extract_pdf(pdf)
+
+    assert not isinstance(e.value, InvalidPDFError)
+    assert e.value.__cause__ is not None
+
+
+# ---------------------------------------------------------------------------
 # JSON export
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.unit
-def test_save_json_matches_expected_structure(make_pdf, tmp_path: Path) -> None:
-    result = extract_pdf(make_pdf(["One", None], filename="doc.pdf"))
+def test_save_json_matches_expected_structure(
+    synthetic_result: ExtractionResult, tmp_path: Path
+) -> None:
     output = tmp_path / "nested" / "dir" / "doc.json"
 
-    written = save_extraction_json(result, output)
+    written = save_extraction_json(synthetic_result, output)
 
     assert written == output
     data = json.loads(output.read_text(encoding="utf-8"))
-    assert set(data) == {"filename", "total_pages", "pages"}
-    assert data["filename"] == "doc.pdf"
-    assert data["total_pages"] == 2
-    assert all(set(page) == {"page_number", "text"} for page in data["pages"])
-    assert [page["page_number"] for page in data["pages"]] == [1, 2]
-    assert data == result.to_dict()
+    assert data == synthetic_result.to_dict()
+    assert set(data) == {
+        "schema_version",
+        "filename",
+        "total_pages",
+        "extractor",
+        "metadata",
+        "pages",
+    }
+    assert data["schema_version"] == SCHEMA_VERSION == "2.0"
+    assert data["total_pages"] == 3
+    assert set(data["extractor"]) == {"name", "version", "ocr_enabled"}
+    assert data["metadata"]["title"] == SYNTHETIC_METADATA["title"]
+    assert [page["page_number"] for page in data["pages"]] == [1, 2, 3]
+    for page in data["pages"]:
+        # Breaking change from schema 1: "text" was renamed to "markdown".
+        assert set(page) == {"page_number", "markdown", "toc_items", "page_boxes"}
 
 
 @pytest.mark.unit
-def test_save_json_preserves_unicode(make_pdf, tmp_path: Path) -> None:
-    result = extract_pdf(make_pdf([UNICODE_SAMPLE]))
-    output = tmp_path / "unicode.json"
+def test_layout_boxes_and_toc_serialize_to_json(
+    synthetic_result: ExtractionResult, tmp_path: Path
+) -> None:
+    output = save_extraction_json(synthetic_result, tmp_path / "doc.json")
 
-    save_extraction_json(result, output)
+    page = json.loads(output.read_text(encoding="utf-8"))["pages"][0]
+
+    assert page["toc_items"] == [{"level": 1, "title": "Chapter One", "page_number": 1}]
+    assert page["page_boxes"]
+    for box in page["page_boxes"]:
+        assert set(box) == {"index", "class", "bbox", "pos"}
+        assert len(box["bbox"]) == 4
+        assert all(isinstance(v, float) for v in box["bbox"])
+        start, end = box["pos"]
+        assert isinstance(start, int) and isinstance(end, int)
+        assert page["markdown"][start:end]  # offsets still index the JSON text
+
+
+@pytest.mark.unit
+def test_save_json_preserves_unicode(
+    synthetic_result: ExtractionResult, tmp_path: Path
+) -> None:
+    output = save_extraction_json(synthetic_result, tmp_path / "unicode.json")
 
     raw = output.read_text(encoding="utf-8")
     assert "Café" in raw  # stored as real characters, not é escapes
-    assert json.loads(raw)["pages"][0]["text"].strip() == UNICODE_SAMPLE
+    assert UNICODE_SAMPLE in json.loads(raw)["pages"][0]["markdown"]
+
+
+@pytest.mark.unit
+def test_failed_save_leaves_no_partial_file(
+    synthetic_result: ExtractionResult, tmp_path: Path, monkeypatch
+) -> None:
+    output = tmp_path / "out.json"
+    output.write_text("previous good content", encoding="utf-8")
+
+    def failing_replace(self, target):
+        raise OSError("simulated disk failure")
+
+    monkeypatch.setattr(Path, "replace", failing_replace)
+
+    with pytest.raises(OSError):
+        save_extraction_json(synthetic_result, output)
+
+    assert output.read_text(encoding="utf-8") == "previous good content"
+    assert list(tmp_path.glob(".*.tmp")) == []
 
 
 # ---------------------------------------------------------------------------
@@ -304,7 +562,9 @@ def test_cli_writes_json_and_returns_zero(make_pdf, tmp_path: Path) -> None:
     exit_code = main([str(pdf), "--output", str(output)])
 
     assert exit_code == 0
-    assert json.loads(output.read_text(encoding="utf-8"))["total_pages"] == 1
+    data = json.loads(output.read_text(encoding="utf-8"))
+    assert data["total_pages"] == 1
+    assert "CLI page" in data["pages"][0]["markdown"]
 
 
 @pytest.mark.unit
@@ -331,63 +591,14 @@ def test_cli_returns_one_when_output_unwritable(make_pdf, tmp_path: Path) -> Non
 
 
 @pytest.mark.unit
-def test_failed_save_leaves_no_partial_file(
+def test_cli_returns_one_on_engine_failure(
     make_pdf, tmp_path: Path, monkeypatch
 ) -> None:
-    result = extract_pdf(make_pdf(["Page"]))
-    output = tmp_path / "out.json"
-    output.write_text("previous good content", encoding="utf-8")
+    pdf = make_pdf(["Page"])
 
-    def failing_replace(self, target):
-        raise OSError("simulated disk failure")
+    def broken(*args, **kwargs):
+        raise RuntimeError("simulated")
 
-    monkeypatch.setattr(Path, "replace", failing_replace)
+    monkeypatch.setattr(pymupdf4llm, "to_markdown", broken)
 
-    with pytest.raises(OSError):
-        save_extraction_json(result, output)
-
-    assert output.read_text(encoding="utf-8") == "previous good content"
-    assert list(tmp_path.glob(".*.tmp")) == []
-
-
-# ---------------------------------------------------------------------------
-# Integration: real publication (opt-in via environment variable)
-# ---------------------------------------------------------------------------
-
-
-# Page counts verified for specific publications. Used only by the
-# publication-specific test below. The extractor itself assumes no page count.
-KNOWN_PUBLICATION_PAGE_COUNTS = {
-    "ATP 7-22.02.pdf": 264,
-}
-
-
-@pytest.mark.integration
-def test_real_publication_extracts_every_page() -> None:
-    sample = os.environ.get("AFT_SAMPLE_PDF")
-    if not sample or not Path(sample).is_file():
-        pytest.skip("Set AFT_SAMPLE_PDF to a local PDF path to run this test.")
-
-    result = extract_pdf(sample)
-
-    assert result.total_pages > 0
-    assert len(result.pages) == result.total_pages
-    assert [p.page_number for p in result.pages] == list(
-        range(1, result.total_pages + 1)
-    )
-
-
-@pytest.mark.integration
-def test_known_publication_has_expected_page_count() -> None:
-    sample = os.environ.get("AFT_SAMPLE_PDF")
-    if not sample or not Path(sample).is_file():
-        pytest.skip("Set AFT_SAMPLE_PDF to a local PDF path to run this test.")
-    expected = KNOWN_PUBLICATION_PAGE_COUNTS.get(Path(sample).name)
-    if expected is None:
-        pytest.skip(f"No known page count for {Path(sample).name}.")
-
-    result = extract_pdf(sample)
-
-    assert result.total_pages == expected
-    assert len(result.pages) == expected
-    assert result.pages[-1].page_number == expected
+    assert main([str(pdf), "--output", str(tmp_path / "out.json")]) == 1
