@@ -13,7 +13,6 @@ predictions, so no test asserts a specific class; only structural invariants
 and text content are asserted.
 """
 
-import os
 import re
 from collections import Counter
 from pathlib import Path
@@ -21,7 +20,7 @@ from pathlib import Path
 import pymupdf
 import pytest
 
-from backend.ingestion import ExtractionResult, PageText, extract_pdf
+from backend.ingestion import ExtractionResult, PageText
 
 pytestmark = [pytest.mark.integration, pytest.mark.slow]
 
@@ -44,16 +43,9 @@ _ON_COUNT = re.compile(r"On count (\d+)")
 
 
 @pytest.fixture(scope="module")
-def sample_pdf() -> Path:
-    sample = os.environ.get("AFT_SAMPLE_PDF")
-    if not sample or not Path(sample).is_file():
-        pytest.skip("Set AFT_SAMPLE_PDF to a local PDF path to run this test.")
-    return Path(sample)
-
-
-@pytest.fixture(scope="module")
-def result(sample_pdf: Path) -> ExtractionResult:
-    return extract_pdf(sample_pdf)
+def result(sample_extraction: ExtractionResult) -> ExtractionResult:
+    # One shared, session-scoped extraction (see conftest.py).
+    return sample_extraction
 
 
 @pytest.fixture(scope="module")

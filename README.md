@@ -10,8 +10,9 @@ and Holistic Health and Fitness (H2F) assistant.
 ## Project Status
 
 Early development. The repository contains the project skeleton, a configured
-Python backend environment, and a PDF text extraction service (the first stage of
-document ingestion). Other application features are not yet implemented.
+Python backend environment, a PDF extraction service, and metadata enrichment
+(the first stages of document ingestion). Other application features are not yet
+implemented.
 
 ## Technology Stack
 
@@ -302,6 +303,230 @@ file opens and extracts without raising an error, so `InvalidPDFError` is raised
 only for damage MuPDF cannot repair. Repaired files are not currently flagged. If
 a publication's output looks wrong, open it in PyMuPDF and check
 `doc.is_repaired`.
+
+## Metadata Enrichment
+
+`backend.ingestion.metadata` enriches an existing extraction with document-level
+and page-level metadata for retrieval, filtering, chunking, and citations. It
+reads the extraction JSON and never re-extracts the PDF. It never modifies the
+extracted Markdown or layout boxes, and it writes a **separate** file, so the
+expensive extraction stays a reusable checkpoint. Enriching ATP 7-22.02 takes
+about 0.3 seconds.
+
+Enrichment does not clean or chunk content; those belong to the next story.
+
+### Usage
+
+From `backend/`:
+
+```bash
+# Enrich an existing extraction (no re-extraction)
+uv run python -m backend.ingestion enrich ../data/processed/atp-7-22-02.json \
+    --pdf "../data/raw/ATP 7-22.02.pdf" \
+    -o ../data/processed/atp-7-22-02.enriched.json
+
+# Extract and enrich in one run (also writes <output stem>.enriched.json)
+uv run python -m backend.ingestion "../data/raw/ATP 7-22.02.pdf" \
+    -o ../data/processed/atp-7-22-02.json --enrich
+
+# Optional on either command, recorded with provenance "override"
+    --source-url "https://example.mil/publication.pdf" \
+    --override publication_date="1 October 2020"
+```
+
+```python
+from backend.ingestion import enrich, load_extraction_json, save_enriched_json
+
+result = load_extraction_json("../data/processed/atp-7-22-02.json")
+enriched = enrich(result, "../data/raw/ATP 7-22.02.pdf")
+print(enriched.document.publication_number)  # ATP 7-22.02
+print(enriched.pages[75].printed_page.label)  # 5-12  (physical page 76)
+print(enriched.pages[75].chapter.title)       # Conditioning Drills
+save_enriched_json(enriched, "../data/processed/atp-7-22-02.enriched.json",
+                   protected=["../data/processed/atp-7-22-02.json"])
+```
+
+- `--pdf` is optional. Without it, no fingerprint is computed.
+- Exit code `1` means invalid input or a failed write: unreadable or invalid JSON,
+  an unsupported schema, a PDF whose page count differs, an invalid override, or an
+  output path that would overwrite an input.
+- Missing metadata never fails a run. It produces `null` values and warnings.
+
+### Where values come from
+
+Metadata is extracted **deterministically** from classified layout boxes and
+patterns. No LLM is involved. Layout classes are model predictions, so box order
+is never assumed, and evidence is matched by class and pattern.
+
+| Field | Source (first that applies) |
+| --- | --- |
+| Publication number | The value most common in page headers and footers (for example `ATP 7-22.02`). Otherwise, the front-matter headers or title. Body text is ignored, so "supersedes FM 7-22" is not mistaken for it. |
+| Publication type / name | Type code from the number (`ATP`). The name from a title-page box that *starts* with it ("Army Techniques Publication No. 7-22.02"), accepted only if it agrees with the type code. Otherwise, a static map of well-known codes (provenance `code-map`); a contradicting printed name produces a warning. |
+| Title | The cover's `title` box, kept in its printed case. Otherwise, the longest upper-case section header on page 1, with a warning. |
+| Publication date | The exact date after "Washington, DC" in a title-page box that starts with "Headquarters". Dates quoted in body text are ignored. Otherwise, a date in the footers of at least 50% of the labelled pages, counted once per page. Otherwise, the cover's month and year. Precision is kept: `"2020-10"` if only the month is printed, never an invented day. If an exact date disagrees with the cover month, the month is used with a warning. |
+| Publisher | "HEADQUARTERS, DEPARTMENT OF THE ARMY" (or Navy, Air Force), as printed. |
+| Source URL | Only from `--source-url` or an override. The publisher's website printed in the publication is not this document's URL. |
+
+**Precedence:** explicit override > printed evidence > derived value (code map,
+filename) > `null`.
+
+The PDF's **embedded metadata is never used for official fields**. ATP 7-22.02's
+embedded title is a file name, and its creation date is 2021-05-07, not the
+2020-10-01 publication date. The embedded metadata stays unchanged in the
+top-level `metadata` block.
+
+Every resolved field records its provenance: a source, the physical page, and the
+exact raw text. Conflicts and fallbacks are logged and listed in
+`document.warnings`.
+
+### Printed pages and chapters
+
+- **Printed page label:** the page's footer, or its header if the footer has
+  none, must contain exactly one box that *fully* matches a page-label pattern:
+  - roman (`xiii`);
+  - chapter (`5-12`);
+  - appendix (`A-2`);
+  - named (`Glossary-1`, `Source Notes-1`);
+  - arabic (`17`).
+
+  Pages with no label, such as the cover and "This page intentionally left blank"
+  pages, get `null`, because nothing is inferred. Labels that go backwards produce
+  a warning but are never corrected.
+- **Chapter:** an `N-M` label puts the page in chapter N. The title comes from
+  chapter N's opening page, which has a "Chapter N" heading followed by the title
+  heading.
+  - **Opening page:** only an opening on a page that is itself labelled `N-*`
+    counts. "Chapter N" lines elsewhere, such as in the Contents, are ignored with
+    a warning.
+  - **Title check:** the title is cross-checked against the chapter's running
+    headers. A running header counts as title evidence only if the same text
+    appears on at least two of the chapter's pages and on most of the pages that
+    have such a header. Headers that change from page to page (section names) do
+    not count.
+  - **If they conflict:** the title is left unresolved (`null`) with a warning
+    rather than guessed. A running header naming a different chapter is also a
+    warning.
+  - Front matter, appendix, back-matter and unlabelled pages get `chapter: null`.
+  - **Fallback:** a document with no `N-M` labels at all gets chapters by heading
+    sequence. A chapter runs from its "Chapter N" heading to the next one. These
+    are marked `"method": "heading-sequence", "inferred": true`. Headings on
+    roman, appendix or back-matter pages are ignored. This fallback has only been
+    tested on synthetic data.
+- Each label records `source` and `box_index`, and each chapter records `method`,
+  `inferred` and `title_page_number`, so a citation can be traced back to its
+  evidence.
+
+### Identifiers and fingerprint
+
+| Field | Example | Meaning |
+| --- | --- | --- |
+| `document_id` | `atp-7-22-02` | Logical publication identity, shared by all editions. If no number is found, it falls back to the filename, with a warning. |
+| `edition_id` | `atp-7-22-02@2020-10-01` | A specific edition, which changes when a new edition is published. Falls back to `@sha256:<12 hex>`, then to `@unknown`. |
+| `source_fingerprint.sha256` | 64 hex characters | SHA-256 of the PDF bytes, streamed with `hashlib.file_digest`. Changes if any byte changes. |
+
+**The fingerprint is not proof of source identity.** AFT-003 extractions do not
+record a fingerprint, so a supplied PDF is hashed but reported as
+`"verified": false`.
+
+| `basis` | Meaning |
+| --- | --- |
+| `supplied-pdf` | `enrich --pdf` |
+| `same-run` | `--enrich`. The PDF is hashed before extraction and again afterwards, and the run fails if it changed in between. This is an **integrity check within one run, not verification**, so it stays `"verified": false`. |
+| `extraction-record` | `"verified": true` only when the hash matches a fingerprint recorded at extraction time. This is supported by the API (`recorded_sha256`, normalized and validated as 64 hex characters) but not yet produced by the extractor. |
+
+The page-count check (an error on mismatch) and the filename check (a warning) catch
+obvious mix-ups only.
+
+### Overrides
+
+`--override FIELD=VALUE` (repeatable) and the Python `overrides` argument accept
+`title`, `publisher`, `publication_number`, `publication_type_name`,
+`publication_date` and `source_url`. They are validated before any work starts.
+
+- Unknown or repeated fields, empty values, unparseable numbers or dates, and
+  non-`http(s)` URLs are rejected.
+- **Derived fields cannot be overridden.** `publication_type`, `document_id`,
+  `edition_id`, the fingerprint, `filename` and `total_pages` are rejected; the error
+  message names the field to override instead.
+- Dependent fields are recomputed from overrides. For example, overriding
+  `publication_number` updates the type, the type name, `document_id` and
+  `edition_id`.
+- A `publication_type_name` that contradicts the type code is rejected.
+- If an override replaces different printed evidence, a warning records the
+  difference.
+
+### Enriched JSON (schema 2.1)
+
+Schema 2.1 is schema 2.0 **plus** a top-level `document` block, and
+`printed_page` and `chapter` on every page. Every 2.0 key keeps its path and
+value.
+
+```json
+{
+  "schema_version": "2.1",
+  "filename": "ATP 7-22.02.pdf", "total_pages": 264, "extractor": {"...": "..."},
+  "metadata": {"title": "ATP 7-22x02_Searchable_WEB_FINAL.pdf", "...": "embedded, unchanged"},
+  "document": {
+    "document_id": "atp-7-22-02",
+    "edition_id": "atp-7-22-02@2020-10-01",
+    "filename": "ATP 7-22.02.pdf",
+    "total_pages": 264,
+    "source_fingerprint": {"sha256": "aed731b7…", "verified": false, "basis": "supplied-pdf"},
+    "source_url": null,
+    "title": "HOLISTIC HEALTH AND FITNESS DRILLS AND EXERCISES",
+    "publication_number": "ATP 7-22.02",
+    "publication_type": "ATP",
+    "publication_type_name": "Army Techniques Publication",
+    "publication_date": {"value": "2020-10-01", "precision": "day"},
+    "publisher": "HEADQUARTERS, DEPARTMENT OF THE ARMY",
+    "provenance": {
+      "publication_date": {"source": "title-page-block", "page_number": 3,
+                           "raw": "Headquarters Department of the Army Washington, DC, (1 October 2020)"}
+    },
+    "warnings": ["source_fingerprint: computed from the supplied PDF but NOT verified (...)"]
+  },
+  "pages": [
+    {
+      "page_number": 76, "markdown": "…unchanged…", "toc_items": [], "page_boxes": ["…unchanged…"],
+      "printed_page": {"label": "5-12", "kind": "chapter", "prefix": "5", "number": 12,
+                       "source": "page-footer", "box_index": 23},
+      "chapter": {"number": 5, "title": "Conditioning Drills", "method": "printed-label",
+                  "inferred": false, "title_page_number": 65}
+    }
+  ]
+}
+```
+
+### Compatibility
+
+| Scenario | Supported |
+| --- | --- |
+| Enriching v2.0 extraction files written by `save_extraction_json` | Yes |
+| `load_extraction_json` / `ExtractionResult.from_dict` reading 2.0 or 2.1 (enrichment keys ignored) | Yes |
+| Consumers that read only the 2.0 keys and ignore unknown ones | Yes. Removing the 2.1 keys gives back the 2.0 document exactly. |
+| Consumers that require `schema_version == "2.0"` | **No.** The version changes on purpose so readers can tell the files apart. |
+| Consumers that reject unknown properties (strict JSON Schema) | **No** |
+| Files from before schema 2.0 (`text` instead of `markdown`) | **No.** Regenerate them with the extractor. |
+| Unknown future versions (for example 2.2 or 3.0) | **No.** Rejected with an error. |
+
+**Inputs are protected.** The output path is checked before anything is written.
+It must not be the input extraction JSON or the source PDF, whether reached by the
+same path, a `..` path, a symlink, or a hard link.
+
+### Limitations
+
+- The rules are tuned to the Army publication layout seen so far (ATP 7-22.02).
+  Other layouts may produce `null` values and warnings rather than wrong values.
+  A second sample publication, ideally one with appendices, is the next validation
+  target.
+- Layout misclassification can hide evidence. For example, a footer classified as
+  text loses that page's label.
+- Not modelled: change notices (C1, C2), "Part" divisions, appendix titles, and
+  section names for named back matter beyond the label prefix.
+- Neither the embedded outline (`toc_items`) nor the visible Contents is parsed.
+  For ATP 7-22.02 the Contents agrees with the chapter openings. That was checked
+  manually during planning, not in code.
+- The source fingerprint is unverified until the extractor records one.
 
 ## Licensing
 

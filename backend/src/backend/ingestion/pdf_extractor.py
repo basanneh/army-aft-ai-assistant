@@ -28,7 +28,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any
+from typing import Any, Self
 
 import pymupdf
 import pymupdf4llm
@@ -37,6 +37,14 @@ logger = logging.getLogger(__name__)
 
 SCHEMA_VERSION = "2.0"
 """Version of the JSON export format. 2.0: Markdown, layout boxes, metadata."""
+
+ENRICHED_SCHEMA_VERSION = "2.1"
+"""Version of enriched output (``backend.ingestion.metadata``): schema 2.0 plus
+``document``, and ``printed_page`` and ``chapter`` on every page. Defined here,
+once, because the loader below must accept it."""
+
+READABLE_SCHEMA_VERSIONS = frozenset({SCHEMA_VERSION, ENRICHED_SCHEMA_VERSION})
+"""Versions ``ExtractionResult.from_dict`` accepts. Enrichment keys are ignored."""
 
 EXTRACTOR_NAME = "pymupdf4llm"
 
@@ -135,6 +143,57 @@ class ExtractionResult:
         """Page numbers of pages without extractable text."""
         return [page.page_number for page in self.pages if page.is_blank]
 
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> Self:
+        """Rebuild an extraction result from its JSON form (schema 2.0 or 2.1).
+
+        Validates the same invariants as extraction: pages in order, numbered
+        from 1, and every box's offsets inside its page's Markdown. Enrichment
+        keys added by schema 2.1 are ignored.
+
+        Raises:
+            InvalidExtractionFileError: The data is not a valid, supported
+                extraction (wrong or missing version, missing keys, bad offsets).
+        """
+        try:
+            version = data.get("schema_version")
+            if version is None:
+                raise ValueError(
+                    "no schema_version: this looks like an extraction from before "
+                    "schema 2.0; regenerate it with the current extractor"
+                )
+            if version not in READABLE_SCHEMA_VERSIONS:
+                supported = ", ".join(sorted(READABLE_SCHEMA_VERSIONS))
+                raise ValueError(
+                    f"unsupported schema_version {version!r} (supported: {supported})"
+                )
+            pages = tuple(
+                _page_from_dict(page, expected_number=index + 1)
+                for index, page in enumerate(data["pages"])
+            )
+            total_pages = _require_int(data["total_pages"], "total_pages")
+            if total_pages != len(pages):
+                raise ValueError(
+                    f"total_pages is {total_pages} but {len(pages)} pages present"
+                )
+            extractor = data["extractor"]
+            return cls(
+                filename=data["filename"],
+                total_pages=total_pages,
+                extractor=ExtractorInfo(
+                    name=extractor["name"],
+                    version=extractor["version"],
+                    ocr_enabled=extractor["ocr_enabled"],
+                ),
+                metadata=MappingProxyType(dict(data["metadata"])),
+                pages=pages,
+            )
+        except (AttributeError, KeyError, TypeError, ValueError, IndexError) as exc:
+            detail = f"missing key {exc}" if isinstance(exc, KeyError) else str(exc)
+            raise InvalidExtractionFileError(
+                f"Invalid extraction data: {detail}"
+            ) from exc
+
     def to_dict(self) -> dict[str, Any]:
         """Return a JSON-serializable dict in the documented export format."""
         return {
@@ -149,6 +208,61 @@ class ExtractionResult:
             "metadata": dict(self.metadata),
             "pages": [_page_to_dict(page) for page in self.pages],
         }
+
+
+def _require_int(value: Any, field: str) -> int:
+    """JSON integers only: ``bool`` is an ``int`` subclass in Python, so reject it."""
+    if type(value) is not int:
+        raise TypeError(f"{field} must be an integer, got {value!r}")
+    return value
+
+
+def _page_from_dict(data: Mapping[str, Any], expected_number: int) -> PageText:
+    page_number = _require_int(data["page_number"], "page_number")
+    if page_number != expected_number:
+        raise ValueError(f"expected page {expected_number}, got page {page_number}")
+    markdown = data["markdown"]
+    if not isinstance(markdown, str):
+        raise TypeError(f"page {page_number}: markdown is {type(markdown).__name__}")
+    return PageText(
+        page_number=page_number,
+        markdown=markdown,
+        toc_items=tuple(
+            TocItem(
+                level=_require_int(item["level"], "toc_items.level"),
+                title=item["title"],
+                page_number=_require_int(item["page_number"], "toc_items.page_number"),
+            )
+            for item in data["toc_items"]
+        ),
+        page_boxes=tuple(
+            _make_box(box, markdown, page_number) for box in data["page_boxes"]
+        ),
+    )
+
+
+def _make_box(raw: Mapping[str, Any], markdown: str, page_number: int) -> LayoutBox:
+    """Build a ``LayoutBox`` from its serialized form, validating its offsets.
+
+    Shared by extraction (PyMuPDF4LLM output) and JSON loading, which use the
+    same ``index``/``class``/``bbox``/``pos`` keys.
+    """
+    start, end = raw["pos"]
+    if not (
+        type(start) is int and type(end) is int and 0 <= start <= end <= len(markdown)
+    ):
+        raise ValueError(
+            f"page {page_number}: box {raw['index']} offsets {list(raw['pos'])} "
+            f"outside Markdown of length {len(markdown)}"
+        )
+    x0, y0, x1, y1 = raw["bbox"]
+    return LayoutBox(
+        index=_require_int(raw["index"], "page_boxes.index"),
+        category=raw["class"],
+        bbox=(float(x0), float(y0), float(x1), float(y1)),
+        start=start,
+        end=end,
+    )
 
 
 def _page_to_dict(page: PageText) -> dict[str, Any]:
@@ -190,6 +304,10 @@ class PDFNotFoundError(PDFExtractionError, FileNotFoundError):
 
 class InvalidPDFError(PDFExtractionError):
     """The input is not a usable PDF (corrupted, empty, non-PDF, or encrypted)."""
+
+
+class InvalidExtractionFileError(ValueError):
+    """An extraction JSON file is malformed or uses an unsupported schema."""
 
 
 # ---------------------------------------------------------------------------
@@ -327,28 +445,7 @@ def _build_page(chunk: Mapping[str, Any], expected_number: int) -> PageText:
     if not isinstance(markdown, str):
         raise TypeError(f"page {page_number}: text is {type(markdown).__name__}")
 
-    boxes = []
-    for raw in chunk["page_boxes"]:
-        start, end = raw["pos"]
-        if not (
-            isinstance(start, int)
-            and isinstance(end, int)
-            and 0 <= start <= end <= len(markdown)
-        ):
-            raise ValueError(
-                f"page {page_number}: box {raw['index']} offsets {raw['pos']} "
-                f"outside Markdown of length {len(markdown)}"
-            )
-        x0, y0, x1, y1 = raw["bbox"]
-        boxes.append(
-            LayoutBox(
-                index=raw["index"],
-                category=raw["class"],
-                bbox=(float(x0), float(y0), float(x1), float(y1)),
-                start=start,
-                end=end,
-            )
-        )
+    boxes = [_make_box(raw, markdown, page_number) for raw in chunk["page_boxes"]]
 
     toc_items = tuple(
         TocItem(level=item[0], title=item[1], page_number=item[2])
@@ -381,17 +478,48 @@ def save_extraction_json(result: ExtractionResult, output_path: str | Path) -> P
     Raises:
         OSError: The output location cannot be created or written.
     """
+    path = write_json_atomic(result.to_dict(), output_path)
+    logger.info("Wrote extraction JSON: %s", path)
+    return path
+
+
+def write_json_atomic(data: Mapping[str, Any], output_path: str | Path) -> Path:
+    """Write ``data`` as UTF-8 JSON (indent 2, non-ASCII as-is), atomically.
+
+    The JSON is written to a temporary sibling file and renamed into place, so
+    a failure never leaves a truncated file at ``output_path``. Parent
+    directories are created if needed.
+
+    Raises:
+        OSError: The output location cannot be created or written.
+    """
     path = Path(output_path)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = path.with_name(f".{path.name}.tmp")
     try:
         tmp_path.write_text(
-            json.dumps(result.to_dict(), ensure_ascii=False, indent=2),
+            json.dumps(data, ensure_ascii=False, indent=2),
             encoding="utf-8",
         )
         tmp_path.replace(path)  # atomic on POSIX and Windows (same filesystem)
     except OSError:
         tmp_path.unlink(missing_ok=True)
         raise
-    logger.info("Wrote extraction JSON: %s", path)
     return path
+
+
+def load_extraction_json(path: str | Path) -> ExtractionResult:
+    """Load an extraction JSON file (schema 2.0 or 2.1).
+
+    Raises:
+        OSError: The file cannot be read.
+        InvalidExtractionFileError: The file is not valid JSON or not a valid,
+            supported extraction.
+    """
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise InvalidExtractionFileError(f"{path} is not valid JSON: {exc}") from exc
+    if not isinstance(data, Mapping):
+        raise InvalidExtractionFileError(f"{path} does not contain a JSON object")
+    return ExtractionResult.from_dict(data)

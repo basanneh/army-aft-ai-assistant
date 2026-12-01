@@ -4,13 +4,16 @@ PDF fixtures are generated synthetically at test time so the test suite never
 depends on (or redistributes) real Army publications.
 """
 
+import os
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
+from types import MappingProxyType
 
 import pymupdf
 import pytest
 
 from backend.ingestion import ExtractionResult, extract_pdf
+from backend.ingestion.pdf_extractor import ExtractorInfo, LayoutBox, PageText
 
 # Type of the factory returned by the ``make_pdf`` fixture.
 PdfFactory = Callable[..., Path]
@@ -83,3 +86,62 @@ def synthetic_result(synthetic_pdf: Path) -> ExtractionResult:
     share this immutable result instead of re-extracting.
     """
     return extract_pdf(synthetic_pdf)
+
+
+def layout_page(page_number: int, *parts: tuple[str, str]) -> PageText:
+    """Build a page whose layout boxes tile its Markdown, one per (class, text).
+
+    For fast metadata tests that don't need a real PDF or the layout model.
+    """
+    markdown, boxes, position = "", [], 0
+    for index, (category, text) in enumerate(parts):
+        boxes.append(
+            LayoutBox(
+                index, category, (0.0, 0.0, 1.0, 1.0), position, position + len(text)
+            )
+        )
+        markdown += text
+        position += len(text)
+    return PageText(page_number=page_number, markdown=markdown, page_boxes=tuple(boxes))
+
+
+def make_extraction(
+    pages: Sequence[PageText],
+    filename: str = "sample.pdf",
+    metadata: Mapping[str, str | None] | None = None,
+) -> ExtractionResult:
+    """Wrap synthetic pages in an ExtractionResult (pages renumbered 1..n)."""
+    numbered = tuple(
+        PageText(
+            page_number=index + 1,
+            markdown=page.markdown,
+            toc_items=page.toc_items,
+            page_boxes=page.page_boxes,
+        )
+        for index, page in enumerate(pages)
+    )
+    return ExtractionResult(
+        filename=filename,
+        total_pages=len(numbered),
+        extractor=ExtractorInfo(name="pymupdf4llm", version="2.2", ocr_enabled=False),
+        metadata=MappingProxyType(dict(metadata or {})),
+        pages=numbered,
+    )
+
+
+@pytest.fixture(scope="session")
+def sample_pdf() -> Path:
+    """A real publication from ``AFT_SAMPLE_PDF``; skips the test if unset."""
+    sample = os.environ.get("AFT_SAMPLE_PDF")
+    if not sample or not Path(sample).is_file():
+        pytest.skip("Set AFT_SAMPLE_PDF to a local PDF path to run this test.")
+    return Path(sample)
+
+
+@pytest.fixture(scope="session")
+def sample_extraction(sample_pdf: Path) -> ExtractionResult:
+    """One extraction of the real publication, shared by all integration tests.
+
+    Extraction takes minutes for a full publication, so it runs once per session.
+    """
+    return extract_pdf(sample_pdf)
