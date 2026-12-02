@@ -6,6 +6,7 @@ Real-publication tests live in ``test_pdf_extractor_integration.py``.
 import json
 import logging
 import os
+import re
 from pathlib import Path
 from typing import Any
 
@@ -17,13 +18,16 @@ from conftest import SYNTHETIC_METADATA, UNICODE_SAMPLE
 from backend.ingestion import (
     SCHEMA_VERSION,
     ExtractionResult,
+    InvalidExtractionFileError,
     InvalidPDFError,
     PageText,
     PDFExtractionError,
     PDFNotFoundError,
     TocItem,
     extract_pdf,
+    load_extraction_json,
     save_extraction_json,
+    write_json_atomic,
 )
 from backend.ingestion.__main__ import main
 
@@ -602,3 +606,155 @@ def test_cli_returns_one_on_engine_failure(
     monkeypatch.setattr(pymupdf4llm, "to_markdown", broken)
 
     assert main([str(pdf), "--output", str(tmp_path / "out.json")]) == 1
+
+
+# ---------------------------------------------------------------------------
+# JSON loading (AFT-004) and shared atomic writer
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.unit
+def test_from_dict_round_trips_to_equal_result(
+    synthetic_result: ExtractionResult,
+) -> None:
+    loaded = ExtractionResult.from_dict(synthetic_result.to_dict())
+
+    assert loaded == synthetic_result
+    assert loaded.to_dict() == synthetic_result.to_dict()
+
+
+@pytest.mark.unit
+def test_load_extraction_json_reads_file_written_by_save(
+    synthetic_result: ExtractionResult, tmp_path: Path
+) -> None:
+    path = save_extraction_json(synthetic_result, tmp_path / "doc.json")
+
+    assert load_extraction_json(path) == synthetic_result
+
+
+@pytest.mark.unit
+def test_save_extraction_json_output_is_unchanged_by_refactor(
+    synthetic_result: ExtractionResult, tmp_path: Path
+) -> None:
+    # Regression: save_extraction_json now delegates to write_json_atomic but
+    # must still write exactly the same bytes as before the refactor.
+    path = save_extraction_json(synthetic_result, tmp_path / "doc.json")
+
+    expected = json.dumps(synthetic_result.to_dict(), ensure_ascii=False, indent=2)
+    assert path.read_text(encoding="utf-8") == expected
+
+
+@pytest.mark.unit
+def test_from_dict_ignores_schema_2_1_enrichment_keys(
+    synthetic_result: ExtractionResult,
+) -> None:
+    data = synthetic_result.to_dict()
+    data["schema_version"] = "2.1"
+    data["document"] = {"document_id": "x"}
+    for page in data["pages"]:
+        page["printed_page"] = None
+        page["chapter"] = None
+
+    assert ExtractionResult.from_dict(data) == synthetic_result
+
+
+def _break_version_missing(d: dict) -> None:
+    del d["schema_version"]
+
+
+def _break_version_future(d: dict) -> None:
+    d["schema_version"] = "3.0"
+
+
+def _break_missing_key(d: dict) -> None:
+    del d["pages"][0]["markdown"]
+
+
+def _break_offsets(d: dict) -> None:
+    d["pages"][0]["page_boxes"][0]["pos"] = [0, 10_000]
+
+
+def _break_markdown_type(d: dict) -> None:
+    d["pages"][0]["markdown"] = None
+
+
+def _break_page_order(d: dict) -> None:
+    d["pages"][0], d["pages"][1] = d["pages"][1], d["pages"][0]
+
+
+def _break_total_pages(d: dict) -> None:
+    d["total_pages"] = 99
+
+
+def _break_bool_page_number(d: dict) -> None:
+    d["pages"][0]["page_number"] = True  # JSON true is not the number 1
+
+
+def _break_bool_total_pages(d: dict) -> None:
+    d["total_pages"] = True
+
+
+def _break_bool_offsets(d: dict) -> None:
+    d["pages"][0]["page_boxes"][0]["pos"] = [False, True]
+
+
+def _break_bool_box_index(d: dict) -> None:
+    d["pages"][0]["page_boxes"][0]["index"] = False
+
+
+def _break_v1_text_field(d: dict) -> None:
+    del d["schema_version"]
+    for page in d["pages"]:
+        page["text"] = page.pop("markdown")
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("corrupt", "message"),
+    [
+        (_break_version_missing, "regenerate"),
+        (_break_version_future, "unsupported schema_version '3.0'"),
+        (_break_missing_key, "missing key 'markdown'"),
+        (_break_offsets, "outside Markdown"),
+        (_break_markdown_type, "markdown is NoneType"),
+        (_break_page_order, "expected page 1"),
+        (_break_total_pages, "total_pages is 99"),
+        (_break_v1_text_field, "regenerate"),
+        (_break_bool_page_number, "page_number must be an integer, got True"),
+        (_break_bool_total_pages, "total_pages must be an integer, got True"),
+        (_break_bool_offsets, "outside Markdown"),
+        (_break_bool_box_index, "page_boxes.index must be an integer, got False"),
+    ],
+    ids=lambda v: v.__name__.removeprefix("_break_") if callable(v) else "",
+)
+def test_from_dict_rejects_invalid_data(
+    synthetic_result: ExtractionResult, corrupt, message: str
+) -> None:
+    data = json.loads(json.dumps(synthetic_result.to_dict()))
+    corrupt(data)
+
+    with pytest.raises(InvalidExtractionFileError, match=re.escape(message)):
+        ExtractionResult.from_dict(data)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "content", ["{not json", "[1, 2, 3]"], ids=["invalid-json", "not-an-object"]
+)
+def test_load_extraction_json_rejects_non_extraction_files(
+    tmp_path: Path, content: str
+) -> None:
+    path = tmp_path / "bad.json"
+    path.write_text(content, encoding="utf-8")
+
+    with pytest.raises(InvalidExtractionFileError):
+        load_extraction_json(path)
+
+
+@pytest.mark.unit
+def test_write_json_atomic_writes_any_mapping(tmp_path: Path) -> None:
+    path = write_json_atomic({"b": "Café", "a": [1, 2]}, tmp_path / "x" / "o.json")
+
+    assert path.read_text(encoding="utf-8") == (
+        '{\n  "b": "Café",\n  "a": [\n    1,\n    2\n  ]\n}'
+    )
