@@ -14,6 +14,7 @@ from backend.ingestion.metadata import (
     SourceFingerprint,
     SourceMismatchError,
     enrich,
+    load_enriched_json,
     save_enriched_json,
 )
 from backend.ingestion.pdf_extractor import (
@@ -32,6 +33,10 @@ from backend.ingestion.pdf_extractor import (
     save_extraction_json,
     write_json_atomic,
 )
+from backend.ingestion.schema import (
+    SchemaValidationError,
+    validate_checkpoint,
+)
 
 __all__ = [
     "ENRICHED_SCHEMA_VERSION",
@@ -47,6 +52,7 @@ __all__ = [
     "SourceFingerprint",
     "SourceMismatchError",
     "enrich",
+    "load_enriched_json",
     "save_enriched_json",
     "SCHEMA_VERSION",
     "ExtractionResult",
@@ -62,4 +68,6 @@ __all__ = [
     "load_extraction_json",
     "save_extraction_json",
     "write_json_atomic",
+    "SchemaValidationError",
+    "validate_checkpoint",
 ]
