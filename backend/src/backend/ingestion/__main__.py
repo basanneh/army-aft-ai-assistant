@@ -36,12 +36,12 @@ from backend.ingestion.metadata import (
     validate_overrides,
 )
 from backend.ingestion.pdf_extractor import (
-    InvalidExtractionFileError,
     PDFExtractionError,
     extract_pdf,
     load_extraction_json,
     save_extraction_json,
 )
+from backend.ingestion.schema import SchemaValidationError
 
 logger = logging.getLogger(__name__)
 
@@ -134,7 +134,7 @@ def _extract_command(argv: Sequence[str]) -> int:
 
     try:
         save_extraction_json(result, args.output)
-    except OSError as exc:
+    except (OSError, SchemaValidationError) as exc:
         logger.error("Cannot write output JSON %s: %s", args.output, exc)
         return 1
 
@@ -151,7 +151,12 @@ def _extract_command(argv: Sequence[str]) -> int:
         save_enriched_json(
             enriched, enriched_path, protected=[args.output, args.pdf_path]
         )
-    except (MetadataOverrideError, SourceMismatchError, ProtectedPathError) as exc:
+    except (
+        MetadataOverrideError,
+        SourceMismatchError,
+        ProtectedPathError,
+        SchemaValidationError,
+    ) as exc:
         logger.error("%s", exc)
         return 1
     except OSError as exc:
@@ -197,7 +202,7 @@ def _enrich_command(argv: Sequence[str]) -> int:
     except (
         ProtectedPathError,
         MetadataOverrideError,
-        InvalidExtractionFileError,
+        SchemaValidationError,  # includes InvalidExtractionFileError (loading)
         SourceMismatchError,
     ) as exc:
         logger.error("%s", exc)

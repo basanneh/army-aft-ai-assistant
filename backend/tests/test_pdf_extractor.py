@@ -24,6 +24,7 @@ from backend.ingestion import (
     PDFExtractionError,
     PDFNotFoundError,
     TocItem,
+    enrich,
     extract_pdf,
     load_extraction_json,
     save_extraction_json,
@@ -437,6 +438,11 @@ def _text_not_a_string(chunks: list[dict[str, Any]]) -> Any:
     return chunks
 
 
+def _box_index_not_int(chunks: list[dict[str, Any]]) -> Any:
+    chunks[0]["page_boxes"][0]["index"] = True
+    return chunks
+
+
 def _not_a_list(chunks: list[dict[str, Any]]) -> Any:
     return "# whole document as one string"
 
@@ -451,6 +457,7 @@ def _not_a_list(chunks: list[dict[str, Any]]) -> Any:
         _offset_out_of_range,
         _missing_key,
         _text_not_a_string,
+        _box_index_not_int,
         _not_a_list,
     ],
     ids=lambda f: f.__name__.lstrip("_"),
@@ -645,17 +652,24 @@ def test_save_extraction_json_output_is_unchanged_by_refactor(
 
 
 @pytest.mark.unit
-def test_from_dict_ignores_schema_2_1_enrichment_keys(
+def test_from_dict_accepts_valid_schema_2_1_and_keeps_extraction(
     synthetic_result: ExtractionResult,
 ) -> None:
-    data = synthetic_result.to_dict()
-    data["schema_version"] = "2.1"
-    data["document"] = {"document_id": "x"}
-    for page in data["pages"]:
-        page["printed_page"] = None
-        page["chapter"] = None
+    # A 2.1 file is validated in full (C1 parity), then its extraction part is
+    # returned; the enrichment keys are not kept by ExtractionResult.
+    data = enrich(synthetic_result).to_dict()
 
     assert ExtractionResult.from_dict(data) == synthetic_result
+
+
+def test_from_dict_rejects_invalid_schema_2_1_enrichment(
+    synthetic_result: ExtractionResult,
+) -> None:
+    data = enrich(synthetic_result).to_dict()
+    data["document"] = {"document_id": "x"}
+
+    with pytest.raises(InvalidExtractionFileError, match="document.edition_id"):
+        ExtractionResult.from_dict(data)
 
 
 def _break_version_missing(d: dict) -> None:
@@ -714,16 +728,19 @@ def _break_v1_text_field(d: dict) -> None:
     [
         (_break_version_missing, "regenerate"),
         (_break_version_future, "unsupported schema_version '3.0'"),
-        (_break_missing_key, "missing key 'markdown'"),
+        (_break_missing_key, "pages[0] (physical page 1).markdown: Field required"),
         (_break_offsets, "outside Markdown"),
-        (_break_markdown_type, "markdown is NoneType"),
+        (_break_markdown_type, "page 1).markdown: Input should be a valid string"),
         (_break_page_order, "expected page 1"),
         (_break_total_pages, "total_pages is 99"),
         (_break_v1_text_field, "regenerate"),
-        (_break_bool_page_number, "page_number must be an integer, got True"),
-        (_break_bool_total_pages, "total_pages must be an integer, got True"),
-        (_break_bool_offsets, "outside Markdown"),
-        (_break_bool_box_index, "page_boxes.index must be an integer, got False"),
+        (
+            _break_bool_page_number,
+            "page 1).page_number: Input should be a valid integer",
+        ),
+        (_break_bool_total_pages, "total_pages: Input should be a valid integer"),
+        (_break_bool_offsets, "page_boxes[0].pos[0]: Input should be a valid integer"),
+        (_break_bool_box_index, "page_boxes[0].index: Input should be a valid integer"),
     ],
     ids=lambda v: v.__name__.removeprefix("_break_") if callable(v) else "",
 )

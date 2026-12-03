@@ -20,6 +20,7 @@ individually would not produce equivalent Markdown.
 The command-line interface lives in ``backend.ingestion.__main__``.
 """
 
+import contextlib
 import json
 import logging
 import os
@@ -33,17 +34,23 @@ from typing import Any, Self
 import pymupdf
 import pymupdf4llm
 
+from backend.ingestion.schema import (
+    ENRICHED_SCHEMA_VERSION as ENRICHED_SCHEMA_VERSION,  # re-exported
+)
+from backend.ingestion.schema import (
+    EXTRACTION_SCHEMA_VERSION,
+    SUPPORTED_SCHEMA_VERSIONS,
+    Checkpoint,
+    InvalidExtractionFileError,
+    validate_checkpoint,
+)
+
 logger = logging.getLogger(__name__)
 
-SCHEMA_VERSION = "2.0"
-"""Version of the JSON export format. 2.0: Markdown, layout boxes, metadata."""
+SCHEMA_VERSION = EXTRACTION_SCHEMA_VERSION
+"""Version of the extraction JSON format (defined once, in ``schema.py``)."""
 
-ENRICHED_SCHEMA_VERSION = "2.1"
-"""Version of enriched output (``backend.ingestion.metadata``): schema 2.0 plus
-``document``, and ``printed_page`` and ``chapter`` on every page. Defined here,
-once, because the loader below must accept it."""
-
-READABLE_SCHEMA_VERSIONS = frozenset({SCHEMA_VERSION, ENRICHED_SCHEMA_VERSION})
+READABLE_SCHEMA_VERSIONS = frozenset(SUPPORTED_SCHEMA_VERSIONS)
 """Versions ``ExtractionResult.from_dict`` accepts. Enrichment keys are ignored."""
 
 EXTRACTOR_NAME = "pymupdf4llm"
@@ -147,52 +154,17 @@ class ExtractionResult:
     def from_dict(cls, data: Mapping[str, Any]) -> Self:
         """Rebuild an extraction result from its JSON form (schema 2.0 or 2.1).
 
-        Validates the same invariants as extraction: pages in order, numbered
-        from 1, and every box's offsets inside its page's Markdown. Enrichment
-        keys added by schema 2.1 are ignored.
+        The data is validated strictly by ``schema.validate_checkpoint`` (the
+        same validation used before writing); enrichment keys of schema 2.1 are
+        validated but not kept.
 
         Raises:
             InvalidExtractionFileError: The data is not a valid, supported
-                extraction (wrong or missing version, missing keys, bad offsets).
+                checkpoint. The message lists the problems found.
         """
-        try:
-            version = data.get("schema_version")
-            if version is None:
-                raise ValueError(
-                    "no schema_version: this looks like an extraction from before "
-                    "schema 2.0; regenerate it with the current extractor"
-                )
-            if version not in READABLE_SCHEMA_VERSIONS:
-                supported = ", ".join(sorted(READABLE_SCHEMA_VERSIONS))
-                raise ValueError(
-                    f"unsupported schema_version {version!r} (supported: {supported})"
-                )
-            pages = tuple(
-                _page_from_dict(page, expected_number=index + 1)
-                for index, page in enumerate(data["pages"])
-            )
-            total_pages = _require_int(data["total_pages"], "total_pages")
-            if total_pages != len(pages):
-                raise ValueError(
-                    f"total_pages is {total_pages} but {len(pages)} pages present"
-                )
-            extractor = data["extractor"]
-            return cls(
-                filename=data["filename"],
-                total_pages=total_pages,
-                extractor=ExtractorInfo(
-                    name=extractor["name"],
-                    version=extractor["version"],
-                    ocr_enabled=extractor["ocr_enabled"],
-                ),
-                metadata=MappingProxyType(dict(data["metadata"])),
-                pages=pages,
-            )
-        except (AttributeError, KeyError, TypeError, ValueError, IndexError) as exc:
-            detail = f"missing key {exc}" if isinstance(exc, KeyError) else str(exc)
-            raise InvalidExtractionFileError(
-                f"Invalid extraction data: {detail}"
-            ) from exc
+        return extraction_from_model(
+            validate_checkpoint(data, error=InvalidExtractionFileError)
+        )
 
     def to_dict(self) -> dict[str, Any]:
         """Return a JSON-serializable dict in the documented export format."""
@@ -210,42 +182,46 @@ class ExtractionResult:
         }
 
 
-def _require_int(value: Any, field: str) -> int:
-    """JSON integers only: ``bool`` is an ``int`` subclass in Python, so reject it."""
-    if type(value) is not int:
-        raise TypeError(f"{field} must be an integer, got {value!r}")
-    return value
-
-
-def _page_from_dict(data: Mapping[str, Any], expected_number: int) -> PageText:
-    page_number = _require_int(data["page_number"], "page_number")
-    if page_number != expected_number:
-        raise ValueError(f"expected page {expected_number}, got page {page_number}")
-    markdown = data["markdown"]
-    if not isinstance(markdown, str):
-        raise TypeError(f"page {page_number}: markdown is {type(markdown).__name__}")
-    return PageText(
-        page_number=page_number,
-        markdown=markdown,
-        toc_items=tuple(
-            TocItem(
-                level=_require_int(item["level"], "toc_items.level"),
-                title=item["title"],
-                page_number=_require_int(item["page_number"], "toc_items.page_number"),
-            )
-            for item in data["toc_items"]
+def extraction_from_model(model: Checkpoint) -> ExtractionResult:
+    """Convert a validated checkpoint model into the internal dataclasses."""
+    return ExtractionResult(
+        filename=model.filename,
+        total_pages=model.total_pages,
+        extractor=ExtractorInfo(
+            name=model.extractor.name,
+            version=model.extractor.version,
+            ocr_enabled=model.extractor.ocr_enabled,
         ),
-        page_boxes=tuple(
-            _make_box(box, markdown, page_number) for box in data["page_boxes"]
+        metadata=MappingProxyType(dict(model.metadata)),
+        pages=tuple(
+            PageText(
+                page_number=page.page_number,
+                markdown=page.markdown,
+                toc_items=tuple(
+                    TocItem(item.level, item.title, item.page_number)
+                    for item in page.toc_items
+                ),
+                page_boxes=tuple(
+                    LayoutBox(
+                        index=box.index,
+                        category=box.class_,
+                        bbox=(box.bbox[0], box.bbox[1], box.bbox[2], box.bbox[3]),
+                        start=box.pos[0],
+                        end=box.pos[1],
+                    )
+                    for box in page.page_boxes
+                ),
+            )
+            for page in model.pages
         ),
     )
 
 
 def _make_box(raw: Mapping[str, Any], markdown: str, page_number: int) -> LayoutBox:
-    """Build a ``LayoutBox`` from its serialized form, validating its offsets.
+    """Build a ``LayoutBox`` from PyMuPDF4LLM output, validating its offsets.
 
-    Shared by extraction (PyMuPDF4LLM output) and JSON loading, which use the
-    same ``index``/``class``/``bbox``/``pos`` keys.
+    Extraction-time contract guard only; checkpoint files are validated by
+    ``schema.validate_checkpoint``.
     """
     start, end = raw["pos"]
     if not (
@@ -255,9 +231,12 @@ def _make_box(raw: Mapping[str, Any], markdown: str, page_number: int) -> Layout
             f"page {page_number}: box {raw['index']} offsets {list(raw['pos'])} "
             f"outside Markdown of length {len(markdown)}"
         )
+    index = raw["index"]
+    if type(index) is not int:
+        raise TypeError(f"page {page_number}: box index {index!r} is not an integer")
     x0, y0, x1, y1 = raw["bbox"]
     return LayoutBox(
-        index=_require_int(raw["index"], "page_boxes.index"),
+        index=index,
         category=raw["class"],
         bbox=(float(x0), float(y0), float(x1), float(y1)),
         start=start,
@@ -304,10 +283,6 @@ class PDFNotFoundError(PDFExtractionError, FileNotFoundError):
 
 class InvalidPDFError(PDFExtractionError):
     """The input is not a usable PDF (corrupted, empty, non-PDF, or encrypted)."""
-
-
-class InvalidExtractionFileError(ValueError):
-    """An extraction JSON file is malformed or uses an unsupported schema."""
 
 
 # ---------------------------------------------------------------------------
@@ -475,10 +450,16 @@ def save_extraction_json(result: ExtractionResult, output_path: str | Path) -> P
     Returns:
         The path the JSON was written to.
 
+    The data is validated with the same rules the loader applies before
+    anything is written, so an invalid result never replaces a valid file.
+
     Raises:
+        SchemaValidationError: The result does not satisfy the schema (a bug).
         OSError: The output location cannot be created or written.
     """
-    path = write_json_atomic(result.to_dict(), output_path)
+    data = result.to_dict()
+    validate_checkpoint(data)
+    path = write_json_atomic(data, output_path)
     logger.info("Wrote extraction JSON: %s", path)
     return path
 
@@ -487,23 +468,30 @@ def write_json_atomic(data: Mapping[str, Any], output_path: str | Path) -> Path:
     """Write ``data`` as UTF-8 JSON (indent 2, non-ASCII as-is), atomically.
 
     The JSON is written to a temporary sibling file and renamed into place, so
-    a failure never leaves a truncated file at ``output_path``. Parent
-    directories are created if needed.
+    a failure never leaves a truncated file at ``output_path``, and the
+    temporary file is removed after any failure. Parent directories are
+    created if needed.
 
     Raises:
         OSError: The output location cannot be created or written.
+        TypeError, ValueError: ``data`` cannot be serialized or encoded as
+            UTF-8 (the original exception is re-raised unchanged).
     """
     path = Path(output_path)
+    # Serialize before touching the filesystem: a serialization error leaves
+    # nothing behind.
+    text = json.dumps(data, ensure_ascii=False, indent=2)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = path.with_name(f".{path.name}.tmp")
     try:
-        tmp_path.write_text(
-            json.dumps(data, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
+        tmp_path.write_text(text, encoding="utf-8")
         tmp_path.replace(path)  # atomic on POSIX and Windows (same filesystem)
-    except OSError:
-        tmp_path.unlink(missing_ok=True)
+    except BaseException:
+        # Any failure (encoding, I/O, interrupt): remove the partial temp
+        # file. The existing checkpoint is untouched because the rename never
+        # happened, and a cleanup failure must not mask the original error.
+        with contextlib.suppress(OSError):
+            tmp_path.unlink(missing_ok=True)
         raise
     return path
 
@@ -516,10 +504,56 @@ def load_extraction_json(path: str | Path) -> ExtractionResult:
         InvalidExtractionFileError: The file is not valid JSON or not a valid,
             supported extraction.
     """
+    return ExtractionResult.from_dict(read_checkpoint_json(path))
+
+
+class _DuplicateKeyError(ValueError):
+    def __init__(self, key: str) -> None:
+        super().__init__(key)
+        self.key = key
+
+
+def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """``json.loads`` hook: a key may appear only once in each JSON object.
+
+    The standard parser silently keeps the last duplicate, so a file could
+    carry two values for one field and other tools might read the other one.
+    """
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise _DuplicateKeyError(key)
+        result[key] = value
+    return result
+
+
+def read_checkpoint_json(path: str | Path) -> Any:
+    """Parse a checkpoint file's JSON (validation happens separately).
+
+    Every parsing failure becomes ``InvalidExtractionFileError`` with the
+    original exception as its cause: invalid UTF-8, malformed JSON, duplicate
+    keys (at any nesting level), integers beyond Python's digit limit, and
+    nesting too deep to parse.
+
+    Raises:
+        OSError: The file cannot be read.
+        InvalidExtractionFileError: The file is not valid, unambiguous JSON.
+    """
+    raw = Path(path).read_bytes()
     try:
-        data = json.loads(Path(path).read_text(encoding="utf-8"))
-    except json.JSONDecodeError as exc:
-        raise InvalidExtractionFileError(f"{path} is not valid JSON: {exc}") from exc
-    if not isinstance(data, Mapping):
-        raise InvalidExtractionFileError(f"{path} does not contain a JSON object")
-    return ExtractionResult.from_dict(data)
+        return json.loads(raw.decode("utf-8"), object_pairs_hook=_reject_duplicate_keys)
+    except _DuplicateKeyError as exc:
+        reason = f"duplicate JSON key {exc.key!r} (each key may appear only once)"
+        raise InvalidExtractionFileError([(str(path), reason)]) from exc
+    except UnicodeDecodeError as exc:
+        raise InvalidExtractionFileError(
+            [(str(path), f"not valid UTF-8: {exc}")]
+        ) from exc
+    except RecursionError as exc:
+        raise InvalidExtractionFileError(
+            [(str(path), "JSON nesting is too deep to parse")]
+        ) from exc
+    except ValueError as exc:  # JSONDecodeError, integer digit limit
+        raise InvalidExtractionFileError(
+            [(str(path), f"not valid JSON: {exc}")]
+        ) from exc

@@ -24,7 +24,6 @@ import time
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
-from datetime import datetime
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Literal
@@ -37,31 +36,42 @@ from backend.ingestion.pdf_extractor import (
     ENRICHED_SCHEMA_VERSION,
     ExtractionResult,
     PageText,
+    extraction_from_model,
+    read_checkpoint_json,
     write_json_atomic,
+)
+from backend.ingestion.publication_patterns import (
+    EXACT_DATE as _EXACT_DATE,
+)
+from backend.ingestion.publication_patterns import (
+    MONTH_YEAR as _MONTH_YEAR,
+)
+from backend.ingestion.publication_patterns import (
+    PUBLICATION_NUMBER as _PUBLICATION_NUMBER,
+)
+from backend.ingestion.publication_patterns import (
+    PUBLICATION_TYPE_NAMES,
+    DatePrecision,
+    PrintedPageKind,
+    parse_date,
+    parse_label,
+    parse_publication_number,
+    slugify_identifier,
+)
+from backend.ingestion.publication_patterns import (
+    roman_to_int as roman_to_int,  # re-exported (public API since AFT-004)
+)
+from backend.ingestion.schema import (
+    EnrichedFileV21,
+    InvalidExtractionFileError,
+    validate_checkpoint,
 )
 
 logger = logging.getLogger(__name__)
 
 
-PrintedPageKind = Literal["roman", "arabic", "chapter", "appendix", "named"]
-DatePrecision = Literal["day", "month"]
 FingerprintBasis = Literal["supplied-pdf", "same-run", "extraction-record"]
 ChapterMethod = Literal["printed-label", "heading-sequence"]
-
-# Static, well-known Army publication type codes. Used only when the document
-# itself does not state the type name; provenance is then "code-map".
-PUBLICATION_TYPE_NAMES: Mapping[str, str] = MappingProxyType(
-    {
-        "ADP": "Army Doctrine Publication",
-        "ADRP": "Army Doctrine Reference Publication",
-        "AR": "Army Regulation",
-        "ATP": "Army Techniques Publication",
-        "ATTP": "Army Tactics, Techniques, and Procedures",
-        "DA PAM": "Department of the Army Pamphlet",
-        "FM": "Field Manual",
-        "TC": "Training Circular",
-    }
-)
 
 FRONT_MATTER_MAX_PAGES = 25
 """Upper bound on how many leading pages are searched for cover/title evidence."""
@@ -191,6 +201,104 @@ class EnrichedDocument:
             "pages": pages,
         }
 
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> "EnrichedDocument":
+        """Rebuild an enriched document from its JSON form (schema 2.1).
+
+        Validated by ``schema.validate_checkpoint``, the same validation
+        ``save_enriched_json`` applies before writing.
+
+        Raises:
+            InvalidExtractionFileError: The data is not a valid schema 2.1
+                checkpoint. The message lists the problems found.
+        """
+        model = validate_checkpoint(data, error=InvalidExtractionFileError)
+        if not isinstance(model, EnrichedFileV21):
+            raise InvalidExtractionFileError(
+                [
+                    (
+                        "schema_version",
+                        f"expected an enriched checkpoint ({ENRICHED_SCHEMA_VERSION}), "
+                        f"got {model.schema_version!r}; run enrichment first",
+                    )
+                ]
+            )
+        return cls(
+            extraction=extraction_from_model(model),
+            document=_document_from_model(model),
+            pages=tuple(
+                PageMetadata(
+                    page_number=page.page_number,
+                    printed_page=None
+                    if page.printed_page is None
+                    else PrintedPage(
+                        label=page.printed_page.label,
+                        kind=page.printed_page.kind,
+                        prefix=page.printed_page.prefix,
+                        number=page.printed_page.number,
+                        source=page.printed_page.source,
+                        box_index=page.printed_page.box_index,
+                    ),
+                    chapter=None
+                    if page.chapter is None
+                    else Chapter(
+                        number=page.chapter.number,
+                        title=page.chapter.title,
+                        method=page.chapter.method,
+                        inferred=page.chapter.inferred,
+                        title_page_number=page.chapter.title_page_number,
+                    ),
+                )
+                for page in model.pages
+            ),
+        )
+
+
+def _document_from_model(model: EnrichedFileV21) -> DocumentMetadata:
+    doc = model.document
+    fingerprint = doc.source_fingerprint
+    date = doc.publication_date
+    return DocumentMetadata(
+        document_id=doc.document_id,
+        edition_id=doc.edition_id,
+        filename=doc.filename,
+        total_pages=doc.total_pages,
+        source_fingerprint=None
+        if fingerprint is None
+        else SourceFingerprint(
+            sha256=fingerprint.sha256,
+            verified=fingerprint.verified,
+            basis=fingerprint.basis,
+        ),
+        source_url=doc.source_url,
+        title=doc.title,
+        publication_number=doc.publication_number,
+        publication_type=doc.publication_type,
+        publication_type_name=doc.publication_type_name,
+        publication_date=None
+        if date is None
+        else PublicationDate(value=date.value, precision=date.precision),
+        publisher=doc.publisher,
+        provenance=MappingProxyType(
+            {
+                field: Provenance(item.source, item.page_number, item.raw)
+                for field, item in doc.provenance.items()
+            }
+        ),
+        warnings=tuple(doc.warnings),
+    )
+
+
+def load_enriched_json(path: str | Path) -> EnrichedDocument:
+    """Load an enriched checkpoint file (schema 2.1).
+
+    Raises:
+        OSError: The file cannot be read.
+        InvalidExtractionFileError: The file is not valid JSON or not a valid
+            schema 2.1 checkpoint.
+    """
+    return EnrichedDocument.from_dict(read_checkpoint_json(path))
+
 
 # ---------------------------------------------------------------------------
 # Errors
@@ -213,17 +321,6 @@ class ProtectedPathError(ValueError):
 # Parsers (pure functions)
 # ---------------------------------------------------------------------------
 
-_MONTHS = (
-    "January|February|March|April|May|June|July|August|September|October|"
-    "November|December"
-)
-_EXACT_DATE = re.compile(rf"\b(\d{{1,2}})\s+({_MONTHS})\s+(\d{{4}})\b")
-_MONTH_YEAR = re.compile(rf"\b({_MONTHS})\s+(\d{{4}})\b")
-
-_PUBLICATION_NUMBER = re.compile(
-    r"\b(?P<type>ATP|ATTP|ADP|ADRP|FM|AR|TC|DA\s+PAM)\s+"
-    r"(?P<num>\d{1,3}(?:-\d{1,3})*(?:\.\d{1,3})?)\b"
-)
 # "Army Techniques Publication No. 7-22.02": must start the box, so preceding
 # words (e.g. "... Washington") are never swallowed into the name.
 _TYPE_NAME = re.compile(
@@ -239,83 +336,14 @@ _PUBLISHER = re.compile(
 )
 _CHAPTER_HEADING = re.compile(r"Chapter\s+(\d{1,2})", re.IGNORECASE)
 
-_LABEL_PATTERNS: tuple[tuple[PrintedPageKind, re.Pattern[str]], ...] = (
-    ("chapter", re.compile(r"(\d{1,2})-(\d{1,3})")),
-    ("appendix", re.compile(r"([A-Z])-(\d{1,3})")),
-    ("named", re.compile(r"([A-Z][A-Za-z]+(?: [A-Z][a-z]+)*)-(\d{1,3})")),
-    ("roman", re.compile(r"[ivxlcdm]+|[IVXLCDM]+")),
-    ("arabic", re.compile(r"\d{1,4}")),
-)
-
-_ROMAN_VALUES = (
-    (1000, "m"),
-    (900, "cm"),
-    (500, "d"),
-    (400, "cd"),
-    (100, "c"),
-    (90, "xc"),
-    (50, "l"),
-    (40, "xl"),
-    (10, "x"),
-    (9, "ix"),
-    (5, "v"),
-    (4, "iv"),
-    (1, "i"),
-)
-
-
-def _int_to_roman(value: int) -> str:
-    parts = []
-    for amount, symbol in _ROMAN_VALUES:
-        count, value = divmod(value, amount)
-        parts.append(symbol * count)
-    return "".join(parts)
-
-
-def roman_to_int(numeral: str) -> int | None:
-    """Convert a canonical roman numeral (any case) to an int, else ``None``.
-
-    Strict: only the canonical form is accepted (``iv``, not ``iiii``), so
-    arbitrary letter runs are not mistaken for page numbers.
-    """
-    lower = numeral.lower()
-    if not lower or set(lower) - set("ivxlcdm"):
-        return None
-    single = {symbol: amount for amount, symbol in _ROMAN_VALUES if len(symbol) == 1}
-    total = 0
-    for current, following in zip(lower, lower[1:] + " ", strict=True):
-        value = single[current]
-        total += -value if following != " " and value < single[following] else value
-    if not 0 < total < 4000 or _int_to_roman(total) != lower:
-        return None
-    return total
-
 
 def parse_printed_label(text: str) -> PrintedPage | None:
     """Parse a printed page label. The whole (normalized) text must match."""
-    text = text.strip()
-    for kind, pattern in _LABEL_PATTERNS:
-        match = pattern.fullmatch(text)
-        if not match:
-            continue
-        if kind == "roman":
-            number = roman_to_int(text)
-            if number is None:
-                return None
-            return PrintedPage(label=text, kind=kind, prefix=None, number=number)
-        if kind == "arabic":
-            number = int(text)
-            return (
-                PrintedPage(label=text, kind=kind, prefix=None, number=number)
-                if number > 0
-                else None
-            )
-        prefix, number_text = match.groups()
-        number = int(number_text)
-        if number <= 0:
-            return None
-        return PrintedPage(label=text, kind=kind, prefix=prefix, number=number)
-    return None
+    parsed = parse_label(text)
+    if parsed is None:
+        return None
+    kind, prefix, number = parsed
+    return PrintedPage(label=text.strip(), kind=kind, prefix=prefix, number=number)
 
 
 def parse_publication_date(text: str) -> PublicationDate | None:
@@ -324,35 +352,8 @@ def parse_publication_date(text: str) -> PublicationDate | None:
     Precision is preserved: "October 2020" -> ``2020-10``, never a made-up day.
     Impossible dates (e.g. 31 February) are rejected, not coerced.
     """
-    invalid_spans = []
-    for match in _EXACT_DATE.finditer(text):
-        try:
-            parsed = datetime.strptime(" ".join(match.groups()), "%d %B %Y")
-        except ValueError:
-            invalid_spans.append(match.span())
-            continue
-        return PublicationDate(parsed.strftime("%Y-%m-%d"), "day")
-    for match in _MONTH_YEAR.finditer(text):
-        # "February 2020" inside an invalid "31 February 2020" is not a date.
-        if any(start <= match.start() < end for start, end in invalid_spans):
-            continue
-        parsed = datetime.strptime(" ".join(match.groups()), "%B %Y")
-        return PublicationDate(parsed.strftime("%Y-%m"), "month")
-    return None
-
-
-def parse_publication_number(text: str) -> tuple[str, str] | None:
-    """Return ``(type_code, "TYPE number")`` for the first publication number."""
-    match = _PUBLICATION_NUMBER.search(text)
-    if not match:
-        return None
-    type_code = " ".join(match["type"].split())  # "DA  PAM" -> "DA PAM"
-    return type_code, f"{type_code} {match['num']}"
-
-
-def slugify_identifier(text: str) -> str:
-    """``"ATP 7-22.02"`` -> ``"atp-7-22-02"``."""
-    return re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")
+    parsed = parse_date(text)
+    return None if parsed is None else PublicationDate(*parsed)
 
 
 def sha256_file(path: str | Path) -> str:
@@ -1177,6 +1178,11 @@ def fingerprint_source(
       in the same run, so the file did not change in between. It does not
       verify the file against any earlier record.
 
+    Checkpoint schemas 2.0/2.1 cannot substantiate ``verified=True`` (they
+    record no extraction fingerprint), so ``save_enriched_json`` rejects it
+    (AFT-005 M-2). Verification is available in memory only until the
+    extraction format records a fingerprint.
+
     Otherwise the supplied PDF is hashed and reported as unverified
     (``supplied-pdf``). Filename and page-count checks catch obvious mix-ups
     only.
@@ -1342,9 +1348,21 @@ def save_enriched_json(
     *,
     protected: Sequence[str | Path | None] = (),
 ) -> Path:
-    """Write an enriched document atomically, never over a protected input."""
+    """Write an enriched document atomically, never over a protected input.
+
+    The data is validated with the same rules ``load_enriched_json`` applies,
+    before anything is written, so an invalid document never replaces a valid
+    file.
+
+    Raises:
+        ProtectedPathError: ``output_path`` is one of ``protected``.
+        SchemaValidationError: The document does not satisfy the schema (a bug).
+        OSError: The output location cannot be created or written.
+    """
     ensure_distinct_paths(output_path, protected)
-    path = write_json_atomic(document.to_dict(), output_path)
+    data = document.to_dict()
+    validate_checkpoint(data)
+    path = write_json_atomic(data, output_path)
     logger.info("Wrote enriched JSON: %s", path)
     return path
 

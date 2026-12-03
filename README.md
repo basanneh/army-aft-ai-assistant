@@ -502,7 +502,8 @@ value.
 | Scenario | Supported |
 | --- | --- |
 | Enriching v2.0 extraction files written by `save_extraction_json` | Yes |
-| `load_extraction_json` / `ExtractionResult.from_dict` reading 2.0 or 2.1 (enrichment keys ignored) | Yes |
+| `load_extraction_json` / `ExtractionResult.from_dict` reading 2.0 or 2.1 (a 2.1 file is validated in full; its enrichment is not kept) | Yes |
+| `load_enriched_json` / `EnrichedDocument.from_dict` reading 2.1 | Yes; a 2.0 file is rejected with "run enrichment first" |
 | Consumers that read only the 2.0 keys and ignore unknown ones | Yes. Removing the 2.1 keys gives back the 2.0 document exactly. |
 | Consumers that require `schema_version == "2.0"` | **No.** The version changes on purpose so readers can tell the files apart. |
 | Consumers that reject unknown properties (strict JSON Schema) | **No** |
@@ -527,6 +528,196 @@ same path, a `..` path, a symlink, or a hard link.
   For ATP 7-22.02 the Contents agrees with the chapter openings. That was checked
   manually during planning, not in code.
 - The source fingerprint is unverified until the extractor records one.
+
+## Checkpoint Validation
+
+Both checkpoint formats are strict contracts. `backend.ingestion.schema` defines
+them as Pydantic models that mirror the JSON exactly:
+- extraction (schema 2.0);
+- enrichment (schema 2.1).
+
+`validate_checkpoint(data)` is the **single** validator, used by every loader **and**
+every saver:
+
+| Function | Validates |
+| --- | --- |
+| `load_extraction_json`, `ExtractionResult.from_dict` | before converting to dataclasses |
+| `load_enriched_json`, `EnrichedDocument.from_dict` | before converting to dataclasses |
+| `save_extraction_json`, `save_enriched_json` | before anything is written |
+
+So a checkpoint that can be saved can always be loaded. An invalid result never
+replaces an existing file: the save raises `SchemaValidationError` and leaves the old
+file byte-identical.
+
+The application itself keeps using the immutable dataclasses from AFT-003 and
+AFT-004. Pydantic is used only at this file boundary.
+
+```python
+from backend.ingestion import load_enriched_json
+
+enriched = load_enriched_json("../data/processed/atp-7-22-02.enriched.json")
+print(enriched.pages[75].printed_page.label, enriched.pages[75].chapter.title)
+```
+
+### Rules
+
+**Strict types:**
+- no coercion: `"1"` is not `1`, and `true` is not `1`;
+- floats must be finite (no NaN or infinity);
+- required keys must be present;
+- **unknown or misspelled keys are rejected**, except inside the free-form embedded
+  PDF `metadata` mapping.
+
+**Pages:**
+- at least one page;
+- numbered exactly 1..n;
+- `total_pages` must equal the number of pages;
+- duplicate and missing page numbers are named.
+
+**Layout boxes:**
+- `index` must equal the box's position;
+- `bbox` must be four finite numbers with `x0 ≤ x1` and `y0 ≤ y1`. Negative
+  coordinates are allowed (valid PDF user space);
+- `pos` must lie within the page's Markdown, in order, without overlapping. Boxes
+  do not have to cover all of the Markdown (tiling is not required);
+- TOC entries must have `level ≥ 1` and point to an existing page.
+
+**Document (2.1):** these must agree with each other and with the derivation rules
+that produced them:
+- `filename` and `total_pages` match the top level;
+- `document_id` is the slug of the publication number (or of the filename);
+- `edition_id` is `document_id@` followed by the date, `sha256:<12 hex>`, or
+  `unknown`;
+- the publication type matches the number;
+- a known type code has its canonical type name;
+- the date format matches its precision (`YYYY-MM-DD` or `YYYY-MM`);
+- the SHA-256 is 64 lower-case hex characters, and `verified` must be `false`.
+  Schemas 2.0 and 2.1 record no extraction fingerprint, so nothing in the file
+  could back a `verified: true` claim. `verified: false` is valid for every basis,
+  including `extraction-record`. `enrich(..., recorded_sha256=...)` can still verify
+  in memory, but such a result cannot be saved until the extraction format records
+  a fingerprint;
+- `source_url` is an http(s) URL;
+- provenance keys are document fields with in-range pages.
+
+**Pages (2.1):**
+- `printed_page` kind, prefix and number must re-parse from its label;
+- `box_index` must point at a box of class `source` on that page;
+- a chapter's `method` and `inferred` must agree;
+- `title_page_number` is present only with a title;
+- a `printed-label` chapter must match the page's `N-*` label.
+
+**Files and text:**
+- **Valid JSON only:** files must be UTF-8, and **duplicate keys are rejected**
+  at every level, including the embedded `metadata` mapping. The standard parser
+  silently keeps the last duplicate, so a file could otherwise hold two values
+  for one field.
+- **Lone Unicode surrogates** (for example a JSON `"\ud800"` escape) are rejected
+  in every key and value, with their location. Such text loads in Python but
+  cannot be written as UTF-8.
+- **Required identifiers and labels must not be blank.** This covers file names,
+  extractor name and version, box classes, IDs, titles, publisher, URL, chapter
+  titles and provenance sources.
+- **`filename` must be a bare file name:**
+  - no `/` or `\`;
+  - not `.` or `..`;
+  - no NUL characters.
+- **Printed page labels must be exactly as printed**, with no leading or trailing
+  whitespace.
+- **Values are checked, never rewritten:** nothing is trimmed or normalized.
+
+**Still valid:**
+- intentionally blank pages (`"markdown": ""` with no boxes);
+- every `null` that enrichment can legitimately produce;
+- free text that is empty or blank (Markdown, TOC titles, warnings, provenance
+  `raw`, embedded metadata values).
+
+**Input to `validate_checkpoint`:** the top level may be any `Mapping`. Nested
+values must be plain JSON types, as produced by `json.loads` or `to_dict`; anything
+else is reported with its location.
+
+### Error messages
+
+Validation runs in two phases:
+1. **Structure:** Pydantic types, ranges and keys. Every field error is reported.
+2. **Consistency:** cross-field rules. Every problem is collected.
+
+Phase 2 runs only once phase 1 passes, and the message says so. The list is
+therefore what was *found*, not a guarantee that nothing else is wrong. At most 20
+problems are shown; the rest are counted.
+
+```
+Invalid extraction data (2 problems found; consistency checks not run until these are fixed):
+  filename: Input should be a valid string
+  pages[199] (physical page 200).markdown: Field required
+```
+
+Malformed files are handled safely:
+- **No allocation from declared counts:** checks never allocate memory based on a
+  declared `total_pages`. A file claiming 10¹² pages but containing 3 fails in
+  milliseconds with a short message.
+- **Bounded messages:**
+  - each location is limited to 120 characters and each message to 300; longer
+    text ends with `...[truncated]`;
+  - at most 20 problems are listed;
+  - control characters, line separators and surrogates are escaped (`\x0a`,
+    `\x1b`, ` `), so untrusted content cannot break log lines.
+- **Controlled parse failures:** every failure to parse raises
+  `InvalidExtractionFileError`, with the original exception as `__cause__`. This
+  covers invalid UTF-8, malformed JSON, duplicate keys, integers longer than
+  Python's 4,300-digit limit, and nesting too deep to parse. The CLI logs the
+  error and exits with `1`, without a traceback.
+- **No cascading offset errors:** one box with out-of-range offsets is reported
+  once, and doesn't make every later box look overlapping.
+
+### Atomic writes
+
+`write_json_atomic` serializes first, then writes a temporary sibling file and
+renames it into place. On any failure (serialization, UTF-8 encoding, disk,
+rename, or an interrupt):
+- the temporary file is removed;
+- the existing checkpoint is left byte-identical;
+- the original exception is re-raised, even if the cleanup itself fails.
+
+### Round trips
+
+| Data | Guarantee |
+| --- | --- |
+| Checkpoints written by the pipeline (including the real ATP 7-22.02 files) | **Byte-identical:** load → `to_dict` → save reproduces the file exactly |
+| Any other valid checkpoint | **Semantically equal:** the loaded objects compare equal, but bytes may differ |
+
+For example, an integer bounding-box coordinate such as `50` loads as the float
+`50.0`, so it is saved as `50.0`. The extractor always writes floats, so its own
+files are unaffected.
+
+### Exceptions
+
+```
+ValueError
+└── SchemaValidationError        invalid checkpoint content (raised by the savers)
+    └── InvalidExtractionFileError   raised by every loader (invalid JSON, version or content)
+```
+
+Existing code that catches `InvalidExtractionFileError` or `ValueError` keeps working.
+The CLI exits with `1` on any validation failure, whether reading or writing.
+
+The schema versions are unchanged (2.0 and 2.1). Only *acceptance* became stricter:
+the previous loader accepted some malformed files, such as unknown keys, NaN
+coordinates, overlapping boxes and an unvalidated enrichment block, and these are
+now rejected. Files written by the extractor and the enrichment step are
+unaffected.
+
+### Known limitations (deferred)
+
+- **Pickling:** `SchemaValidationError` cannot be pickled faithfully. An unpickled
+  error repeats its heading in the message. This matters only for future
+  multi-process ingestion (deferred, L-4).
+- **Non-ASCII filenames:** a document with no publication number whose filename
+  contains no ASCII letters or digits gets an empty `document_id` from enrichment,
+  so the enriched checkpoint is rejected on save rather than written. Deriving a
+  valid identifier in that case is deferred to **AFT-053**.
+- **Verification:** `verified: true` cannot be stored until the extraction format
+  records a source fingerprint (see the rules above).
 
 ## Licensing
 
