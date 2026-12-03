@@ -236,3 +236,11 @@ data/processed/*
 !data/raw/.gitkeep
 !data/processed/.gitkeep
 notebooks/*.pdf.txt
+
+# Frontend (Node.js) dependencies and generated output.
+# dist/, build/ and .env.* are already ignored above (.env.example is allowed).
+# Note: the Python "lib/" rule above also matches any directory named lib,
+# such as frontend/src/lib/, so avoid that directory name in the frontend.
+node_modules/
+coverage/
+*.tsbuildinfo

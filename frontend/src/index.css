@@ -1,0 +1,22 @@
+@import "tailwindcss";
+
+/*
+ * Project palette: olive green for brand accents, Tailwind's built-in neutral
+ * greys for text and borders, and white surfaces.
+ *
+ * Named "brand" because Tailwind 4.3 already ships an "olive" palette, which
+ * is a near-grey neutral rather than olive green.
+ */
+@theme {
+  --color-brand-50: #f5f7ec;
+  --color-brand-100: #e8edd3;
+  --color-brand-200: #d2dcab;
+  --color-brand-300: #b4c47a;
+  --color-brand-400: #96a851;
+  --color-brand-500: #788c37;
+  --color-brand-600: #5e6f2a;
+  --color-brand-700: #4a5724;
+  --color-brand-800: #3c4620;
+  --color-brand-900: #333c1f;
+  --color-brand-950: #1a200d;
+}

@@ -11,12 +11,13 @@ and Holistic Health and Fitness (H2F) assistant.
 
 Early development. The repository contains the project skeleton, a configured
 Python backend environment, a PDF extraction service, and metadata enrichment
-(the first stages of document ingestion). Other application features are not yet
+(the first stages of document ingestion). It also has an initialized React
+frontend that shows a landing page. Other application features are not yet
 implemented.
 
 ## Technology Stack
 
-Currently configured in [backend/pyproject.toml](backend/pyproject.toml):
+**Backend**, configured in [backend/pyproject.toml](backend/pyproject.toml):
 
 | Area | Tool |
 | --- | --- |
@@ -29,7 +30,17 @@ Currently configured in [backend/pyproject.toml](backend/pyproject.toml):
 | Linting & formatting | Ruff |
 | Notebooks | Jupyter, ipykernel |
 
-The `frontend/` directory is reserved for a future client and contains no code yet.
+**Frontend**, configured in [frontend/package.json](frontend/package.json):
+
+| Area | Tool |
+| --- | --- |
+| Language | TypeScript 6.0 (strict) |
+| UI library | React 19 |
+| Build tool & dev server | Vite 8 |
+| Styling | Tailwind CSS 4 |
+| Testing | Vitest, React Testing Library, jsdom |
+| Linting & formatting | ESLint (type-aware), Prettier |
+| Runtime & package manager | Node.js 24 LTS, npm (`package-lock.json`) |
 
 ## Prerequisites
 
@@ -38,6 +49,10 @@ The `frontend/` directory is reserved for a future client and contains no code y
   manages Python for you, so you don't need a separate Python install.
 - Python 3.12 (pinned in [backend/.python-version](backend/.python-version); uv
   fetches it automatically if missing)
+- For the frontend: Node.js 24.23.0 (pinned in
+  [frontend/.nvmrc](frontend/.nvmrc)). Install it per user with
+  [nvm](https://github.com/nvm-sh/nvm), without sudo; see
+  [frontend/README.md](frontend/README.md#prerequisites).
 
 ## Repository Structure
 
@@ -53,7 +68,10 @@ The `frontend/` directory is reserved for a future client and contains no code y
 ├── data/                   # Local data, git-ignored except .gitkeep files
 │   ├── raw/                # Source PDFs (place publications here)
 │   └── processed/          # Generated outputs such as extraction JSON
-├── frontend/               # Reserved for the frontend (empty)
+├── frontend/               # React + TypeScript client (Vite, npm project)
+│   ├── src/                # Application source and tests
+│   ├── package.json        # Scripts and dependencies
+│   └── package-lock.json   # Locked dependency versions
 ├── notebooks/              # Jupyter notebooks for experiments
 ├── docs/                   # Project documentation
 ├── learning-notes/         # Learning and study notes
@@ -96,6 +114,10 @@ uv run backend
 
 ## Dependency Management
 
+These are **backend** commands (uv), run from `backend/`. Frontend dependencies
+use npm and `package-lock.json`; see
+[frontend/README.md](frontend/README.md#installing-dependencies).
+
 | Task | Command |
 | --- | --- |
 | Install from the lockfile | `uv sync` |
@@ -115,6 +137,10 @@ offsets can change between minor releases, so upgrading past 2.2 is a deliberate
 step. Re-run the integration tests against a real publication when you upgrade.
 
 ## Running Tests
+
+These are **backend** test commands (Pytest), run from `backend/`. Frontend tests
+use Vitest (`npm run test`); see
+[frontend/README.md](frontend/README.md#testing).
 
 Pytest is configured in `pyproject.toml` to discover `test_*.py` files under
 `backend/tests/`. The registered markers are `unit`, `integration`, and `slow`.
@@ -719,6 +745,23 @@ unaffected.
 - **Verification:** `verified: true` cannot be stored until the extraction format
   records a source fingerprint (see the rules above).
 
+## Frontend
+
+The browser client lives in [`frontend/`](frontend/). Setup, commands,
+environment variables and structure are documented in
+[frontend/README.md](frontend/README.md).
+
+```bash
+cd frontend
+npm ci              # install exact versions from package-lock.json
+npm run dev         # development server at http://localhost:5173
+npm run test        # tests (non-interactive)
+npm run build       # production build into dist/
+```
+
+Lint, format and type checks: `npm run lint`, `npm run format:check`,
+`npm run typecheck`.
+
 ## Licensing
 
 This is not legal advice. Get qualified advice before any public deployment.
@@ -756,9 +799,13 @@ that will serve the API.
 
 ## Linting and Formatting
 
-Ruff handles both linting and formatting. It targets Python 3.12 with an
-88-character line length. The enabled rule sets are `E`, `W`, `F`, `I`
-(import sorting), `B`, `UP`, and `SIM`, with `E501` ignored.
+These are **backend** commands, run from `backend/`. The frontend uses ESLint,
+Prettier and the TypeScript compiler (`npm run lint`, `npm run format:check`,
+`npm run typecheck`); see [frontend/README.md](frontend/README.md#code-quality).
+
+For the backend, Ruff handles both linting and formatting. It targets Python
+3.12 with an 88-character line length. The enabled rule sets are `E`, `W`, `F`,
+`I` (import sorting), `B`, `UP`, and `SIM`, with `E501` ignored.
 
 ```bash
 uv run ruff check .                # Lint
@@ -789,10 +836,21 @@ interpreter directly.
 
 ## Environment Variables
 
-The application doesn't read any environment variables yet. A `.env` file is
-git-ignored (`.env.example` is allowed) so local secrets are never committed.
-When configuration is added, it will be documented here alongside a
-`.env.example` template.
+The backend doesn't read any environment variables yet.
+
+The frontend documents its variables in
+[frontend/.env.example](frontend/.env.example). There is currently one,
+`VITE_API_BASE_URL`, a placeholder that nothing reads yet.
+
+> **Warning:** Vite embeds every `VITE_`-prefixed variable into the JavaScript
+> sent to the browser, so these variables must **never** contain secrets.
+
+`.env` and `.env.*` files are git-ignored everywhere in the repository, so local
+values are never committed. `.env.example` templates are the exception.
+
+`.gitignore` also contains the Python template rule `lib/`, which ignores any
+directory named `lib`, including in the frontend. Avoid that directory name or
+narrow the rule; see [frontend/README.md](frontend/README.md#directory-structure).
 
 ## License
 
