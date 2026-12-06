@@ -1,4 +1,4 @@
-"""Command-line interface for PDF extraction and metadata enrichment.
+"""Command-line interface for PDF extraction, metadata enrichment and cleaning.
 
 Usage (from ``backend/``)::
 
@@ -12,6 +12,10 @@ Usage (from ``backend/``)::
     uv run python -m backend.ingestion enrich OUTPUT.json --pdf INPUT.pdf \\
         --output OUTPUT.enriched.json
 
+    # Clean an enriched checkpoint into a separate cleaned checkpoint (AFT-006)
+    uv run python -m backend.ingestion clean OUTPUT.enriched.json \\
+        --output OUTPUT.cleaned.json
+
 Exit codes: 0 on success, 1 on invalid input or failure. Missing metadata only
 produces warnings.
 """
@@ -23,6 +27,11 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 
+from backend.ingestion.cleaning import (
+    check_output_path,
+    clean_enriched_file,
+    save_cleaned_json,
+)
 from backend.ingestion.metadata import (
     MetadataOverrideError,
     ProtectedPathError,
@@ -51,6 +60,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     if args and args[0] == "enrich":
         return _enrich_command(args[1:])
+    if args and args[0] == "clean":
+        return _clean_command(args[1:])
     return _extract_command(args)
 
 
@@ -205,6 +216,58 @@ def _enrich_command(argv: Sequence[str]) -> int:
         SchemaValidationError,  # includes InvalidExtractionFileError (loading)
         SourceMismatchError,
     ) as exc:
+        logger.error("%s", exc)
+        return 1
+    except OSError as exc:
+        logger.error("%s", exc)
+        return 1
+    return 0
+
+
+def _clean_command(argv: Sequence[str]) -> int:
+    parser = argparse.ArgumentParser(
+        prog="python -m backend.ingestion clean",
+        description="Clean the page Markdown of an enriched checkpoint (schema 2.1) "
+        "into a separate cleaned checkpoint (schema 2.2). The input is never "
+        "modified; an existing file is replaced only with --overwrite and only if "
+        "it is already a cleaned checkpoint.",
+    )
+    parser.add_argument(
+        "enriched_json", type=Path, help="Enriched checkpoint (schema 2.1)."
+    )
+    parser.add_argument(
+        "-o",
+        "--output",
+        type=Path,
+        required=True,
+        help="Path of the cleaned JSON file to write (e.g. NAME.cleaned.json).",
+    )
+    parser.add_argument(
+        "--overwrite",
+        action="store_true",
+        help="Replace OUTPUT if it is an existing cleaned checkpoint.",
+    )
+    parser.add_argument(
+        "--protect",
+        type=Path,
+        action="append",
+        default=[],
+        metavar="PATH",
+        help="Another file OUTPUT must never be, e.g. the extraction JSON or the "
+        "PDF (repeatable). The input is always protected.",
+    )
+    args = parser.parse_args(argv)
+
+    _configure_logging()
+    protected = [args.enriched_json, *args.protect]
+    try:
+        # Checked before the work and again (by save_cleaned_json) before writing.
+        check_output_path(args.output, protected=protected, overwrite=args.overwrite)
+        cleaned = clean_enriched_file(args.enriched_json)
+        save_cleaned_json(
+            cleaned, args.output, protected=protected, overwrite=args.overwrite
+        )
+    except (ProtectedPathError, SchemaValidationError) as exc:
         logger.error("%s", exc)
         return 1
     except OSError as exc:

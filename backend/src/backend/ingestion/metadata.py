@@ -62,8 +62,11 @@ from backend.ingestion.publication_patterns import (
     roman_to_int as roman_to_int,  # re-exported (public API since AFT-004)
 )
 from backend.ingestion.schema import (
+    ChapterModel,
+    DocumentModel,
     EnrichedFileV21,
     InvalidExtractionFileError,
+    PrintedPageModel,
     validate_checkpoint,
 )
 
@@ -192,12 +195,12 @@ class EnrichedDocument:
         base = self.extraction.to_dict()
         pages = base.pop("pages")
         for page_dict, meta in zip(pages, self.pages, strict=True):
-            page_dict["printed_page"] = _printed_to_dict(meta.printed_page)
-            page_dict["chapter"] = _chapter_to_dict(meta.chapter)
+            page_dict["printed_page"] = printed_page_to_dict(meta.printed_page)
+            page_dict["chapter"] = chapter_to_dict(meta.chapter)
         return {
             **base,
             "schema_version": ENRICHED_SCHEMA_VERSION,
-            "document": _document_to_dict(self.document),
+            "document": document_to_dict(self.document),
             "pages": pages,
         }
 
@@ -225,37 +228,47 @@ class EnrichedDocument:
             )
         return cls(
             extraction=extraction_from_model(model),
-            document=_document_from_model(model),
+            document=document_from_model(model.document),
             pages=tuple(
                 PageMetadata(
                     page_number=page.page_number,
-                    printed_page=None
-                    if page.printed_page is None
-                    else PrintedPage(
-                        label=page.printed_page.label,
-                        kind=page.printed_page.kind,
-                        prefix=page.printed_page.prefix,
-                        number=page.printed_page.number,
-                        source=page.printed_page.source,
-                        box_index=page.printed_page.box_index,
-                    ),
-                    chapter=None
-                    if page.chapter is None
-                    else Chapter(
-                        number=page.chapter.number,
-                        title=page.chapter.title,
-                        method=page.chapter.method,
-                        inferred=page.chapter.inferred,
-                        title_page_number=page.chapter.title_page_number,
-                    ),
+                    printed_page=printed_page_from_model(page.printed_page),
+                    chapter=chapter_from_model(page.chapter),
                 )
                 for page in model.pages
             ),
         )
 
 
-def _document_from_model(model: EnrichedFileV21) -> DocumentMetadata:
-    doc = model.document
+def printed_page_from_model(label: PrintedPageModel | None) -> PrintedPage | None:
+    """Convert a validated printed-page wire model (schema 2.1 or 2.2)."""
+    if label is None:
+        return None
+    return PrintedPage(
+        label=label.label,
+        kind=label.kind,
+        prefix=label.prefix,
+        number=label.number,
+        source=label.source,
+        box_index=label.box_index,
+    )
+
+
+def chapter_from_model(chapter: ChapterModel | None) -> Chapter | None:
+    """Convert a validated chapter wire model (schema 2.1 or 2.2)."""
+    if chapter is None:
+        return None
+    return Chapter(
+        number=chapter.number,
+        title=chapter.title,
+        method=chapter.method,
+        inferred=chapter.inferred,
+        title_page_number=chapter.title_page_number,
+    )
+
+
+def document_from_model(doc: DocumentModel) -> DocumentMetadata:
+    """Convert a validated document wire model (schema 2.1 or 2.2)."""
     fingerprint = doc.source_fingerprint
     date = doc.publication_date
     return DocumentMetadata(
@@ -1367,7 +1380,8 @@ def save_enriched_json(
     return path
 
 
-def _printed_to_dict(label: PrintedPage | None) -> dict[str, Any] | None:
+def printed_page_to_dict(label: PrintedPage | None) -> dict[str, Any] | None:
+    """Wire form of a printed page label (schemas 2.1 and 2.2)."""
     if label is None:
         return None
     return {
@@ -1380,7 +1394,8 @@ def _printed_to_dict(label: PrintedPage | None) -> dict[str, Any] | None:
     }
 
 
-def _chapter_to_dict(chapter: Chapter | None) -> dict[str, Any] | None:
+def chapter_to_dict(chapter: Chapter | None) -> dict[str, Any] | None:
+    """Wire form of a chapter (schemas 2.1 and 2.2)."""
     if chapter is None:
         return None
     return {
@@ -1392,7 +1407,8 @@ def _chapter_to_dict(chapter: Chapter | None) -> dict[str, Any] | None:
     }
 
 
-def _document_to_dict(document: DocumentMetadata) -> dict[str, Any]:
+def document_to_dict(document: DocumentMetadata) -> dict[str, Any]:
+    """Wire form of the document block (schemas 2.1 and 2.2)."""
     fingerprint = document.source_fingerprint
     date = document.publication_date
     return {

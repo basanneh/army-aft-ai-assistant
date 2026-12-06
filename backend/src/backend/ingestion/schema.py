@@ -1,12 +1,14 @@
 """Strict validation of ingestion checkpoints at the file boundary (AFT-005).
 
-Two checkpoint formats exist:
+Three checkpoint formats exist:
 
 * schema **2.0**: extraction output (``pdf_extractor.save_extraction_json``);
-* schema **2.1**: 2.0 plus metadata enrichment (``metadata.save_enriched_json``).
+* schema **2.1**: 2.0 plus metadata enrichment (``metadata.save_enriched_json``);
+* schema **2.2**: cleaned page Markdown (``cleaning.save_cleaned_json``, AFT-006).
 
-``validate_checkpoint`` is the single validator. Every loader *and* every saver
-calls it, so a checkpoint that can be written can always be read back (C1).
+``validate_checkpoint`` validates 2.0 and 2.1 and ``validate_cleaned_checkpoint``
+validates 2.2. Every loader *and* every saver calls its validator, so a
+checkpoint that can be written can always be read back (C1).
 
 Validation has two phases (C2):
 
@@ -25,6 +27,7 @@ using the immutable dataclasses in ``pdf_extractor`` and ``metadata``; loaders
 convert validated models into them.
 """
 
+import itertools
 import json
 import re
 from collections.abc import Iterator, Mapping, Sequence
@@ -44,6 +47,7 @@ from pydantic import (
     ValidationError,
 )
 
+from backend.ingestion.markdown_normalization import normalize_markdown
 from backend.ingestion.publication_patterns import (
     PUBLICATION_TYPE_NAMES,
     parse_label,
@@ -438,10 +442,12 @@ def _consistency_problems(model: Checkpoint) -> Iterator[Problem]:
     for index, page in enumerate(model.pages):
         yield from _page_problems(model, index, page)
     if isinstance(model, EnrichedFileV21):
-        yield from _document_problems(model)
+        yield from _document_problems(model.document, model.filename, model.total_pages)
 
 
-def _page_sequence_problems(model: Checkpoint) -> Iterator[Problem]:
+def _page_sequence_problems(
+    model: "Checkpoint | CleanedFileV22",
+) -> Iterator[Problem]:
     """Pages must be numbered 1..n in order, with n == total_pages.
 
     Works only over the pages actually present: nothing is allocated from the
@@ -524,11 +530,7 @@ def _page_problems(model: Checkpoint, index: int, page: PageV20) -> Iterator[Pro
         yield from _chapter_problems(where, page, model.total_pages)
 
 
-def _printed_page_problems(where: str, page: PageV21) -> Iterator[Problem]:
-    label = page.printed_page
-    if label is None:
-        return
-    location = f"{where}.printed_page"
+def _label_problems(location: str, label: PrintedPageModel) -> Iterator[Problem]:
     if parse_label(label.label) != (label.kind, label.prefix, label.number):
         yield (
             location,
@@ -537,7 +539,15 @@ def _printed_page_problems(where: str, page: PageV21) -> Iterator[Problem]:
         )
     if (label.source is None) != (label.box_index is None):
         yield location, "source and box_index must both be set or both be null"
-    elif label.box_index is not None:
+
+
+def _printed_page_problems(where: str, page: PageV21) -> Iterator[Problem]:
+    label = page.printed_page
+    if label is None:
+        return
+    location = f"{where}.printed_page"
+    yield from _label_problems(location, label)
+    if label.box_index is not None and label.source is not None:
         boxes = page.page_boxes
         if label.box_index >= len(boxes):
             yield (
@@ -552,7 +562,9 @@ def _printed_page_problems(where: str, page: PageV21) -> Iterator[Problem]:
             )
 
 
-def _chapter_problems(where: str, page: PageV21, total_pages: int) -> Iterator[Problem]:
+def _chapter_problems(
+    where: str, page: "PageV21 | CleanedPageModel", total_pages: int
+) -> Iterator[Problem]:
     chapter = page.chapter
     if chapter is None:
         return
@@ -588,17 +600,23 @@ def _chapter_problems(where: str, page: PageV21, total_pages: int) -> Iterator[P
             )
 
 
-def _document_problems(model: EnrichedFileV21) -> Iterator[Problem]:
-    doc = model.document
-    if doc.filename != model.filename:
+def _document_problems(
+    doc: DocumentModel, filename: str, total_pages: int
+) -> Iterator[Problem]:
+    """Document block checks shared by schemas 2.1 and 2.2.
+
+    ``filename`` and ``total_pages`` are the checkpoint's own values the block
+    must agree with.
+    """
+    if doc.filename != filename:
         yield (
             "document.filename",
-            f"{doc.filename!r} differs from filename {model.filename!r}",
+            f"{doc.filename!r} differs from filename {filename!r}",
         )
-    if doc.total_pages != model.total_pages:
+    if doc.total_pages != total_pages:
         yield (
             "document.total_pages",
-            f"{doc.total_pages} differs from total_pages {model.total_pages}",
+            f"{doc.total_pages} differs from total_pages {total_pages}",
         )
 
     # Identity: the same derivation rules metadata.py uses to produce them.
@@ -626,7 +644,7 @@ def _document_problems(model: EnrichedFileV21) -> Iterator[Problem]:
     else:
         if doc.publication_type is not None:
             yield "document.publication_type", "set without a publication_number"
-        expected_id = slugify_identifier(PurePath(model.filename).stem)
+        expected_id = slugify_identifier(PurePath(filename).stem)
         if doc.document_id != expected_id:
             yield (
                 "document.document_id",
@@ -678,13 +696,10 @@ def _document_problems(model: EnrichedFileV21) -> Iterator[Problem]:
     for field, provenance in doc.provenance.items():
         if field not in _PROVENANCE_FIELDS:
             yield f"document.provenance.{field}", "not a document field"
-        if (
-            provenance.page_number is not None
-            and provenance.page_number > model.total_pages
-        ):
+        if provenance.page_number is not None and provenance.page_number > total_pages:
             yield (
                 f"document.provenance.{field}.page_number",
-                f"page {provenance.page_number} exceeds total_pages {model.total_pages}",
+                f"page {provenance.page_number} exceeds total_pages {total_pages}",
             )
 
 
@@ -701,6 +716,371 @@ def _date_problems(date: PublicationDateModel) -> Iterator[Problem]:
             f"{date.value!r} is not a valid {expected} date for precision "
             f"{date.precision!r}",
         )
+
+
+# ---------------------------------------------------------------------------
+# Schema 2.2: cleaned checkpoint (AFT-006)
+# ---------------------------------------------------------------------------
+#
+# A separate checkpoint, not a superset of 2.1: it holds cleaned page Markdown
+# plus an audit of what was removed, and refers to its 2.1 source by SHA-256.
+# It is deliberately not part of the 2.0/2.1 union above, so
+# ``validate_checkpoint`` and every 2.0/2.1 loader keep rejecting it.
+
+CLEANED_SCHEMA_VERSION = "2.2"
+CLEANING_RULES_VERSION = "1"
+CLEANER_NAME = "backend.ingestion.cleaning"
+
+RemovalReason = Literal[
+    "printed-page-label",
+    "unreadable-text",
+    "blank-page-notice",
+    "running-chapter-header",
+    "running-section-header",
+    "running-publication-number",
+    "running-publication-date",
+]
+PreservationReason = Literal[
+    "safety-content",
+    "identity-evidence-page",
+    "unrecognized-furniture",
+]
+PageStatus = Literal[
+    "content",
+    "originally-empty",
+    "intentionally-blank",
+    "empty-after-cleaning",
+]
+REMOVAL_REASONS: tuple[str, ...] = RemovalReason.__args__
+PRESERVATION_REASONS: tuple[str, ...] = PreservationReason.__args__
+PAGE_STATUSES: tuple[str, ...] = PageStatus.__args__
+_HEADER_ONLY_REASONS = frozenset({"running-chapter-header", "running-section-header"})
+_REPLACEMENT_CHARACTER = "\ufffd"
+
+_Sha256 = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
+_Offsets = Annotated[list[NonNegativeInt], Field(min_length=2, max_length=2)]
+_FurnitureClass = Literal["page-header", "page-footer"]
+
+
+class CleaningSourceModel(_Strict):
+    filename: FileName
+    """File name (not path) of the 2.1 checkpoint that was cleaned."""
+    sha256: _Sha256
+    """SHA-256 of that file's bytes. Validation checks only its format; use
+    ``cleaning.verify_cleaned_against_source`` to check it against a file."""
+    schema_version: Literal["2.1"]
+
+
+class CleanerModel(_Strict):
+    name: Literal["backend.ingestion.cleaning"]
+    rules_version: Literal["1"]
+
+
+class RemovedElementModel(_Strict):
+    box_index: NonNegativeInt
+    class_: _FurnitureClass = Field(alias="class")
+    pos: _Offsets
+    """``[start, end)`` in the **original** (2.1) page Markdown."""
+    reason: RemovalReason
+    text: str
+    """The exact original Markdown slice ``markdown[start:end]``."""
+
+
+class PreservedElementModel(_Strict):
+    box_index: NonNegativeInt
+    class_: _FurnitureClass = Field(alias="class")
+    pos: _Offsets
+    reason: PreservationReason
+
+
+class PageCleaningStatsModel(_Strict):
+    original_chars: NonNegativeInt
+    cleaned_chars: NonNegativeInt
+    layout_chars_removed: NonNegativeInt
+    normalization_chars_removed: int
+    """original - layout - cleaned; may be negative (NFC can lengthen text)."""
+    replacement_characters: NonNegativeInt
+    """U+FFFD characters in the original page Markdown."""
+
+
+class CleanedPageModel(_Strict):
+    page_number: PositiveInt
+    printed_page: PrintedPageModel | None
+    chapter: ChapterModel | None
+    status: PageStatus
+    markdown: str
+    removed_elements: list[RemovedElementModel]
+    preserved_elements: list[PreservedElementModel]
+    stats: PageCleaningStatsModel
+
+
+class CleanedDocumentStatsModel(_Strict):
+    original_chars: NonNegativeInt
+    cleaned_chars: NonNegativeInt
+    chars_removed: int
+    reduction_percent: float
+    layout_chars_removed: NonNegativeInt
+    normalization_chars_removed: int
+    removed_elements_by_reason: dict[RemovalReason, NonNegativeInt]
+    preserved_elements_by_reason: dict[PreservationReason, NonNegativeInt]
+    pages_by_status: dict[PageStatus, list[PositiveInt]]
+    replacement_characters: NonNegativeInt
+    pages_with_replacement_characters: list[PositiveInt]
+
+
+class CleanedFileV22(_Strict):
+    schema_version: Literal["2.2"]
+    source: CleaningSourceModel
+    cleaner: CleanerModel
+    total_pages: PositiveInt
+    document: DocumentModel
+    pages: list[CleanedPageModel]
+    stats: CleanedDocumentStatsModel
+
+
+def reduction_percent(original: int, removed: int) -> float:
+    """Share of characters removed, in percent, rounded to 2 decimals."""
+    return round(100 * removed / original, 2) if original else 0.0
+
+
+def validate_cleaned_checkpoint(
+    data: object,
+    *,
+    error: type[SchemaValidationError] = SchemaValidationError,
+) -> CleanedFileV22:
+    """Validate a parsed cleaned checkpoint (schema 2.2) and return its model.
+
+    Used for both reading and writing (``cleaning.load_cleaned_json`` and
+    ``cleaning.save_cleaned_json``), so whatever can be written can be read.
+    Same two phases as ``validate_checkpoint``: strict structure, then
+    consistency (page numbering, element offsets and overlaps, status rules,
+    statistics arithmetic, canonical Markdown, document identity).
+
+    Consistency is checked *within* the file. Whether ``source.sha256`` and the
+    removal records match a real 2.1 file is a separate check that needs that
+    file: ``cleaning.verify_cleaned_against_source``.
+    """
+    if not isinstance(data, Mapping):
+        raise error([("", f"expected a JSON object, got {type(data).__name__}")])
+    data = dict(data)
+    version = data.get("schema_version")
+    if version != CLEANED_SCHEMA_VERSION:
+        hint = (
+            "; this is an extraction or enriched checkpoint, not a cleaned one"
+            if version in SUPPORTED_SCHEMA_VERSIONS
+            else ""
+        )
+        raise error(
+            [
+                (
+                    "schema_version",
+                    f"expected {CLEANED_SCHEMA_VERSION!r}, got {version!r}{hint}",
+                )
+            ]
+        )
+    problems = list(_surrogate_problems(data)) if _may_contain_surrogate(data) else []
+    try:
+        model = CleanedFileV22.model_validate(data)
+    except ValidationError as exc:
+        problems += [
+            (_location(item["loc"]), item["msg"])
+            for item in exc.errors(include_url=False)
+        ]
+        raise error(problems, consistency_checked=False) from exc
+
+    problems += _cleaned_problems(model)
+    if problems:
+        raise error(problems)
+    return model
+
+
+def _cleaned_problems(model: CleanedFileV22) -> Iterator[Problem]:
+    yield from _page_sequence_problems(model)
+    yield from _document_problems(
+        model.document, model.document.filename, model.total_pages
+    )
+    for index, page in enumerate(model.pages):
+        yield from _cleaned_page_problems(model, index, page)
+    yield from _cleaned_stats_problems(model)
+
+
+def _cleaned_page_problems(
+    model: CleanedFileV22, index: int, page: CleanedPageModel
+) -> Iterator[Problem]:
+    where = _page_location(index)
+    stats = page.stats
+    if page.printed_page is not None:
+        yield from _label_problems(f"{where}.printed_page", page.printed_page)
+    yield from _chapter_problems(where, page, model.total_pages)
+    yield from _element_problems(where, page)
+
+    if stats.cleaned_chars != len(page.markdown):
+        yield (
+            f"{where}.stats.cleaned_chars",
+            f"{stats.cleaned_chars} but the Markdown has {len(page.markdown)} chars",
+        )
+    removed_chars = sum(len(item.text) for item in page.removed_elements)
+    if stats.layout_chars_removed != removed_chars:
+        yield (
+            f"{where}.stats.layout_chars_removed",
+            f"{stats.layout_chars_removed} but removed elements total {removed_chars}",
+        )
+    expected = stats.original_chars - stats.layout_chars_removed - stats.cleaned_chars
+    if stats.normalization_chars_removed != expected:
+        yield (
+            f"{where}.stats.normalization_chars_removed",
+            f"{stats.normalization_chars_removed}, expected {expected} "
+            "(original - layout - cleaned)",
+        )
+    replacement = page.markdown.count(_REPLACEMENT_CHARACTER) + sum(
+        item.text.count(_REPLACEMENT_CHARACTER) for item in page.removed_elements
+    )
+    if stats.replacement_characters != replacement:
+        yield (
+            f"{where}.stats.replacement_characters",
+            f"{stats.replacement_characters}, but the cleaned Markdown and removed "
+            f"text hold {replacement}",
+        )
+    if normalize_markdown(page.markdown) != page.markdown:
+        yield (
+            f"{where}.markdown",
+            "is not in normalized form (edited after cleaning?)",
+        )
+    yield from _status_problems(where, page)
+
+
+def _element_problems(where: str, page: CleanedPageModel) -> Iterator[Problem]:
+    original = page.stats.original_chars
+    seen: dict[int, str] = {}
+    spans: list[tuple[int, int, str]] = []
+    for kind, elements in (
+        ("removed_elements", page.removed_elements),
+        ("preserved_elements", page.preserved_elements),
+    ):
+        previous_start = -1
+        for position, element in enumerate(elements):
+            location = f"{where}.{kind}[{position}]"
+            start, end = element.pos
+            if element.box_index in seen:
+                yield (
+                    f"{location}.box_index",
+                    f"box {element.box_index} already listed in {seen[element.box_index]}",
+                )
+            seen.setdefault(element.box_index, kind)
+            if not start < end <= original:
+                yield (
+                    f"{location}.pos",
+                    f"offsets {element.pos} empty or outside original Markdown of "
+                    f"length {original}",
+                )
+                continue
+            if start < previous_start:
+                yield f"{location}.pos", "elements are not in offset order"
+            previous_start = start
+            spans.append((start, end, location))
+    for element_position, removed in enumerate(page.removed_elements):
+        location = f"{where}.removed_elements[{element_position}]"
+        start, end = removed.pos
+        if len(removed.text) != end - start:
+            yield (
+                f"{location}.text",
+                f"has {len(removed.text)} chars but offsets {removed.pos} span "
+                f"{end - start}",
+            )
+        if not removed.text.strip():
+            yield f"{location}.text", "is blank; blank boxes are never removed"
+        if removed.reason in _HEADER_ONLY_REASONS and removed.class_ != "page-header":
+            yield (
+                f"{location}.reason",
+                f"{removed.reason!r} applies to page headers only",
+            )
+        label = page.printed_page
+        if removed.reason == "printed-page-label" and (
+            label is None or label.box_index != removed.box_index
+        ):
+            yield f"{location}.reason", "box is not the page's printed-label box"
+    spans.sort()
+    for (_, previous_end, previous), (start, _, location) in itertools.pairwise(spans):
+        if start < previous_end:
+            yield f"{location}.pos", f"overlaps {previous}"
+
+
+def _status_problems(where: str, page: CleanedPageModel) -> Iterator[Problem]:
+    location = f"{where}.status"
+    has_text = bool(page.markdown.strip())
+    reasons = {item.reason for item in page.removed_elements}
+    status = page.status
+    if status == "originally-empty":
+        if page.markdown or page.removed_elements or page.preserved_elements:
+            yield location, "originally-empty pages have no Markdown and no elements"
+        if page.stats.replacement_characters:
+            yield location, "originally-empty pages have no replacement characters"
+        return
+    if status == "content":
+        if not has_text:
+            yield location, "'content' but the cleaned Markdown is blank"
+        return
+    if has_text:
+        yield location, f"{status!r} but the cleaned Markdown has text"
+    if not page.removed_elements:
+        yield location, f"{status!r} needs removed elements (else originally-empty)"
+    clean_blank_notice = (
+        "blank-page-notice" in reasons
+        and "unreadable-text" not in reasons
+        and page.stats.replacement_characters == 0
+    )
+    if status == "intentionally-blank" and not clean_blank_notice:
+        yield (
+            location,
+            "'intentionally-blank' needs a removed blank-page notice and no "
+            "unreadable or damaged content",
+        )
+    if status == "empty-after-cleaning" and clean_blank_notice:
+        yield location, "should be 'intentionally-blank'"
+
+
+def _cleaned_stats_problems(model: CleanedFileV22) -> Iterator[Problem]:
+    stats = model.stats
+    pages = model.pages
+    original = sum(page.stats.original_chars for page in pages)
+    cleaned = sum(page.stats.cleaned_chars for page in pages)
+    layout = sum(page.stats.layout_chars_removed for page in pages)
+    replacement = sum(page.stats.replacement_characters for page in pages)
+    expected: dict[str, object] = {
+        "original_chars": original,
+        "cleaned_chars": cleaned,
+        "chars_removed": original - cleaned,
+        "reduction_percent": reduction_percent(original, original - cleaned),
+        "layout_chars_removed": layout,
+        "normalization_chars_removed": original - cleaned - layout,
+        "replacement_characters": replacement,
+        "removed_elements_by_reason": {
+            reason: sum(
+                item.reason == reason
+                for page in pages
+                for item in page.removed_elements
+            )
+            for reason in REMOVAL_REASONS
+        },
+        "preserved_elements_by_reason": {
+            reason: sum(
+                item.reason == reason
+                for page in pages
+                for item in page.preserved_elements
+            )
+            for reason in PRESERVATION_REASONS
+        },
+        "pages_by_status": {
+            status: [page.page_number for page in pages if page.status == status]
+            for status in PAGE_STATUSES
+        },
+        "pages_with_replacement_characters": [
+            page.page_number for page in pages if page.stats.replacement_characters
+        ],
+    }
+    for field, value in expected.items():
+        if getattr(stats, field) != value:
+            yield f"stats.{field}", f"does not match the pages (expected {value!r})"
 
 
 # ---------------------------------------------------------------------------

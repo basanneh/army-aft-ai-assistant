@@ -535,25 +535,34 @@ def read_checkpoint_json(path: str | Path) -> Any:
     keys (at any nesting level), integers beyond Python's digit limit, and
     nesting too deep to parse.
 
+    The whole file is read into memory; no size limit is applied here.
+
     Raises:
         OSError: The file cannot be read.
         InvalidExtractionFileError: The file is not valid, unambiguous JSON.
     """
-    raw = Path(path).read_bytes()
+    return parse_checkpoint_json(Path(path).read_bytes(), str(path))
+
+
+def parse_checkpoint_json(raw: bytes, source: str) -> Any:
+    """Parse checkpoint JSON from bytes already read (``source`` names them).
+
+    Lets a caller hash and parse the *same* bytes (AFT-006 provenance). Same
+    failures as ``read_checkpoint_json``.
+
+    Raises:
+        InvalidExtractionFileError: The bytes are not valid, unambiguous JSON.
+    """
     try:
         return json.loads(raw.decode("utf-8"), object_pairs_hook=_reject_duplicate_keys)
     except _DuplicateKeyError as exc:
         reason = f"duplicate JSON key {exc.key!r} (each key may appear only once)"
-        raise InvalidExtractionFileError([(str(path), reason)]) from exc
+        raise InvalidExtractionFileError([(source, reason)]) from exc
     except UnicodeDecodeError as exc:
-        raise InvalidExtractionFileError(
-            [(str(path), f"not valid UTF-8: {exc}")]
-        ) from exc
+        raise InvalidExtractionFileError([(source, f"not valid UTF-8: {exc}")]) from exc
     except RecursionError as exc:
         raise InvalidExtractionFileError(
-            [(str(path), "JSON nesting is too deep to parse")]
+            [(source, "JSON nesting is too deep to parse")]
         ) from exc
     except ValueError as exc:  # JSONDecodeError, integer digit limit
-        raise InvalidExtractionFileError(
-            [(str(path), f"not valid JSON: {exc}")]
-        ) from exc
+        raise InvalidExtractionFileError([(source, f"not valid JSON: {exc}")]) from exc
