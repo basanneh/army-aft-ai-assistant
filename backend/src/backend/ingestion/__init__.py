@@ -1,5 +1,18 @@
 """Document ingestion: turning source publications into structured data."""
 
+from backend.ingestion.cleaning import (
+    CleanedDocument,
+    CleanedPage,
+    CleaningSource,
+    PreservedElement,
+    RemovedElement,
+    clean_document,
+    clean_enriched_file,
+    load_cleaned_json,
+    save_cleaned_json,
+    verify_cleaned_against_source,
+)
+from backend.ingestion.markdown_normalization import normalize_markdown
 from backend.ingestion.metadata import (
     ENRICHED_SCHEMA_VERSION,
     Chapter,
@@ -34,11 +47,26 @@ from backend.ingestion.pdf_extractor import (
     write_json_atomic,
 )
 from backend.ingestion.schema import (
+    CLEANED_SCHEMA_VERSION,
     SchemaValidationError,
     validate_checkpoint,
+    validate_cleaned_checkpoint,
 )
 
 __all__ = [
+    "CLEANED_SCHEMA_VERSION",
+    "CleanedDocument",
+    "CleanedPage",
+    "CleaningSource",
+    "PreservedElement",
+    "RemovedElement",
+    "clean_document",
+    "clean_enriched_file",
+    "load_cleaned_json",
+    "normalize_markdown",
+    "save_cleaned_json",
+    "validate_cleaned_checkpoint",
+    "verify_cleaned_against_source",
     "ENRICHED_SCHEMA_VERSION",
     "Chapter",
     "DocumentMetadata",

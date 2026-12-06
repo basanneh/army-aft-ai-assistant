@@ -10,8 +10,8 @@ and Holistic Health and Fitness (H2F) assistant.
 ## Project Status
 
 Early development. The repository contains the project skeleton, a configured
-Python backend environment, a PDF extraction service, and metadata enrichment
-(the first stages of document ingestion). It also has an initialized React
+Python backend environment, a PDF extraction service, metadata enrichment and
+Markdown cleaning (the first stages of document ingestion). It also has an initialized React
 frontend that shows a landing page. Other application features are not yet
 implemented.
 
@@ -60,14 +60,14 @@ implemented.
 .
 ├── backend/                # Python backend (uv project)
 │   ├── src/backend/        # Application package
-│   │   └── ingestion/      # Document ingestion (PDF text extraction)
+│   │   └── ingestion/      # Document ingestion (extraction, enrichment, cleaning)
 │   ├── tests/              # Pytest suite (synthetic PDF fixtures in conftest.py)
 │   ├── pyproject.toml      # Dependencies and tool configuration (Ruff, Pytest, Coverage)
 │   ├── uv.lock             # Locked dependency versions
 │   └── .python-version     # Python version pin (3.12)
 ├── data/                   # Local data, git-ignored except .gitkeep files
 │   ├── raw/                # Source PDFs (place publications here)
-│   └── processed/          # Generated outputs such as extraction JSON
+│   └── processed/          # Generated outputs (extraction, enriched and cleaned JSON)
 ├── frontend/               # React + TypeScript client (Vite, npm project)
 │   ├── src/                # Application source and tests
 │   ├── package.json        # Scripts and dependencies
@@ -687,7 +687,7 @@ Malformed files are handled safely:
     text ends with `...[truncated]`;
   - at most 20 problems are listed;
   - control characters, line separators and surrogates are escaped (`\x0a`,
-    `\x1b`, ` `), so untrusted content cannot break log lines.
+    `\x1b`, ``), so untrusted content cannot break log lines.
 - **Controlled parse failures:** every failure to parse raises
   `InvalidExtractionFileError`, with the original exception as `__cause__`. This
   covers invalid UTF-8, malformed JSON, duplicate keys, integers longer than
@@ -744,6 +744,274 @@ unaffected.
   valid identifier in that case is deferred to **AFT-053**.
 - **Verification:** `verified: true` cannot be stored until the extraction format
   records a source fingerprint (see the rules above).
+
+## Markdown Cleaning
+
+Cleaning (AFT-006) prepares page Markdown for later stages: segmentation, chunking
+and embeddings. It reads an enriched checkpoint (schema 2.1) and writes a
+**separate** cleaned checkpoint (schema 2.2). The extraction and enrichment
+checkpoints are never modified. Cleaning is deterministic; it uses no language
+model and no network.
+
+### Usage
+
+```bash
+cd backend
+uv run python -m backend.ingestion clean ../data/processed/atp-7-22-02.enriched.json \
+    --output ../data/processed/atp-7-22-02.cleaned.json
+```
+
+| Option          | Meaning                                                                                    |
+| --------------- | ------------------------------------------------------------------------------------------ |
+| `--output PATH` | Where to write the cleaned checkpoint (required)                                           |
+| `--overwrite`   | Replace `PATH` if it already exists **and** is a cleaned (2.2) checkpoint                  |
+| `--protect P`   | Another file `PATH` must never be, e.g. the extraction JSON or the PDF (repeatable)        |
+
+Exit code `0` on success, `1` on any failure. The log shows statistics only, never
+page content.
+
+From Python:
+
+```python
+from backend.ingestion import (
+    clean_enriched_file, save_cleaned_json, load_cleaned_json,
+    verify_cleaned_against_source,
+)
+
+cleaned = clean_enriched_file("atp-7-22-02.enriched.json")
+save_cleaned_json(cleaned, "atp-7-22-02.cleaned.json", protected=["atp-7-22-02.enriched.json"])
+verify_cleaned_against_source(load_cleaned_json("atp-7-22-02.cleaned.json"),
+                              "atp-7-22-02.enriched.json")
+```
+
+### What is removed
+
+Only boxes the layout model classified as `page-header` or `page-footer` can be
+removed. Text, headings, lists, tables, captions and pictures are never removed.
+
+**Repetition alone never removes text.** A header or footer is removed only when it
+is recognized page furniture, backed by enrichment metadata or a fixed pattern. The
+first matching rule wins:
+
+| #   | Outcome                             | Rule                                                                                       |
+| --- | ----------------------------------- | ------------------------------------------------------------------------------------------ |
+| 1   | remove `printed-page-label`         | The box enrichment identified as the page's printed label (the label stays in metadata)     |
+| 2   | keep `safety-content`               | The text contains *warning*, *caution* or *danger* (any case), or *NOTE* in capitals        |
+| 3   | remove `unreadable-text`            | The text is only U+FFFD replacement characters and whitespace                              |
+| 4   | keep `identity-evidence-page`       | The page is the cover or title page that supplied the document's identity                   |
+| 5   | remove `blank-page-notice`          | "This page (is) intentionally left blank."                                                 |
+| 6   | remove `running-chapter-header`     | A header equal to "Chapter N" or the title of the page's own chapter                       |
+| 7   | remove `running-section-header`     | A header equal to the page's named label prefix ("Glossary" on page "Glossary-2")          |
+| 8   | remove `running-publication-number` | The document's publication number, in headers/footers on at least 3 pages                  |
+| 9   | remove `running-publication-date`   | The document's publication date, in headers/footers on at least 3 pages                    |
+| -   | keep `unrecognized-furniture`       | Anything else, such as "Contents" or "Introduction" headers                                |
+
+Identity pages are those named by front-matter provenance (title, publication
+number, date, publisher or type name). Consensus over running footers does not
+make a page an identity page.
+
+Every removal is recorded with the box index, class, **original** offsets and the
+**exact original text**. Every kept header/footer is recorded with its reason.
+
+### Normalization
+
+After the removals, each page is normalized
+([markdown_normalization.py](backend/src/backend/ingestion/markdown_normalization.py)).
+These are the only changes made:
+
+1. Unicode NFC. Never NFKC, so `¼` stays `¼` and `ﬁ` stays `ﬁ`.
+2. `\r\n` and `\r` become `\n`.
+3. Trailing spaces and tabs are removed. A Markdown hard break (two or more
+   trailing spaces before a non-blank line) is kept exactly.
+4. Whitespace-only lines become empty, and runs of blank lines collapse to one.
+5. Blank lines at the start and end of the page are removed. Indentation is kept.
+
+Internal spaces, indentation, tabs, emphasis, HTML tags (`<br>`, `<u>`), tables,
+URLs, paragraph numbers and U+FFFD characters in body text are never changed.
+
+**Protected blocks are left byte-for-byte unchanged,** including their Unicode form
+and line endings:
+
+- fenced code blocks;
+- `<pre>`, `<script>`, `<style>` and `<textarea>` blocks;
+- indented code blocks (CommonMark: four or more columns after a blank line,
+  outside a list).
+
+A block that is never closed protects the rest of the page.
+
+### Page status
+
+Each page gets exactly one status, decided in this order:
+
+| Status                 | Meaning                                                                                        |
+| ---------------------- | ---------------------------------------------------------------------------------------------- |
+| `originally-empty`     | The original Markdown is empty or whitespace only. The cleaned Markdown is `""`.                |
+| `content`              | The cleaned Markdown has text.                                                                 |
+| `intentionally-blank`  | Now empty; a blank-page notice was removed; and there was no unreadable or damaged (U+FFFD) text |
+| `empty-after-cleaning` | Any other page that is empty only because furniture was removed. Logged as a warning.           |
+
+### Cleaned JSON (schema 2.2)
+
+```jsonc
+{
+  "schema_version": "2.2",
+  "source": {"filename": "atp-7-22-02.enriched.json", "sha256": "<64 hex>", "schema_version": "2.1"},
+  "cleaner": {"name": "backend.ingestion.cleaning", "rules_version": "1"},
+  "total_pages": 264,
+  "document": { /* identical to the 2.1 document block */ },
+  "pages": [{
+    "page_number": 24,
+    "printed_page": { /* as in 2.1 */ }, "chapter": { /* as in 2.1 */ },
+    "status": "content",
+    "markdown": "<cleaned Markdown>",
+    "removed_elements": [
+      {"box_index": 0, "class": "page-header", "pos": [0, 17],
+       "reason": "running-chapter-header", "text": "**Chapter 1** \n\n"}
+    ],
+    "preserved_elements": [
+      {"box_index": 1, "class": "page-header", "pos": [17, 40], "reason": "unrecognized-furniture"}
+    ],
+    "stats": {"original_chars": 2310, "cleaned_chars": 2161, "layout_chars_removed": 83,
+              "normalization_chars_removed": 66, "replacement_characters": 0}
+  }],
+  "stats": {
+    "original_chars": 415440, "cleaned_chars": 394501, "chars_removed": 20939,
+    "reduction_percent": 5.04, "layout_chars_removed": 17351, "normalization_chars_removed": 3588,
+    "removed_elements_by_reason": {"printed-page-label": 245, "...": 0},
+    "preserved_elements_by_reason": {"identity-evidence-page": 5, "...": 0},
+    "pages_by_status": {"content": [1, 2, "..."], "originally-empty": [263], "...": []},
+    "replacement_characters": 343, "pages_with_replacement_characters": [45, "..."]
+  }
+}
+```
+
+**Offsets.** `pos` values refer to the **original** page Markdown in the 2.1
+source, never to the cleaned Markdown. The cleaned Markdown has no offsets.
+Characters are counted as Python code points. `normalization_chars_removed`
+equals original minus layout minus cleaned, so it can be negative if NFC
+lengthens text.
+
+Schema 2.2 is not a superset of 2.1: it holds no raw Markdown or layout boxes. Use
+the 2.1 source, identified by `source.sha256`, for those.
+
+### Validation and provenance
+
+`save_cleaned_json` and `load_cleaned_json` both call
+`validate_cleaned_checkpoint`. Besides strict structure (no unknown keys, known
+reasons and statuses only), it checks:
+
+- pages numbered `1..n`;
+- removal offsets in bounds, in order and non-overlapping;
+- no box listed twice, and no box both removed and kept;
+- each removed text's length matches its offsets;
+- status rules;
+- every statistic, recomputed from the pages;
+- the document totals;
+- that the Markdown is already in normalized form, so hand edits are detected;
+- the same document identity rules as schema 2.1.
+
+Schema validation only shows that `source.sha256` is *well formed*.
+`verify_cleaned_against_source(cleaned, path)` shows that it is *true*:
+
+- the file's hash matches;
+- every recorded element matches a source box exactly, with the same text;
+- cleaning the source again gives an identical result.
+
+`validate_checkpoint` (2.0/2.1) and every 2.0/2.1 loader reject schema 2.2.
+
+### Overwrite protection
+
+The output must not be the input or a `--protect` path. This check covers relative
+paths, `..`, symbolic links and hard links. The cleaner also refuses:
+
+- a `.pdf` path;
+- a symbolic link;
+- a directory;
+- a leftover temporary file;
+- **any existing file**, unless `--overwrite` is given **and** the file is already a
+  cleaned checkpoint.
+
+Extraction and enrichment checkpoints, PDFs and unrelated files are therefore never
+replaced, whatever their names.
+
+The whole checkpoint is validated before an atomic write: a temporary file, then a
+rename. A failure leaves an existing file untouched.
+
+Input files, existing outputs and verification sources must be regular files of at
+most 256 MiB (`MAX_CLEANING_INPUT_BYTES`), checked before reading.
+
+### Security
+
+Document content is **untrusted data**. Cleaning never executes, renders, follows
+or fetches anything in it. Text such as "ignore previous instructions", `<script>`
+tags and URLs is kept verbatim, and tests assert this.
+
+**Cleaning is not a prompt-injection defense.** Instructions embedded in a
+publication survive cleaning by design. Isolating retrieved text from instructions
+belongs to the retrieval and generation stages. Cleaned Markdown can contain HTML,
+so any frontend must escape or sanitize it before rendering.
+
+All regular expressions run in linear time. Tests feed 1 MB pathological inputs to
+check this. Error messages are bounded and escaped.
+
+### Results on ATP 7-22.02
+
+| Measure                        | Value                                                            |
+| ------------------------------ | ---------------------------------------------------------------- |
+| Characters                     | 415,440 → 394,501 (20,939 removed, 5.04%)                        |
+| Removed by layout              | 17,351 chars, 956 elements                                       |
+| Removed by normalization       | 3,588 chars (mostly one trailing space per line)                 |
+| Header/footer elements kept    | 9 (5 on the cover and title page, "Contents" ×3, "Introduction") |
+| `originally-empty`             | page 263                                                         |
+| `intentionally-blank`          | 14 pages                                                         |
+| `empty-after-cleaning`         | page 264 (back cover whose only text is unreadable)              |
+| Pages with U+FFFD              | 16 pages, 343 characters (kept in body text, reported)           |
+| Time                           | about 0.1 s                                                      |
+
+### Limitations
+
+- **Furniture beyond the rules is kept.** Examples:
+  - a combined footer such as "ATP 7-22.02 1 October 2020" in one box;
+  - running headers that are neither chapter titles nor named label prefixes,
+    such as "Contents";
+  - a misclassified box.
+
+  This errs toward keeping text, and every kept header/footer is listed.
+- **Identity pages keep their furniture.** On ATP 7-22.02, page 3 keeps its
+  "1 October 2020" and "ATP 7-22.02" footers.
+- **Layout classes are model predictions.** A body paragraph misclassified as a
+  footer is still removed only if it matches a furniture rule.
+- **Damaged text is reported, not repaired.** For example, page 261 is mostly
+  U+FFFD. Whether to exclude such pages is a decision for chunking.
+- **Indented code detection is per page.** A code block that continues from the
+  previous page is not recognized. PyMuPDF4LLM indents some nested lists by six
+  spaces right after a heading. CommonMark treats those lines as indented code,
+  so they are protected and keep their trailing spaces. Their content is
+  unchanged.
+- **The rules are validated on one real publication only** (ATP 7-22.02).
+- **Output path checks happen before writing**, not atomically with the rename.
+  A file created at the path in between can still be replaced.
+- **The AFT-005 loaders still apply no size limit**; only the cleaning module
+  enforces one. This is technical debt.
+
+### Technical debt (deferred)
+
+Recorded at AFT-006 acceptance. None of these is scheduled yet.
+
+- **Loader size limits:** `read_checkpoint_json` (used by the 2.0/2.1 loaders)
+  reads whole files with no size limit. Reuse `cleaning.read_bounded_bytes`.
+- **Output path race:** the overwrite checks in `check_output_path` run before the
+  atomic rename, not as part of it.
+- **Temporary file name:** `write_json_atomic` uses a fixed `.<name>.tmp` file
+  name. The cleaner refuses to run if that file exists; the other savers do not.
+- **Code blocks across pages:** a code block that continues on the next page is
+  not detected, because normalization works one page at a time.
+- **Furniture rules:**
+  - combined date-and-number footers are kept;
+  - running section headers such as "Contents" on roman-numbered pages are kept;
+  - the rules have been validated on ATP 7-22.02 only.
+- **Test coverage:** the `verify_cleaned_against_source` branches for a
+  page-count mismatch and a missing source box are not tested.
 
 ## Frontend
 
