@@ -1,4 +1,4 @@
-"""Command-line interface for PDF extraction, metadata enrichment and cleaning.
+"""Command-line interface for PDF extraction, enrichment, cleaning and segmentation.
 
 Usage (from ``backend/``)::
 
@@ -15,6 +15,10 @@ Usage (from ``backend/``)::
     # Clean an enriched checkpoint into a separate cleaned checkpoint (AFT-006)
     uv run python -m backend.ingestion clean OUTPUT.enriched.json \\
         --output OUTPUT.cleaned.json
+
+    # Segment a cleaned checkpoint into hierarchical sections (AFT-007)
+    uv run python -m backend.ingestion segment OUTPUT.cleaned.json \\
+        --output OUTPUT.segmented.json
 
 Exit codes: 0 on success, 1 on invalid input or failure. Missing metadata only
 produces warnings.
@@ -50,7 +54,8 @@ from backend.ingestion.pdf_extractor import (
     load_extraction_json,
     save_extraction_json,
 )
-from backend.ingestion.schema import SchemaValidationError
+from backend.ingestion.schema import SEGMENTED_SCHEMA_VERSION, SchemaValidationError
+from backend.ingestion.segmentation import save_segmented_json, segment_cleaned_file
 
 logger = logging.getLogger(__name__)
 
@@ -62,6 +67,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _enrich_command(args[1:])
     if args and args[0] == "clean":
         return _clean_command(args[1:])
+    if args and args[0] == "segment":
+        return _segment_command(args[1:])
     return _extract_command(args)
 
 
@@ -271,6 +278,60 @@ def _clean_command(argv: Sequence[str]) -> int:
         logger.error("%s", exc)
         return 1
     except OSError as exc:
+        logger.error("%s", exc)
+        return 1
+    return 0
+
+
+def _segment_command(argv: Sequence[str]) -> int:
+    parser = argparse.ArgumentParser(
+        prog="python -m backend.ingestion segment",
+        description="Segment the page Markdown of a cleaned checkpoint (schema 2.2) "
+        "into hierarchical sections in a separate segmented checkpoint (schema "
+        "2.3). The input is never modified; an existing file is replaced only "
+        "with --overwrite and only if it is already a segmented checkpoint.",
+    )
+    parser.add_argument(
+        "cleaned_json", type=Path, help="Cleaned checkpoint (schema 2.2)."
+    )
+    parser.add_argument(
+        "-o",
+        "--output",
+        type=Path,
+        required=True,
+        help="Path of the segmented JSON file to write (e.g. NAME.segmented.json).",
+    )
+    parser.add_argument(
+        "--overwrite",
+        action="store_true",
+        help="Replace OUTPUT if it is an existing segmented checkpoint.",
+    )
+    parser.add_argument(
+        "--protect",
+        type=Path,
+        action="append",
+        default=[],
+        metavar="PATH",
+        help="Another file OUTPUT must never be, e.g. the enriched JSON or the PDF "
+        "(repeatable). The input is always protected.",
+    )
+    args = parser.parse_args(argv)
+
+    _configure_logging()
+    protected = [args.cleaned_json, *args.protect]
+    try:
+        # Checked before the work and again (by save_segmented_json) before writing.
+        check_output_path(
+            args.output,
+            protected=protected,
+            overwrite=args.overwrite,
+            schema_version=SEGMENTED_SCHEMA_VERSION,
+        )
+        segmented = segment_cleaned_file(args.cleaned_json)
+        save_segmented_json(
+            segmented, args.output, protected=protected, overwrite=args.overwrite
+        )
+    except (ProtectedPathError, SchemaValidationError, OSError) as exc:
         logger.error("%s", exc)
         return 1
     return 0

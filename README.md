@@ -10,8 +10,9 @@ and Holistic Health and Fitness (H2F) assistant.
 ## Project Status
 
 Early development. The repository contains the project skeleton, a configured
-Python backend environment, a PDF extraction service, metadata enrichment and
-Markdown cleaning (the first stages of document ingestion). It also has an initialized React
+Python backend environment, a PDF extraction service, metadata enrichment,
+Markdown cleaning and section segmentation (the first stages of document
+ingestion). Chunking, embeddings and retrieval are not implemented yet. It also has an initialized React
 frontend that shows a landing page. Other application features are not yet
 implemented.
 
@@ -60,14 +61,14 @@ implemented.
 .
 ├── backend/                # Python backend (uv project)
 │   ├── src/backend/        # Application package
-│   │   └── ingestion/      # Document ingestion (extraction, enrichment, cleaning)
+│   │   └── ingestion/      # Document ingestion (extraction, enrichment, cleaning, segmentation)
 │   ├── tests/              # Pytest suite (synthetic PDF fixtures in conftest.py)
 │   ├── pyproject.toml      # Dependencies and tool configuration (Ruff, Pytest, Coverage)
 │   ├── uv.lock             # Locked dependency versions
 │   └── .python-version     # Python version pin (3.12)
 ├── data/                   # Local data, git-ignored except .gitkeep files
 │   ├── raw/                # Source PDFs (place publications here)
-│   └── processed/          # Generated outputs (extraction, enriched and cleaned JSON)
+│   └── processed/          # Generated outputs (extraction, enriched, cleaned and segmented JSON)
 ├── frontend/               # React + TypeScript client (Vite, npm project)
 │   ├── src/                # Application source and tests
 │   ├── package.json        # Scripts and dependencies
@@ -1012,6 +1013,345 @@ Recorded at AFT-006 acceptance. None of these is scheduled yet.
   - the rules have been validated on ATP 7-22.02 only.
 - **Test coverage:** the `verify_cleaned_against_source` branches for a
   page-count mismatch and a missing source box are not tested.
+- **Bounded read buffer (found during AFT-007):** `read_bounded_bytes` calls
+  `file.read(limit + 1)`, so CPython asks for a 256 MiB buffer on every read
+  before shrinking it to the file size. On Linux the pages stay untouched
+  (resident memory grows by under 1 MB for the 818 KB checkpoint), but traced
+  memory peaks at 268 MB, and systems with strict overcommit or commit-charge
+  limits may fail the allocation. Fix: read `min(size, limit) + 1` bytes, or read
+  in chunks. Not changed in AFT-007 (an AFT-006 utility); scheduled as
+  technical debt for **AFT-029**.
+
+## Section Segmentation
+
+AFT-007 splits the cleaned page Markdown (schema 2.2) into **hierarchical
+sections** in a separate checkpoint (schema 2.3). Upstream files are never
+modified. Segmentation is deterministic: no LLM, no network, no new
+dependencies. It is the input for chunking (AFT-008), which is **not**
+implemented yet.
+
+### Usage
+
+From `backend/`:
+
+```bash
+uv run python -m backend.ingestion segment ../data/processed/atp-7-22-02.cleaned.json \
+    --output ../data/processed/atp-7-22-02.segmented.json
+```
+
+- `--overwrite` replaces OUTPUT only if it is already a segmented (2.3) checkpoint.
+- `--protect PATH` (repeatable) names another file OUTPUT must never be. The input
+  is always protected.
+- Exit code 0 on success, 1 on invalid input or a refused path.
+
+```python
+from backend.ingestion import (
+    load_segmented_json,
+    save_segmented_json,
+    segment_cleaned_file,
+    verify_segmented_against_source,
+)
+
+segmented = segment_cleaned_file("../data/processed/atp-7-22-02.cleaned.json")
+save_segmented_json(segmented, "../data/processed/atp-7-22-02.segmented.json")
+loaded = load_segmented_json("../data/processed/atp-7-22-02.segmented.json")
+verify_segmented_against_source(loaded, "../data/processed/atp-7-22-02.cleaned.json")
+```
+
+### How it works
+
+1. **Regions** come only from authoritative page metadata (AFT-004), in this order:
+
+   | Page | Region key | Kind |
+   | --- | --- | --- |
+   | Has chapter metadata | `chapter-<n>` | `chapter` |
+   | Before the first chapter page | `front-matter` | `front-matter` |
+   | After the last chapter page, with a `named` or `appendix` printed label | slug of the label prefix: `source-notes`, `glossary`, `references`, `index`, `appendix-a` | `back-matter` |
+   | Any other page with content | `unassigned-p<first page>`, shared by consecutive such pages, with a `missing-region-metadata` warning | `unassigned` |
+   | No content (blank or empty) | `null`; owns nothing | — |
+
+   A section never crosses a region boundary, so chapters are never connected.
+   Unassigned content is never merged into a neighboring chapter.
+2. **Protected lines** are found once over all content pages joined together, so
+   a code block opened on one page still protects the next page. No heading
+   inside a protected block is a boundary.
+3. **Boundaries.** Every other ATX heading line starts a section. A section owns
+   everything from the first character of its heading line up to the next
+   boundary, across pages, within its region. Content before a region's first
+   heading belongs to one `preamble` section (no heading, no title). Content at the
+   top of a page before its first heading continues the section open on the
+   previous page (for example, figure captions).
+4. **Hierarchy** (`schema.replay_hierarchy`): a stack per region. Each heading's
+   parent is the **nearest preceding heading in the same region with a lower
+   level**. Heading levels are used exactly as extracted. Skipped levels
+   (level 1 → level 3) produce no invented intermediate section, only a
+   `skipped-level` warning.
+
+### Supported Markdown
+
+Reference: CommonMark 0.31.2. **Full compliance is not claimed.**
+
+| Construct | Behavior |
+| --- | --- |
+| ATX headings, levels 1-6 | Boundary. 0-3 spaces of indentation; closing `#` sequence removed; `#`, `## ##` are empty headings (warning) |
+| `#5`, `\# x`, `####### x`, 4+ spaces or a tab of indentation | Not a heading |
+| Fenced code (backticks, tildes), indented code | Protected |
+| HTML type 1: `<pre>`, `<script>`, `<style>`, `<textarea>` | Protected to the closing tag |
+| HTML type 2: `<!-- -->` comment | Protected to `-->` |
+| HTML types 3-5: `<? ?>`, `<!DECL >`, `<![CDATA[ ]]>` | Protected to the terminator |
+| HTML type 6: block tags (`<div>`, `<table>`, `<p>`, `<details>`, `<section>`, ...) | Protected to the next blank line |
+| Unclosed protected block | Protected to the **end of the document**, warning `unclosed-protected-block` |
+| `> # x`, `- # x`, `1. # x`, a table row `\| # x \|` | Not a boundary, warning `heading-in-container` |
+| Heading indented 1-3 spaces inside a list | Not a boundary, warning `heading-in-container` |
+| **Not supported:** HTML type 7 (any other tag alone on a line, such as `<custom-tag>`) | A heading right after it **does** split (tested) |
+| **Not supported:** Setext headings (`Title` / `===`) | Never a boundary; warning `possible-setext-heading` |
+| **Not supported:** nested container semantics (lazy continuation, lists inside quotes) | Line-prefix checks only |
+
+The extended HTML protection is a keyword on the shared utility,
+`protected_line_numbers(text, extended_html=True)`. The default is unchanged,
+so AFT-006 normalization output does not change; regression tests check this.
+
+### Hierarchy and the publication's real structure
+
+Markdown heading levels come from PyMuPDF font-size heuristics, **not** from the
+publication's structure. On ATP 7-22.02:
+
+- `##### Chapter 5` (level 5) comes before the chapter title `### Conditioning
+  Drills` (level 3). The label becomes a heading-only root section.
+- Drill groups such as `##### CONDITIONING DRILL 1 (CD1)` are level 5, but their
+  exercises (`#### 1. POWER JUMP`) are level 4, so the exercises become
+  siblings of the drill group, not its children.
+
+Levels are **never rewritten**. Instead, every **level inversion** is reported
+in `stats.level_inversions` and as a `level-inversion` warning: a heading
+followed by one whose level lies strictly between its parent's level and its
+own. `chapter_label` is true when the heading text is exactly `Chapter N` and
+N is the page's **metadata** chapter number (checked, not guessed).
+
+**Known limitation, deferred to AFT-009 (chunk metadata):** after the first
+drill group of a chapter, later drill groups follow an exercise and become its
+*children* (for example, `CONDITIONING DRILL 2 (CD2)` under `5. SINGLE-LEG
+PUSH-UP (MODIFIED)`). This is syntactically identical to legitimate children
+such as `HEEL STRIKE NOTES` under its exercise, so it cannot be detected from
+heading levels. Source-grounded evidence exists: drill codes in headings
+(`(CD2)`) and in figure captions (`Figure 5-11. CD2.1 Turn and Lunge`). Using it
+needs publication-specific rules, which are out of scope here. ATP 7-22.02 has
+18 such drill groups (pinned by an integration test).
+
+Chapter metadata on each section comes from the page metadata, never from
+heading text.
+
+### Segmented JSON (schema 2.3)
+
+```json
+{
+  "schema_version": "2.3",
+  "source": {"filename": "atp-7-22-02.cleaned.json", "sha256": "<64 hex>", "schema_version": "2.2"},
+  "segmenter": {"name": "backend.ingestion.segmentation", "rules_version": "1", "page_separator": "\n\n"},
+  "total_pages": 264,
+  "document": {"document_id": "atp-7-22-02", "edition_id": "atp-7-22-02@2020-10-01", "...": "copied unchanged"},
+  "pages": [
+    {"page_number": 65, "printed_page": {"label": "5-1", "...": "..."}, "chapter": {"number": 5, "...": "..."},
+     "status": "content", "region": "chapter-5", "chars": 1734}
+  ],
+  "sections": [
+    {
+      "section_id": "chapter-5/conditioning-drills/1-power-jump",
+      "ordinal": 118,
+      "parent_section_id": "chapter-5/conditioning-drills",
+      "depth": 1,
+      "kind": "heading",
+      "heading": {"level": 4, "text": "**1. POWER JUMP**", "title": "1. POWER JUMP"},
+      "heading_path": ["Conditioning Drills", "1. POWER JUMP"],
+      "region": "chapter-5",
+      "region_kind": "chapter",
+      "chapter": {"number": 5, "title": "Conditioning Drills", "...": "..."},
+      "markdown": "#### **1. POWER JUMP**\n\n5-2. ...\n\n**Figure 5-1. CD1.1 Power Jump**",
+      "markdown_sha256": "<64 hex>",
+      "source_spans": [
+        {"page_number": 65, "start": 812, "end": 1734, "offset": 0},
+        {"page_number": 66, "start": 0, "end": 32, "offset": 924}
+      ],
+      "start_page": 65,
+      "end_page": 66,
+      "source_pages": [65, 66],
+      "heading_only": false,
+      "replacement_characters": 0
+    }
+  ],
+  "warnings": [{"code": "skipped-level", "page_number": 3, "section_id": "front-matter/...", "message": "level 1 -> 3: ..."}],
+  "stats": {"sections": 414, "owned_chars": 394501, "level_inversions": ["..."], "regions": ["..."], "...": "..."}
+}
+```
+
+(Values abridged.) Field notes:
+
+- **Sections are flat**, in document order (`ordinal`), with parent references.
+  Content is never nested, so it is never duplicated.
+- **`pages`** lists all pages, including blank ones, with printed label, chapter,
+  status, region and character count.
+- **Offsets** count **Unicode code points** (Python string indexing, not bytes and
+  not UTF-16), are **page-local** to the 2.2 `pages[].markdown`, and are
+  `[start, end)`: the end is exclusive. JavaScript (UTF-16) consumers must convert
+  offsets for characters outside the Basic Multilingual Plane.
+- **`markdown`** is the section's page slices joined by `segmenter.page_separator`
+  (`"\n\n"`), the **only synthetic text**. Each span's `offset` says where its slice
+  starts in `markdown`, so separators can always be told apart from source text.
+  The heading line is part of `markdown`; `heading.text` repeats it without the
+  `#` markers, and `heading.title` is derived (one outer emphasis pair removed).
+- **`warnings`** stores at most 1,000 entries, in detection order;
+  `stats.warnings_by_code` counts all of them. Codes: `missing-region-metadata`,
+  `unclosed-protected-block`, `protected-block-crosses-page`, `preamble-content`,
+  `heading-in-container`, `possible-setext-heading`, `empty-heading`,
+  `skipped-level`, `level-inversion`, `repeated-title`, `damaged-text`.
+
+### Section identifiers
+
+- A root is `<region>/<slug>`; a child is `<parent section_id>/<slug>`, using the
+  parent's **resolved** identifier (including any `~n`).
+- Siblings with the same parent and slug get `~2`, `~3`, ... in document order,
+  for example `chapter-6/climbing-and-guerilla-drills/2-heel-hook~2`.
+- Slugs are `slugify_identifier(title)` truncated to 48 characters at a `-` when
+  possible. An empty slug (empty, damaged or non-ASCII title) becomes `untitled`;
+  the preamble is `preamble`. A slug contains only `[a-z0-9-]`, so it can never
+  produce a `~` itself.
+
+Because parent identifiers are unique, child identifiers are unique by
+construction; validation checks it again.
+
+**Guarantees:** the same input bytes and `rules_version` give identical
+identifiers and byte-identical output. An identifier does not change when
+content or *other* regions change.
+
+**Limitations:**
+
+- An identifier changes if its heading text, an ancestor's heading text, its
+  region or the chapter metadata changes, or if an earlier sibling with the same
+  slug is added (the `~n` suffix shifts).
+- `section_id` is unique **within one file only**. Two revisions of the same
+  edition (for example after re-extraction) may reuse an identifier for
+  different content. The revision-unique key is
+  `(document.edition_id, source.sha256, section_id)`; `markdown_sha256` shows
+  whether an identifier's content changed between revisions.
+
+### Validation and verification
+
+These are two different guarantees.
+
+**Standalone validation** (every load and every save) proves the file is
+**self-consistent**:
+
+- strict structure (Pydantic, no unknown keys, bounded sizes);
+- page numbering, labels and chapters; regions recomputed from page metadata;
+- **page tiling**: in section order, the spans cover every character of every
+  content page exactly once, with no gap, overlap, duplicate or reordering;
+- span offsets, separators, `markdown_sha256`, heading syntax, `heading_only`;
+- the **nearest-ancestor parent rule**: the stack is replayed and every
+  `parent_section_id`, `section_id`, `depth` and `heading_path` must equal the
+  replayed values (this also rules out cycles);
+- statistics, inversions and warning counts;
+- finally, the file's own pages are rebuilt from its spans and segmented again;
+  the result must equal the file exactly.
+
+Standalone validation **cannot detect a content change without a trusted
+reference**: edit a section's text, recompute `markdown_sha256`, and the file is
+still consistent. A test documents this.
+
+**Source verification** (`verify_segmented_against_source`) is the only check
+that proves the content is correct. It requires the cleaned 2.2 file:
+
+- its SHA-256 must equal `source.sha256`;
+- every cleaned page, rebuilt from the section slices, must equal the source page
+  character for character;
+- page metadata (printed label, chapter, status, length) and the document block
+  must be identical;
+- segmenting the source again must give an identical result.
+
+Mutation tests corrupt valid files (drop, shift, overlap, duplicate or reorder
+spans; edit a separator; forward or cyclic parents; a consistent re-parent to the
+grandparent; duplicate identifiers; same-length text edits with and without the
+hash; page labels; statistics) and check which layer rejects each one.
+
+### Overwrite protection and security
+
+- Output paths are checked by `check_output_path(..., schema_version="2.3")`:
+  the input, `--protect` paths (by resolution, symlink or hard link), `.pdf`
+  paths, symbolic links, non-regular files, leftover temporary files and **any
+  existing file that is not already a segmented checkpoint** are refused. The
+  PDF and the 2.0, 2.1 and 2.2 checkpoints can therefore never be overwritten.
+  The write is atomic and happens only after full validation.
+- Input is read once with the 256 MiB limit (`read_bounded_bytes`); the same bytes
+  are hashed and parsed. **The input limit does not bound memory:** parsed JSON,
+  section objects and the output string take a multiple of the file size (see the
+  measurements below).
+- Document content (Markdown, headings, URLs, HTML, code, metadata) is
+  **untrusted data**. It is copied verbatim and never executed, rendered,
+  interpreted or fetched; tests run segmentation with sockets and subprocesses
+  disabled. Prompt-injection text, `<script>` tags and fake headings inside
+  protected blocks are kept verbatim and are not boundaries.
+- **Segmentation is not a prompt-injection defense.** Instructions embedded in a
+  publication survive by design. Chunking, retrieval and generation must keep
+  treating section text as untrusted, and a frontend must sanitize any HTML.
+- No recursion (the stack is at most 6 deep); every regular expression runs in
+  linear time (tested with 1 MB pathological inputs); text is built with one `join` per section; lookups use dictionaries
+  and sets. Error messages and warnings are bounded and escaped; logs contain
+  statistics only.
+
+### Results on ATP 7-22.02
+
+| Measure | Value |
+| --- | --- |
+| Sections | 414: 412 headed + 2 preambles (`front-matter/preamble`, `unassigned-p261/preamble`) |
+| Headed sections by level | 1: 1, 2: 2, 3: 27, 4: 234, 5: 100, 6: 48 |
+| Regions | `front-matter`, `chapter-1` … `chapter-17`, `source-notes`, `glossary`, `references`, `index`, `unassigned-p261` |
+| Characters owned | 394,501 (all of the cleaned text); 278 separator characters |
+| Multi-page sections | 134 (longest spans 5 pages); 139 continuation pages |
+| Heading-only sections | 40: 17 `Chapter N` labels, most chapter titles (followed directly by a drill group or exercise), and a few others such as `Contents` |
+| Maximum depth | 2 |
+| Level inversions | 29: 17 `Chapter N` labels, 11 first drill groups, 1 on the cover |
+| Skipped levels | 46 |
+| Repeated titles | 9 distinct titles repeat (15 `repeated-title` warnings); identifiers stay unique through `~n` or different parents |
+| Damaged text | 316 U+FFFD characters in 16 sections (flagged, kept) |
+| Page 261 | No printed label: its own region `unassigned-p261`, not merged into the Index |
+| Largest section | 13,244 characters (a table-of-contents page) |
+| Time | about 0.14 s to segment; about 0.12 s to load and check a 2.3 file (validation plus self re-segmentation) |
+| Peak memory (traced) | 3.8 MB to parse, validate and segment an 818 KB checkpoint (about 10× the 394,501 characters of text) |
+
+Pathological inputs (slow tests; all linear): 50,000 alternating level-1/level-6
+headings, a 10 MB page, 5,000 pages, an unclosed fence on page 1 of 2,000, 200,000
+unclosed `<!--` lines and 100,000 container lines. Measured peak memory is about
+twice the text plus about 1.3 KB per section and about 100 bytes per line.
+
+### Limitations
+
+- **Hierarchy is syntactic.** Heading levels from the extractor are kept as-is;
+  inversions are reported, not repaired. Drill groups after the first one in a
+  chapter are children of the previous exercise (see above; deferred to AFT-009).
+- **Table-of-contents pages** have running `###### Contents` headings, so the
+  contents become several large sections. AFT-008 should split large sections
+  and may exclude front matter from retrieval.
+- **Reading order comes from the extractor.** Segmentation never reorders text;
+  for example, on page 252 a glossary paragraph may come before its heading.
+- **Markdown support is partial** (see the table above): HTML type 7 and Setext
+  headings are not supported; container checks are line-prefix checks only.
+- **An unclosed code or HTML block protects the rest of the document**, which then
+  becomes one large section (warned).
+- **Offsets are code points**; UTF-16 consumers must convert them.
+- **Validated on one real publication only** (ATP 7-22.02).
+- Output path checks, as for cleaning, run before the atomic rename, not as part
+  of it.
+
+### Notes for AFT-008 (chunking)
+
+- Chunk **within** a section; never merge text across sections or regions.
+  Use `source_spans` to map any chunk back to pages and printed labels.
+- **Heading-only sections stay standalone sections.** Do not attach them to the
+  next chunk by ownership; a chunk may *prefix* its `heading_path` as context.
+- Expect large sections (contents pages, glossary, index) and tiny ones
+  (heading-only, figure captions).
+- Damaged sections are flagged (`replacement_characters`); decide explicitly
+  whether to index them.
+- Chunk text remains untrusted input to any LLM.
 
 ## Frontend
 

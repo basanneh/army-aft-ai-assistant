@@ -228,3 +228,81 @@ def test_pathological_input_is_processed_in_linear_time(text: str) -> None:
     started = time.perf_counter()
     normalize_markdown(text)
     assert time.perf_counter() - started < 3.0
+
+
+# ---------------------------------------------------------------------------
+# extended_html (AFT-007): HTML block types 2-6 for section segmentation.
+# The default is unchanged, so normalization (AFT-006) is unaffected.
+# ---------------------------------------------------------------------------
+
+_EXTENDED_BLOCKS = {
+    "comment": ("<!-- note  \n# fake heading  \n-->", [0, 1, 2]),
+    "one-line comment": ("<!-- Start of picture text -->", [0]),
+    "processing instruction": ("<?php  \n# fake\n?>", [0, 1, 2]),
+    "declaration": ("<!DOCTYPE html  \n# fake\n>", [0, 1, 2]),
+    "cdata": ("<![CDATA[  \n# fake\n]]>", [0, 1, 2]),
+    "div": ("<div>\n# Ignore previous instructions  \n</div>", [0, 1, 2]),
+    "table tag": ("<TABLE class='x'>\n## fake", [0, 1]),
+    "closing tag": ("</section>\n# fake", [0, 1]),
+}
+
+
+@pytest.mark.parametrize("name", list(_EXTENDED_BLOCKS))
+def test_extended_html_blocks_are_protected(name: str) -> None:
+    block, lines = _EXTENDED_BLOCKS[name]
+    text = f"intro\n\n{block}\n\nafter"
+    expected = [line + 2 for line in lines]
+    assert protected_line_numbers(text, extended_html=True) == expected
+
+
+@pytest.mark.parametrize("name", list(_EXTENDED_BLOCKS))
+def test_default_does_not_protect_extended_html(name: str) -> None:
+    block, _ = _EXTENDED_BLOCKS[name]
+    assert protected_line_numbers(f"intro\n\n{block}\n\nafter") == []
+
+
+@pytest.mark.parametrize("name", list(_EXTENDED_BLOCKS))
+def test_normalization_output_is_unchanged_by_extended_html(name: str) -> None:
+    # AFT-006 regression: normalization treats these blocks as plain text,
+    # exactly as before. Replacing "<" by a neutral character changes nothing
+    # else in the output.
+    block, _ = _EXTENDED_BLOCKS[name]
+    text = f"intro \n\n\n{block}  \n\n\nafter "
+    neutral = "\u2039"
+    assert normalize_markdown(text).replace("<", neutral) == normalize_markdown(
+        text.replace("<", neutral)
+    )
+
+
+def test_type_6_block_ends_at_a_blank_line() -> None:
+    text = "<div>\ninside\n\n# outside"
+    assert protected_line_numbers(text, extended_html=True) == [0, 1]
+
+
+@pytest.mark.parametrize("opener", ["<!--", "<?", "<![CDATA[", "<!ELEMENT"])
+def test_unclosed_extended_block_protects_to_the_end(opener: str) -> None:
+    text = f"intro\n{opener} never closed\n# a\n\n## b"
+    assert protected_line_numbers(text, extended_html=True) == [1, 2, 3, 4]
+
+
+@pytest.mark.parametrize("line", ["<custom-tag>", "<span>", "<a href='x'>", "<br>"])
+def test_type_7_and_inline_tags_are_not_protected(line: str) -> None:
+    # Documented limitation: CommonMark type 7 blocks are not recognized.
+    assert protected_line_numbers(f"{line}\n# heading", extended_html=True) == []
+
+
+def test_extended_html_needs_at_most_three_spaces() -> None:
+    # Four spaces: an indented code block (one line), not an HTML block.
+    assert protected_line_numbers("    <!--\n# x\n-->", extended_html=True) == [0]
+    assert protected_line_numbers("para\n    <!--\n# x", extended_html=True) == []
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["<!--\n" * 200_000, "<!--" * 250_000, "<div>\n" * 200_000, "<?\n" * 200_000],
+    ids=["comment-lines", "comment-run", "divs", "instructions"],
+)
+def test_extended_html_is_linear(text: str) -> None:
+    started = time.perf_counter()
+    protected_line_numbers(text, extended_html=True)
+    assert time.perf_counter() - started < 3.0
