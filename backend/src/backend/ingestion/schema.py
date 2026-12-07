@@ -27,13 +27,15 @@ using the immutable dataclasses in ``pdf_extractor`` and ``metadata``; loaders
 convert validated models into them.
 """
 
+import hashlib
 import itertools
 import json
 import re
 from collections.abc import Iterator, Mapping, Sequence
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import PurePath
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 from urllib.parse import urlparse
 
 from pydantic import (
@@ -47,6 +49,7 @@ from pydantic import (
     ValidationError,
 )
 
+from backend.ingestion.markdown_headings import LINE_ENDING, parse_atx_heading
 from backend.ingestion.markdown_normalization import normalize_markdown
 from backend.ingestion.publication_patterns import (
     PUBLICATION_TYPE_NAMES,
@@ -1110,3 +1113,755 @@ def _location(loc: Sequence[str | int], *, tagged: bool = False) -> str:
         else:
             text += f".{part}" if text else str(part)
     return text
+
+
+# ---------------------------------------------------------------------------
+# Schema 2.3: segmented checkpoint (AFT-007)
+# ---------------------------------------------------------------------------
+# A segmented checkpoint splits the cleaned (2.2) page Markdown into
+# hierarchical sections. Every character of every cleaned page is owned by
+# exactly one section span; the only text not copied from the source is the
+# page separator joining a section's slices from consecutive pages. Like 2.2,
+# it is not part of the 2.0/2.1 union, so older loaders keep rejecting it.
+
+SEGMENTED_SCHEMA_VERSION = "2.3"
+SEGMENTATION_RULES_VERSION = "1"
+SEGMENTER_NAME = "backend.ingestion.segmentation"
+PAGE_SEPARATOR = "\n\n"
+"""Synthetic text joining one section's slices from consecutive pages."""
+MAX_SEGMENTATION_WARNINGS = 1000
+"""Warnings stored in a file; ``stats.warnings_by_code`` counts all of them."""
+SECTION_SLUG_MAX_CHARS = 48
+MAX_SEGMENTED_PROBLEMS = 1000
+"""Consistency problems collected before validation stops looking (bounded)."""
+
+RegionKind = Literal["front-matter", "chapter", "back-matter", "unassigned"]
+SectionKind = Literal["heading", "preamble"]
+SegmentationWarningCode = Literal[
+    "missing-region-metadata",
+    "unclosed-protected-block",
+    "protected-block-crosses-page",
+    "preamble-content",
+    "heading-in-container",
+    "possible-setext-heading",
+    "empty-heading",
+    "skipped-level",
+    "level-inversion",
+    "repeated-title",
+    "damaged-text",
+]
+SEGMENTATION_WARNING_CODES: tuple[str, ...] = SegmentationWarningCode.__args__
+
+_REGION_KEY_PATTERN = r"[a-z0-9]+(?:-[a-z0-9]+)*"
+_SLUG_PATTERN = r"[a-z0-9]+(?:-[a-z0-9]+)*(?:~[1-9][0-9]*)?"
+_RegionKey = Annotated[
+    str, Field(pattern=rf"^{_REGION_KEY_PATTERN}$", min_length=1, max_length=64)
+]
+# A region key, then one slug per heading-path entry (at most 6 levels).
+_SectionId = Annotated[
+    str,
+    Field(
+        pattern=rf"^{_REGION_KEY_PATTERN}(?:/{_SLUG_PATTERN}){{1,6}}$", max_length=512
+    ),
+]
+_HeadingLevel = Annotated[int, Field(ge=1, le=6)]
+
+
+class SegmentationSourceModel(_Strict):
+    filename: FileName
+    """File name (not path) of the cleaned (2.2) checkpoint that was segmented."""
+    sha256: _Sha256
+    """SHA-256 of that file's bytes. Validation checks only its format; use
+    ``segmentation.verify_segmented_against_source`` to check it against a file."""
+    schema_version: Literal["2.2"]
+
+
+class SegmenterModel(_Strict):
+    name: Literal["backend.ingestion.segmentation"]
+    rules_version: Literal["1"]
+    page_separator: Literal["\n\n"]
+
+
+class SegmentedPageModel(_Strict):
+    page_number: PositiveInt
+    printed_page: PrintedPageModel | None
+    chapter: ChapterModel | None
+    status: PageStatus
+    region: _RegionKey | None
+    """Region key; ``null`` for a page without content (it owns no span)."""
+    chars: NonNegativeInt
+    """Length of the cleaned page Markdown, in Unicode code points."""
+
+
+class HeadingModel(_Strict):
+    level: _HeadingLevel
+    text: str
+    """Inline Markdown of the heading, exactly as written."""
+    title: str
+    """``text`` without one outer emphasis pair (derived)."""
+
+
+class SourceSpanModel(_Strict):
+    page_number: PositiveInt
+    start: NonNegativeInt
+    """Inclusive offset in the cleaned page Markdown (Unicode code points)."""
+    end: NonNegativeInt
+    """Exclusive offset in the cleaned page Markdown."""
+    offset: NonNegativeInt
+    """Where this slice starts in the section's ``markdown``."""
+
+
+class SectionModel(_Strict):
+    section_id: _SectionId
+    ordinal: NonNegativeInt
+    parent_section_id: _SectionId | None
+    depth: NonNegativeInt
+    kind: SectionKind
+    heading: HeadingModel | None
+    heading_path: list[str] = Field(max_length=6)
+    region: _RegionKey
+    region_kind: RegionKind
+    chapter: ChapterModel | None
+    markdown: str
+    markdown_sha256: _Sha256
+    source_spans: list[SourceSpanModel] = Field(min_length=1)
+    start_page: PositiveInt
+    end_page: PositiveInt
+    source_pages: list[PositiveInt]
+    heading_only: bool
+    replacement_characters: NonNegativeInt
+
+
+class SegmentationWarningModel(_Strict):
+    code: SegmentationWarningCode
+    page_number: PositiveInt | None
+    section_id: _SectionId | None
+    message: Annotated[str, Field(max_length=MAX_MESSAGE_CHARS)]
+
+
+class LevelInversionModel(_Strict):
+    section_id: _SectionId
+    page_number: PositiveInt
+    level: _HeadingLevel
+    parent_level: Annotated[int, Field(ge=0, le=5)]
+    """Level of the section's parent heading; 0 for a root section."""
+    next_section_id: _SectionId
+    next_level: _HeadingLevel
+    chapter_label: bool
+    """The heading text is exactly ``Chapter N`` and N is the page's metadata
+    chapter number."""
+
+
+class RegionModel(_Strict):
+    key: _RegionKey
+    kind: RegionKind
+    start_page: PositiveInt
+    end_page: PositiveInt
+    sections: PositiveInt
+
+
+class SegmentationStatsModel(_Strict):
+    sections: NonNegativeInt
+    heading_sections: NonNegativeInt
+    preamble_sections: NonNegativeInt
+    sections_by_level: dict[Literal["1", "2", "3", "4", "5", "6"], NonNegativeInt]
+    sections_by_region: dict[_RegionKey, PositiveInt]
+    heading_only_sections: NonNegativeInt
+    multi_page_sections: NonNegativeInt
+    max_depth: NonNegativeInt
+    max_section_chars: NonNegativeInt
+    owned_chars: NonNegativeInt
+    separator_chars: NonNegativeInt
+    replacement_characters: NonNegativeInt
+    sections_with_replacement_characters: NonNegativeInt
+    pages_without_headings: list[PositiveInt]
+    continuation_pages: list[PositiveInt]
+    pages_without_content: list[PositiveInt]
+    repeated_titles: NonNegativeInt
+    skipped_levels: NonNegativeInt
+    level_inversions: list[LevelInversionModel]
+    regions: list[RegionModel]
+    warnings_by_code: dict[SegmentationWarningCode, NonNegativeInt]
+
+
+class SegmentedFileV23(_Strict):
+    schema_version: Literal["2.3"]
+    source: SegmentationSourceModel
+    segmenter: SegmenterModel
+    total_pages: PositiveInt
+    document: DocumentModel
+    pages: list[SegmentedPageModel]
+    sections: list[SectionModel]
+    warnings: list[SegmentationWarningModel] = Field(
+        max_length=MAX_SEGMENTATION_WARNINGS
+    )
+    stats: SegmentationStatsModel
+
+
+# -- Rules shared by the segmenter and the validator ------------------------
+# The functions below take any objects with the named attributes, so the
+# segmenter (dataclasses) and the validator (Pydantic models) apply exactly
+# the same rules.
+
+
+@dataclass(frozen=True, slots=True)
+class RegionEvidence:
+    """Authoritative metadata deciding a page's region."""
+
+    page_number: int
+    has_content: bool
+    chapter_number: int | None
+    label_kind: str | None
+    label_prefix: str | None
+
+
+def page_regions(
+    evidence: Sequence[RegionEvidence],
+) -> list[tuple[str, RegionKind] | None]:
+    """Region ``(key, kind)`` of every page, or ``None`` for a page without content.
+
+    In order: chapter metadata -> ``chapter-<n>``; before the first chapter
+    page -> ``front-matter``; after the last chapter page (or in a document
+    without chapters) a ``named`` or ``appendix`` printed label -> the slug of
+    its prefix (``glossary``, ``appendix-a``); anything else with content ->
+    ``unassigned-p<first page>``, shared by consecutive such pages and never
+    merged into a neighboring region.
+    """
+    chapter_pages = [
+        item.page_number for item in evidence if item.chapter_number is not None
+    ]
+    first = chapter_pages[0] if chapter_pages else None
+    last = chapter_pages[-1] if chapter_pages else None
+    regions: list[tuple[str, RegionKind] | None] = []
+    previous: tuple[str, RegionKind] | None = None
+    for item in evidence:
+        if not item.has_content:
+            regions.append(None)
+            continue
+        region: tuple[str, RegionKind]
+        if item.chapter_number is not None:
+            region = (f"chapter-{item.chapter_number}", "chapter")
+        elif first is not None and item.page_number < first:
+            region = ("front-matter", "front-matter")
+        elif (last is None or item.page_number > last) and item.label_kind in (
+            "named",
+            "appendix",
+        ):
+            slug = slugify_identifier(item.label_prefix or "")
+            if item.label_kind == "appendix":
+                slug = f"appendix-{slug}" if slug else "appendix"
+            region = (slug or "back-matter", "back-matter")
+        elif previous is not None and previous[1] == "unassigned":
+            region = previous
+        else:
+            region = (f"unassigned-p{item.page_number}", "unassigned")
+        regions.append(region)
+        previous = region
+    return regions
+
+
+def section_slug(title: str | None) -> str:
+    """Identifier component for a section title (``None``: the preamble)."""
+    if title is None:
+        return "preamble"
+    slug = slugify_identifier(title)
+    if len(slug) > SECTION_SLUG_MAX_CHARS:
+        cut = slug.rfind("-", 0, SECTION_SLUG_MAX_CHARS + 1)
+        slug = slug[: cut if cut > 0 else SECTION_SLUG_MAX_CHARS].strip("-")
+    return slug or "untitled"
+
+
+@dataclass(frozen=True, slots=True)
+class HierarchyNode:
+    section_id: str
+    parent_index: int | None
+    parent_section_id: str | None
+    depth: int
+    heading_path: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class Hierarchy:
+    nodes: tuple[HierarchyNode, ...]
+    skipped_levels: tuple[tuple[int, int, int], ...]
+    """``(section index, parent level, level)`` where levels were skipped."""
+    inversions: tuple[dict[str, object], ...]
+    """Wire-form ``LevelInversionModel`` records, in document order."""
+
+
+def replay_hierarchy(sections: Sequence[Any]) -> Hierarchy:
+    """Parents, identifiers, depths and paths by the region-scoped stack rule.
+
+    For each heading, the parent is the **nearest preceding heading in the
+    same region run with a lower level** (pop the stack while the top's level
+    is >= the new level). The stack is reset whenever the region changes. A
+    preamble (no heading) has no parent and is never a parent.
+
+    Identifiers: ``<parent id or region>/<slug>``, with ``~n`` for the n-th
+    sibling (n >= 2) sharing the parent and slug. Parent identifiers are
+    unique, so child identifiers are too.
+
+    Iterative; O(number of sections); stack depth at most 6.
+    """
+    nodes: list[HierarchyNode] = []
+    counters: dict[tuple[str, str], int] = {}
+    skipped: list[tuple[int, int, int]] = []
+    inversions: list[dict[str, object]] = []
+    stack: list[tuple[int, int]] = []  # (level, section index)
+    region: object = object()
+    previous_heading: int | None = None
+    for index, section in enumerate(sections):
+        heading = section.heading
+        if section.region != region:
+            region = section.region
+            stack.clear()
+            previous_heading = None
+        parent: int | None = None
+        if heading is not None:
+            level = heading.level
+            while stack and stack[-1][0] >= level:
+                stack.pop()
+            parent = stack[-1][1] if stack else None
+            if parent is not None:
+                parent_level = sections[parent].heading.level
+                if level > parent_level + 1:
+                    skipped.append((index, parent_level, level))
+        prefix = nodes[parent].section_id if parent is not None else str(region)
+        slug = section_slug(heading.title if heading is not None else None)
+        occurrence = counters.get((prefix, slug), 0) + 1
+        counters[(prefix, slug)] = occurrence
+        suffix = f"~{occurrence}" if occurrence > 1 else ""
+        node = HierarchyNode(
+            section_id=f"{prefix}/{slug}{suffix}",
+            parent_index=parent,
+            parent_section_id=nodes[parent].section_id if parent is not None else None,
+            depth=nodes[parent].depth + 1 if parent is not None else 0,
+            heading_path=(nodes[parent].heading_path if parent is not None else ())
+            + ((heading.title,) if heading is not None else ()),
+        )
+        nodes.append(node)
+        if heading is None:
+            continue
+        if previous_heading is not None:
+            inversion = _inversion(sections, nodes, previous_heading, index)
+            if inversion is not None:
+                inversions.append(inversion)
+        previous_heading = index
+        stack.append((heading.level, index))
+    return Hierarchy(tuple(nodes), tuple(skipped), tuple(inversions))
+
+
+def _inversion(
+    sections: Sequence[Any], nodes: Sequence[HierarchyNode], index: int, after: int
+) -> dict[str, object] | None:
+    """A heading followed by one whose level lies strictly between its parent's
+    level and its own (the next heading "pops" it without reaching its parent)."""
+    section = sections[index]
+    heading = section.heading
+    parent = nodes[index].parent_index
+    parent_level = sections[parent].heading.level if parent is not None else 0
+    next_level = sections[after].heading.level
+    if not parent_level < next_level < heading.level:
+        return None
+    chapter = section.chapter
+    return {
+        "section_id": nodes[index].section_id,
+        "page_number": section.start_page,
+        "level": heading.level,
+        "parent_level": parent_level,
+        "next_section_id": nodes[after].section_id,
+        "next_level": next_level,
+        "chapter_label": chapter is not None
+        and heading.title == f"Chapter {chapter.number}",
+    }
+
+
+def segmentation_stats(
+    pages: Sequence[Any],
+    sections: Sequence[Any],
+    hierarchy: Hierarchy,
+    warnings_by_code: Mapping[str, int],
+) -> dict[str, Any]:
+    """Statistics (wire form) derived from pages, sections and the hierarchy."""
+    by_level = dict.fromkeys(("1", "2", "3", "4", "5", "6"), 0)
+    by_region: dict[str, int] = {}
+    regions: list[dict[str, Any]] = []
+    titles: dict[str, int] = {}
+    heading_pages: set[int] = set()
+    first_span_owner: dict[int, int] = {}  # page -> start page of its offset-0 owner
+    owned = separators = replacement = damaged = 0
+    heading_only = multi_page = max_depth = max_chars = 0
+    for section in sections:
+        heading = section.heading
+        spans = section.source_spans
+        if heading is not None:
+            by_level[str(heading.level)] += 1
+            titles[heading.title] = titles.get(heading.title, 0) + 1
+            heading_pages.add(section.start_page)
+        by_region[section.region] = by_region.get(section.region, 0) + 1
+        if regions and regions[-1]["key"] == section.region:
+            regions[-1]["end_page"] = section.end_page
+            regions[-1]["sections"] += 1
+        else:
+            regions.append(
+                {
+                    "key": section.region,
+                    "kind": section.region_kind,
+                    "start_page": section.start_page,
+                    "end_page": section.end_page,
+                    "sections": 1,
+                }
+            )
+        for span in spans:
+            owned += span.end - span.start
+            if span.start == 0:
+                first_span_owner[span.page_number] = section.start_page
+        separators += (len(spans) - 1) * len(PAGE_SEPARATOR)
+        replacement += section.replacement_characters
+        damaged += section.replacement_characters > 0
+        heading_only += section.heading_only
+        multi_page += len(spans) > 1
+        max_depth = max(max_depth, section.depth)
+        max_chars = max(max_chars, len(section.markdown))
+    content_pages = [page.page_number for page in pages if page.chars > 0]
+    headed = sum(by_level.values())
+    return {
+        "sections": len(sections),
+        "heading_sections": headed,
+        "preamble_sections": len(sections) - headed,
+        "sections_by_level": by_level,
+        "sections_by_region": by_region,
+        "heading_only_sections": heading_only,
+        "multi_page_sections": multi_page,
+        "max_depth": max_depth,
+        "max_section_chars": max_chars,
+        "owned_chars": owned,
+        "separator_chars": separators,
+        "replacement_characters": replacement,
+        "sections_with_replacement_characters": damaged,
+        "pages_without_headings": [n for n in content_pages if n not in heading_pages],
+        "continuation_pages": [
+            n for n in content_pages if first_span_owner.get(n, n) < n
+        ],
+        "pages_without_content": [page.page_number for page in pages if not page.chars],
+        "repeated_titles": sum(1 for count in titles.values() if count > 1),
+        "skipped_levels": len(hierarchy.skipped_levels),
+        "level_inversions": list(hierarchy.inversions),
+        "regions": regions,
+        "warnings_by_code": {
+            code: warnings_by_code.get(code, 0) for code in SEGMENTATION_WARNING_CODES
+        },
+    }
+
+
+def is_heading_only(markdown: str) -> bool:
+    """True if nothing but whitespace follows the section's first line."""
+    match = LINE_ENDING.search(markdown)
+    return match is None or not markdown[match.end() :].strip(" \t\r\n")
+
+
+def text_sha256(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()
+
+
+# -- Validation ---------------------------------------------------------------
+
+
+def validate_segmented_checkpoint(
+    data: object,
+    *,
+    error: type[SchemaValidationError] = SchemaValidationError,
+) -> SegmentedFileV23:
+    """Validate a parsed segmented checkpoint (schema 2.3): **structure only**.
+
+    Strict structure, then self-consistency within the file: page numbering
+    and metadata, regions recomputed from metadata, page tiling (every
+    character of every page owned by exactly one span, in document order),
+    span offsets and separators, ``markdown_sha256``, heading syntax,
+    identifiers, the nearest-ancestor parent rule (stack replay), depths,
+    heading paths, inversions and statistics.
+
+    This proves the file is **consistent**, not that it is **correct**: an
+    edit to section text, with its hash recomputed, passes. Only
+    ``segmentation.verify_segmented_against_source`` (which needs the trusted
+    2.2 file) detects that. ``segmentation.load_segmented_json`` additionally
+    re-segments the file's own pages and requires an identical result.
+    """
+    if not isinstance(data, Mapping):
+        raise error([("", f"expected a JSON object, got {type(data).__name__}")])
+    data = dict(data)
+    version = data.get("schema_version")
+    if version != SEGMENTED_SCHEMA_VERSION:
+        hint = (
+            "; this is an earlier pipeline checkpoint, not a segmented one"
+            if version in (*SUPPORTED_SCHEMA_VERSIONS, CLEANED_SCHEMA_VERSION)
+            else ""
+        )
+        raise error(
+            [
+                (
+                    "schema_version",
+                    f"expected {SEGMENTED_SCHEMA_VERSION!r}, got {version!r}{hint}",
+                )
+            ]
+        )
+    problems = list(_surrogate_problems(data)) if _may_contain_surrogate(data) else []
+    try:
+        model = SegmentedFileV23.model_validate(data)
+    except ValidationError as exc:
+        problems += [
+            (_location(item["loc"]), item["msg"])
+            for item in exc.errors(include_url=False)[:MAX_SEGMENTED_PROBLEMS]
+        ]
+        raise error(problems, consistency_checked=False) from exc
+
+    problems += itertools.islice(_segmented_problems(model), MAX_SEGMENTED_PROBLEMS)
+    if problems:
+        raise error(problems)
+    return model
+
+
+def _segmented_problems(model: SegmentedFileV23) -> Iterator[Problem]:
+    sequence = list(itertools.islice(_page_sequence_problems(model), 100))
+    yield from sequence
+    yield from _document_problems(
+        model.document, model.document.filename, model.total_pages
+    )
+    regions = page_regions(
+        [
+            RegionEvidence(
+                page_number=page.page_number,
+                has_content=page.chars > 0,
+                chapter_number=page.chapter.number if page.chapter else None,
+                label_kind=page.printed_page.kind if page.printed_page else None,
+                label_prefix=page.printed_page.prefix if page.printed_page else None,
+            )
+            for page in model.pages
+        ]
+    )
+    for index, page in enumerate(model.pages):
+        yield from _segmented_page_problems(model, index, page, regions[index])
+    tiling = list(_tiling_problems(model))
+    yield from tiling
+    if sequence or tiling:
+        return  # spans cannot be mapped to pages reliably
+    yield from _section_problems(model, regions)
+    yield from _hierarchy_problems(model)
+    yield from _warning_problems(model)
+
+
+def _segmented_page_problems(
+    model: SegmentedFileV23,
+    index: int,
+    page: SegmentedPageModel,
+    region: tuple[str, RegionKind] | None,
+) -> Iterator[Problem]:
+    where = _page_location(index)
+    if page.printed_page is not None:
+        yield from _label_problems(f"{where}.printed_page", page.printed_page)
+    yield from _chapter_problems(where, page, model.total_pages)
+    if (page.chars > 0) != (page.status == "content"):
+        yield (
+            f"{where}.status",
+            f"status {page.status!r} does not agree with {page.chars} chars",
+        )
+    expected = region[0] if region else None
+    if page.region != expected:
+        yield (
+            f"{where}.region",
+            f"{page.region!r}, but the page metadata gives {expected!r}",
+        )
+
+
+def _tiling_problems(model: SegmentedFileV23) -> Iterator[Problem]:
+    """Spans, in section order, must cover every content page exactly once.
+
+    Walks a cursor over the content pages: each span must start where the
+    previous one ended (or at 0 on the next content page), and a section may
+    continue onto another page only from the end of a page.
+    """
+    content = [(page.page_number, page.chars) for page in model.pages if page.chars]
+    cursor = -1
+    position = chars = 0
+    for index, section in enumerate(model.sections):
+        last = len(section.source_spans) - 1
+        for position_in_section, span in enumerate(section.source_spans):
+            where = f"sections[{index}].source_spans[{position_in_section}]"
+            if cursor < 0 or position == chars:
+                cursor += 1
+                if cursor >= len(content):
+                    yield where, "span after the end of the last content page"
+                    return
+                position = 0
+                chars = content[cursor][1]
+            page_number = content[cursor][0]
+            if (span.page_number, span.start) != (page_number, position):
+                yield (
+                    where,
+                    f"expected a span starting at page {page_number} offset "
+                    f"{position}, got page {span.page_number} offset {span.start} "
+                    "(gap, overlap, duplicate or wrong order)",
+                )
+                return
+            if not span.start < span.end <= chars:
+                yield (
+                    where,
+                    f"offsets [{span.start}, {span.end}) empty or beyond the "
+                    f"page's {chars} chars",
+                )
+                return
+            if position_in_section < last and span.end != chars:
+                yield (
+                    where,
+                    "the section continues on another page but this span stops "
+                    "before the end of its page",
+                )
+                return
+            position = span.end
+    if cursor < len(content) - 1 or (content and position != chars):
+        missing = content[max(cursor, 0)][0] if content else None
+        yield "sections", f"page {missing} content is not fully owned by any span"
+
+
+def _section_problems(
+    model: SegmentedFileV23, regions: Sequence[tuple[str, RegionKind] | None]
+) -> Iterator[Problem]:
+    pages = {page.page_number: (index, page) for index, page in enumerate(model.pages)}
+    seen: set[str] = set()
+    for index, section in enumerate(model.sections):
+        where = f"sections[{index}]"
+        if section.ordinal != index:
+            yield f"{where}.ordinal", f"{section.ordinal} at position {index}"
+        if section.section_id in seen:
+            yield f"{where}.section_id", f"duplicate id {section.section_id!r}"
+        seen.add(section.section_id)
+        spans = section.source_spans
+        page_numbers = [span.page_number for span in spans]
+        if (section.start_page, section.end_page) != (
+            page_numbers[0],
+            page_numbers[-1],
+        ):
+            yield f"{where}.start_page", "start_page/end_page do not match the spans"
+        if section.source_pages != page_numbers:
+            yield f"{where}.source_pages", "does not match the spans"
+        for number in page_numbers:
+            page_index, page = pages[number]
+            if regions[page_index] != (section.region, section.region_kind):
+                yield (
+                    f"{where}.region",
+                    f"({section.region!r}, {section.region_kind!r}) differs from "
+                    f"page {number}'s region",
+                )
+                break
+        if section.chapter != pages[page_numbers[0]][1].chapter:
+            yield f"{where}.chapter", f"differs from page {page_numbers[0]}'s chapter"
+        yield from _section_text_problems(where, section)
+
+
+def _section_text_problems(where: str, section: SectionModel) -> Iterator[Problem]:
+    markdown = section.markdown
+    expected_offset = 0
+    for position, span in enumerate(section.source_spans):
+        if position:
+            separator = markdown[
+                expected_offset : expected_offset + len(PAGE_SEPARATOR)
+            ]
+            if separator != PAGE_SEPARATOR:
+                yield (
+                    f"{where}.markdown",
+                    f"{separator!r} instead of the page separator before span "
+                    f"{position}",
+                )
+            expected_offset += len(PAGE_SEPARATOR)
+        if span.offset != expected_offset:
+            yield (
+                f"{where}.source_spans[{position}].offset",
+                f"{span.offset}, expected {expected_offset}",
+            )
+            return
+        expected_offset += span.end - span.start
+    if len(markdown) != expected_offset:
+        yield (
+            f"{where}.markdown",
+            f"has {len(markdown)} chars, the spans and separators make "
+            f"{expected_offset}",
+        )
+    if section.markdown_sha256 != text_sha256(markdown):
+        yield f"{where}.markdown_sha256", "does not match the markdown"
+    if section.replacement_characters != markdown.count(_REPLACEMENT_CHARACTER):
+        yield f"{where}.replacement_characters", "does not match the markdown"
+    if section.heading_only != (
+        section.heading is not None and is_heading_only(markdown)
+    ):
+        yield f"{where}.heading_only", "does not match the markdown"
+    first_line = LINE_ENDING.split(markdown, maxsplit=1)[0]
+    if (section.kind == "heading") != (section.heading is not None):
+        yield f"{where}.kind", f"{section.kind!r} does not agree with heading"
+    elif section.heading is not None:
+        parsed = parse_atx_heading(first_line)
+        expected = (
+            (parsed.level, parsed.text, parsed.title) if parsed is not None else None
+        )
+        actual = (section.heading.level, section.heading.text, section.heading.title)
+        if expected != actual:
+            yield (
+                f"{where}.heading",
+                "does not match the ATX heading on the section's first line",
+            )
+
+
+def _hierarchy_problems(model: SegmentedFileV23) -> Iterator[Problem]:
+    sections = model.sections
+    hierarchy = replay_hierarchy(sections)
+    for index, (section, node) in enumerate(
+        zip(sections, hierarchy.nodes, strict=True)
+    ):
+        where = f"sections[{index}]"
+        if (
+            section.kind == "preamble"
+            and index
+            and (sections[index - 1].region == section.region)
+        ):
+            yield where, "a preamble must be the first section of its region"
+        if section.parent_section_id != node.parent_section_id:
+            yield (
+                f"{where}.parent_section_id",
+                f"{section.parent_section_id!r}, but the nearest preceding "
+                f"lower-level heading in the region is {node.parent_section_id!r}",
+            )
+        if section.section_id != node.section_id:
+            yield f"{where}.section_id", f"expected {node.section_id!r}"
+        if section.depth != node.depth:
+            yield f"{where}.depth", f"{section.depth}, expected {node.depth}"
+        if tuple(section.heading_path) != node.heading_path:
+            yield f"{where}.heading_path", "does not follow the parent chain"
+    stats = model.stats.model_dump(mode="python")
+    expected = segmentation_stats(
+        model.pages, sections, hierarchy, model.stats.warnings_by_code
+    )
+    for field, value in expected.items():
+        if stats[field] != value:
+            yield f"stats.{field}", "does not match the pages and sections"
+
+
+def _warning_problems(model: SegmentedFileV23) -> Iterator[Problem]:
+    ids = {section.section_id for section in model.sections}
+    listed: dict[str, int] = {}
+    totals: Mapping[str, int] = model.stats.warnings_by_code
+    for index, warning in enumerate(model.warnings):
+        where = f"warnings[{index}]"
+        listed[warning.code] = listed.get(warning.code, 0) + 1
+        if warning.section_id is not None and warning.section_id not in ids:
+            yield f"{where}.section_id", f"no section {warning.section_id!r}"
+        if warning.page_number is not None and warning.page_number > model.total_pages:
+            yield f"{where}.page_number", "beyond total_pages"
+    total = sum(totals.values())
+    if len(model.warnings) != min(total, MAX_SEGMENTATION_WARNINGS):
+        yield (
+            "warnings",
+            f"{len(model.warnings)} listed, but stats.warnings_by_code totals "
+            f"{total} (at most {MAX_SEGMENTATION_WARNINGS} are listed)",
+        )
+    for code, count in listed.items():
+        if count > totals.get(code, 0):
+            yield "stats.warnings_by_code", f"{code!r} lists more warnings than counted"

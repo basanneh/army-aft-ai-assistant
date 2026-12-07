@@ -31,7 +31,13 @@ endings and Unicode form:
   start after a blank line (or at the start of the text) outside a list.
 
 A fence or HTML block that is never closed protects everything to the end of
-the text (CommonMark behavior, and the conservative choice). Protection is
+the text (CommonMark behavior, and the conservative choice).
+
+``protected_line_numbers(text, extended_html=True)`` additionally protects
+HTML block types 2-6 (comments, processing instructions, declarations, CDATA
+and block-level tags). Section segmentation (AFT-007) uses it so that no
+heading inside such a block becomes a section boundary. Normalization never
+uses it: AFT-006 output is unaffected. Protection is
 detected per text: callers normalize one page at a time, so a block that
 continues from a previous page is not recognized as such.
 
@@ -54,6 +60,26 @@ _PRE_OPEN = re.compile(r" *<(?P<tag>pre|script|style|textarea)(?:[ \t>]|$)", re.
 _PRE_CLOSE = re.compile(r"</(?:pre|script|style|textarea)>", re.I)
 _LIST_ITEM = re.compile(r"[ \t]*(?:[-*+]|\d{1,9}[.)])(?:[ \t]|$)")
 _TAB_WIDTH = 4
+
+# CommonMark 0.31.2 HTML blocks, types 2-5: (start pattern, end string). Only
+# used with ``extended_html=True``. Order matters: CDATA before declarations.
+_HTML_TERMINATED_BLOCKS = (
+    (re.compile(r" {0,3}<!--"), "-->"),
+    (re.compile(r" {0,3}<\?"), "?>"),
+    (re.compile(r" {0,3}<!\[CDATA\["), "]]>"),
+    (re.compile(r" {0,3}<![A-Za-z]"), ">"),
+)
+# Type 6: block-level tag names from CommonMark 0.31.2 (section 4.6).
+_HTML_BLOCK_TAG_NAMES = (
+    "address|article|aside|base|basefont|blockquote|body|caption|center|col|"
+    "colgroup|dd|details|dialog|dir|div|dl|dt|fieldset|figcaption|figure|footer|"
+    "form|frame|frameset|h1|h2|h3|h4|h5|h6|head|header|hr|html|iframe|legend|li|"
+    "link|main|menu|menuitem|nav|noframes|ol|optgroup|option|p|param|search|"
+    "section|summary|table|tbody|td|tfoot|th|thead|title|tr|track|ul"
+)
+_HTML_BLOCK_TAG = re.compile(
+    rf" {{0,3}}</?(?:{_HTML_BLOCK_TAG_NAMES})(?:[ \t>]|/>|$)", re.IGNORECASE
+)
 
 
 @dataclass(slots=True)
@@ -97,14 +123,23 @@ def normalize_markdown(text: str) -> str:
     return "".join(line.text + line.ending for line in kept)
 
 
-def protected_line_numbers(text: str) -> list[int]:
-    """0-based numbers of the lines ``normalize_markdown`` leaves untouched.
+def protected_line_numbers(text: str, *, extended_html: bool = False) -> list[int]:
+    """0-based numbers of protected lines, in ascending order.
 
-    Lines are split on ``\\r\\n``, ``\\r`` and ``\\n``. Exposed for tests and
-    diagnostics.
+    Lines are split on ``\\r\\n``, ``\\r`` and ``\\n``. With the default
+    ``extended_html=False`` these are exactly the lines ``normalize_markdown``
+    leaves untouched (AFT-006 behavior, unchanged).
+
+    ``extended_html=True`` (used by section segmentation, AFT-007) also
+    protects the CommonMark 0.31.2 HTML blocks of types 2-6: comments
+    (``<!--`` to ``-->``), processing instructions (``<?`` to ``?>``),
+    declarations (``<!`` + letter to ``>``), CDATA (``<![CDATA[`` to ``]]>``)
+    and block-level tags such as ``<div>`` or ``<table>`` (to the next blank
+    line). Type 7 (any other tag alone on a line) is not recognized. An
+    unclosed block protects everything to the end of the text.
     """
     lines = _split_lines(text)
-    _mark_protected(lines)
+    _mark_protected(lines, extended_html=extended_html)
     return [number for number, line in enumerate(lines) if line.protected]
 
 
@@ -133,8 +168,12 @@ def _indent_columns(text: str) -> int:
     return columns
 
 
-def _mark_protected(lines: list[_Line]) -> None:
-    """Mark code blocks and preformatted HTML blocks as protected (one pass)."""
+def _mark_protected(lines: list[_Line], *, extended_html: bool = False) -> None:
+    """Mark code blocks and HTML blocks as protected (one pass).
+
+    ``extended_html`` adds HTML block types 2-6 (see ``protected_line_numbers``);
+    ``normalize_markdown`` never sets it, so AFT-006 output does not depend on it.
+    """
     position = 0
     after_blank = True  # the start of the text counts as following a blank line
     in_list = False
@@ -148,6 +187,10 @@ def _mark_protected(lines: list[_Line]) -> None:
             continue
         if _PRE_OPEN.match(text):
             end = _find_pre_close(lines, position)
+            position = _protect(lines, position, end)
+            after_blank = False
+            continue
+        if extended_html and (end := _find_extended_html_end(lines, position)) >= 0:
             position = _protect(lines, position, end)
             after_blank = False
             continue
@@ -198,3 +241,25 @@ def _find_pre_close(lines: list[_Line], start: int) -> int:
         if _PRE_CLOSE.search(lines[position].text):
             return position
     return len(lines) - 1
+
+
+def _find_extended_html_end(lines: list[_Line], start: int) -> int:
+    """Last line of an HTML block of type 2-6 starting at ``start``, or -1.
+
+    Types 2-5 end at the first line (maybe ``start`` itself) containing their
+    terminator; type 6 ends before the next blank line. Unclosed blocks run to
+    the last line.
+    """
+    text = lines[start].text
+    for opener, terminator in _HTML_TERMINATED_BLOCKS:
+        if opener.match(text):
+            for position in range(start, len(lines)):
+                if terminator in lines[position].text:
+                    return position
+            return len(lines) - 1
+    if _HTML_BLOCK_TAG.match(text):
+        position = start
+        while position + 1 < len(lines) and not _is_blank(lines[position + 1].text):
+            position += 1
+        return position
+    return -1

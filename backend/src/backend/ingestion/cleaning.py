@@ -76,6 +76,7 @@ from backend.ingestion.schema import (
     PAGE_STATUSES,
     PRESERVATION_REASONS,
     REMOVAL_REASONS,
+    SEGMENTED_SCHEMA_VERSION,
     InvalidExtractionFileError,
     PageStatus,
     PreservationReason,
@@ -695,15 +696,17 @@ def check_output_path(
     *,
     protected: Sequence[str | Path | None] = (),
     overwrite: bool = False,
+    schema_version: str = CLEANED_SCHEMA_VERSION,
 ) -> None:
-    """Refuse an output path that could destroy anything but a cleaned checkpoint.
+    """Refuse an output path that could destroy anything but a derived checkpoint.
 
     Refused: a path that is (by resolution, symlink or hard link) one of
     ``protected``; a ``.pdf`` path; a symbolic link; a leftover temporary
     file; a non-regular file; and any existing file unless ``overwrite`` is
-    set **and** the file is already a cleaned (schema 2.2) checkpoint. So an
-    extraction or enrichment checkpoint, a PDF or an unrelated file is never
-    replaced, whatever its name.
+    set **and** the file is already a checkpoint of ``schema_version``
+    (default: cleaned, schema 2.2; section segmentation passes ``"2.3"``). So
+    an extraction, enrichment or other upstream checkpoint, a PDF or an
+    unrelated file is never replaced, whatever its name.
 
     The file is replaced by an atomic rename, which replaces the directory
     entry only: other hard links to the old file keep the old content.
@@ -711,6 +714,7 @@ def check_output_path(
     Raises:
         ProtectedPathError: The path is refused.
     """
+    kind = _CHECKPOINT_KINDS.get(schema_version, f"schema {schema_version}")
     output = Path(output_path)
     ensure_distinct_paths(output, protected)
     if output.suffix.casefold() == ".pdf":
@@ -730,23 +734,28 @@ def check_output_path(
     if not overwrite:
         raise ProtectedPathError(
             f"refusing to write {output}: it already exists (use --overwrite to "
-            "replace an existing cleaned checkpoint)"
+            f"replace an existing {kind} checkpoint)"
         )
-    if not _is_cleaned_checkpoint(output):
+    if not _has_schema_version(output, schema_version):
         raise ProtectedPathError(
-            f"refusing to overwrite {output}: it is not a cleaned (schema "
-            f"{CLEANED_SCHEMA_VERSION}) checkpoint"
+            f"refusing to overwrite {output}: it is not a {kind} (schema "
+            f"{schema_version}) checkpoint"
         )
 
 
-def _is_cleaned_checkpoint(path: Path) -> bool:
+# Names used in messages for the checkpoint kinds check_output_path may replace.
+_CHECKPOINT_KINDS = {
+    CLEANED_SCHEMA_VERSION: "cleaned",
+    SEGMENTED_SCHEMA_VERSION: "segmented",
+}
+
+
+def _has_schema_version(path: Path, schema_version: str) -> bool:
     try:
         data = parse_checkpoint_json(read_bounded_bytes(path), str(path))
     except (OSError, InvalidExtractionFileError):
         return False
-    return (
-        isinstance(data, dict) and data.get("schema_version") == CLEANED_SCHEMA_VERSION
-    )
+    return isinstance(data, dict) and data.get("schema_version") == schema_version
 
 
 def save_cleaned_json(
