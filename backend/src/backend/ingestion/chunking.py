@@ -625,9 +625,10 @@ def _checked(
     for section in model.sections:
         pieces = [c.text[c.overlap_before :] for c in chunks_by_section.get(
             section.section_id, [])]  # fmt: skip
-        # A skipped section's whitespace is not stored; any whitespace of the
-        # same length re-chunks to the same (empty) result.
-        text = "".join(pieces) if pieces else " " * section.chars
+        # A skipped section's whitespace is not stored. Its text is never
+        # rebuilt (``chars`` is untrusted and unbounded here): an empty text
+        # is skipped the same way, and statistics use ``section.chars``.
+        text = "".join(pieces)
         inputs.append(
             _SectionInput(
                 ChunkedSection(

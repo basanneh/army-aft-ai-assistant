@@ -2235,6 +2235,17 @@ def _section_chunk_problems(
     config = model.chunker.config
     where_section = f"sections[{section.ordinal}]"
     if not chunks:
+        # Only whitespace-only sections are skipped, and those are always
+        # preambles (a heading section has its heading line).
+        if section.kind != "preamble":
+            yield f"{where_section}.chunk_count", "a heading section must have chunks"
+        if section.heading_only:
+            yield f"{where_section}.heading_only", "a skipped section is not a heading"
+        if section.replacement_characters:
+            yield (
+                f"{where_section}.replacement_characters",
+                "a skipped section has no replacement characters",
+            )
         return
     ranges = [(chunk.start, chunk.end) for chunk in chunks]
     if config.strategy == "recursive":

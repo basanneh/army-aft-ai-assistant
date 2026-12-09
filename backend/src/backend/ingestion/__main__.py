@@ -24,7 +24,7 @@ Usage (from ``backend/``)::
     # Chunk a segmented checkpoint, section by section (AFT-008)
     uv run python -m backend.ingestion chunk OUTPUT.segmented.json \\
         --output OUTPUT.recursive-1000.chunked.json \\
-        [--strategy recursive|fixed|sliding] [--chunk-size 1000] [--overlap 0]
+        [--strategy recursive|fixed|sliding] [--chunk-size 1000] [--overlap CHARS]
 
 Exit codes: 0 on success, 1 on invalid input or failure, 2 for invalid
 command-line arguments (argparse's convention, also used for an invalid
@@ -412,9 +412,9 @@ def _chunk_command(argv: Sequence[str]) -> int:
         help=f"Maximum chunk length in characters (default: {DEFAULT_CHUNK_SIZE}).",
     )  # fmt: skip
     parser.add_argument(
-        "--overlap", type=int, default=DEFAULT_OVERLAP, metavar="CHARS",
-        help="Characters shared by consecutive chunks; sliding only, "
-        "1..chunk-size/2 (default: 0).",
+        "--overlap", type=int, default=None, metavar="CHARS",
+        help="Characters shared by consecutive chunks: required for sliding "
+        "(1..chunk-size/2); must be 0 or omitted for fixed and recursive.",
     )  # fmt: skip
     parser.add_argument(
         "--separator", type=_separator, action="append", metavar="SEP",
@@ -436,6 +436,10 @@ def _chunk_command(argv: Sequence[str]) -> int:
         "always protected.",
     )
     args = parser.parse_args(argv)
+    if args.overlap is None:
+        if args.strategy == "sliding":
+            parser.error("--strategy sliding requires --overlap (1..chunk-size/2)")
+        args.overlap = DEFAULT_OVERLAP
     try:
         config = ChunkingConfig(
             strategy=args.strategy,

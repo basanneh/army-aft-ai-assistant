@@ -497,6 +497,31 @@ def test_verification_checks_skipped_section_text(tmp_path: Path) -> None:
         verify_chunked_against_source(tampered, source)
 
 
+def test_skipped_section_length_is_never_allocated() -> None:
+    # ``chars`` of a skipped section is untrusted: a crafted 10**12 must not
+    # be rebuilt as text (MemoryError before the fix).
+    data = chunked(one_chapter("\u00a0\n# A\nbody"), RECURSIVE).to_dict()
+    huge = 10**12
+    data["sections"][0]["chars"] = huge
+    data["sections"][0]["source_spans"][0]["end"] = huge
+    for key in ("section_chars", "skipped_chars", "source_chars"):
+        data["stats"][key] += huge - 2
+    assert ChunkedDocument.from_dict(data).sections[0].chars == huge
+
+
+def test_only_whitespace_preambles_can_have_no_chunks() -> None:
+    data = chunked(one_chapter("# A\nbody"), RECURSIVE).to_dict()
+    data["chunks"] = []
+    data["sections"][0].update(chunk_count=0, heading_only=True,
+                               replacement_characters=1)  # fmt: skip
+    with pytest.raises(InvalidExtractionFileError) as error:
+        ChunkedDocument.from_dict(data)
+    message = str(error.value)
+    assert "a heading section must have chunks" in message
+    assert "a skipped section is not a heading" in message
+    assert "a skipped section has no replacement characters" in message
+
+
 def test_wrong_input_schema_is_rejected(tmp_path: Path) -> None:
     path = save_segmented_json(LONG, tmp_path / "s.segmented.json")
     with pytest.raises(InvalidExtractionFileError, match="not a chunked one"):
@@ -576,6 +601,7 @@ def test_cli_separators_and_escapes(tmp_path: Path) -> None:
         ["--chunk-size", "0"],
         ["--chunk-size", "ten"],
         ["--overlap", "5"],
+        ["--strategy", "sliding"],  # sliding needs an explicit overlap
         ["--strategy", "sliding", "--overlap", "900"],
         ["--separator", "\\x"],
     ],

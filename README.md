@@ -1375,7 +1375,7 @@ uv run python -m backend.ingestion chunk ../data/processed/atp-7-22-02.segmented
 | --- | --- |
 | `--strategy {fixed,sliding,recursive}` | Default `recursive` |
 | `--chunk-size CHARS` | Maximum chunk length in **characters**, 100–20,000 (default 1000) |
-| `--overlap CHARS` | `sliding` only: 1 to chunk-size / 2. Must be 0 (the default) for the others |
+| `--overlap CHARS` | Required for `sliding`: 1 to chunk-size / 2. Must be 0 or omitted for the others |
 | `--separator SEP` | `recursive` only, repeatable, in priority order. Only the escapes `\n`, `\t` and `\\` are decoded. Default: `\n\n`, `\n`, `. `, ` ` |
 | `--overwrite` | Replace OUTPUT only if it is already a chunked (2.4) checkpoint |
 | `--protect PATH` | Another file OUTPUT must never be (repeatable). The input is always protected |
