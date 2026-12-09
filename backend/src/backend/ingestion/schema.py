@@ -1,10 +1,12 @@
 """Strict validation of ingestion checkpoints at the file boundary (AFT-005).
 
-Three checkpoint formats exist:
+These checkpoint formats exist:
 
 * schema **2.0**: extraction output (``pdf_extractor.save_extraction_json``);
 * schema **2.1**: 2.0 plus metadata enrichment (``metadata.save_enriched_json``);
-* schema **2.2**: cleaned page Markdown (``cleaning.save_cleaned_json``, AFT-006).
+* schema **2.2**: cleaned page Markdown (``cleaning.save_cleaned_json``, AFT-006);
+* schema **2.3**: hierarchical sections (``segmentation``, AFT-007);
+* schema **2.4**: section-aware chunks (``chunking``, AFT-008).
 
 ``validate_checkpoint`` validates 2.0 and 2.1 and ``validate_cleaned_checkpoint``
 validates 2.2. Every loader *and* every saver calls its validator, so a
@@ -27,6 +29,7 @@ using the immutable dataclasses in ``pdf_extractor`` and ``metadata``; loaders
 convert validated models into them.
 """
 
+import bisect
 import hashlib
 import itertools
 import json
@@ -49,6 +52,14 @@ from pydantic import (
     ValidationError,
 )
 
+from backend.ingestion.chunking_strategies import (
+    CONFIG_ID_HEX_CHARS,
+    MAX_SEPARATORS,
+    config_id,
+    config_problems,
+    fixed_ranges,
+    sliding_ranges,
+)
 from backend.ingestion.markdown_headings import LINE_ENDING, parse_atx_heading
 from backend.ingestion.markdown_normalization import normalize_markdown
 from backend.ingestion.publication_patterns import (
@@ -1865,3 +1876,458 @@ def _warning_problems(model: SegmentedFileV23) -> Iterator[Problem]:
     for code, count in listed.items():
         if count > totals.get(code, 0):
             yield "stats.warnings_by_code", f"{code!r} lists more warnings than counted"
+
+
+# ---------------------------------------------------------------------------
+# Schema 2.4: chunked checkpoint (AFT-008)
+# ---------------------------------------------------------------------------
+# A chunked checkpoint splits each section of a segmented (2.3) checkpoint
+# into chunks with one configured strategy. A chunk's text is an exact slice
+# of its section's Markdown (section-relative code-point offsets); chunks never
+# cross sections. Sections without content (whitespace only) get no chunks.
+
+CHUNKED_SCHEMA_VERSION = "2.4"
+CHUNKER_NAME = "backend.ingestion.chunking"
+MAX_CHUNKS = 200_000
+"""Chunks per document; enforced while ranges are produced."""
+MAX_GENERATED_CHARS = 64_000_000
+"""Total chunk text (code points, overlap included); enforced before slicing."""
+MAX_CHUNK_SOURCE_SPANS = 1_000_000
+"""Total page spans over all chunks (repeated metadata); enforced while built."""
+MAX_CHUNKED_OUTPUT_BYTES = 256 * 1024 * 1024
+"""Serialized file size; equal to the input read limit, so any file the
+chunker writes can be read back. Checked before anything is written."""
+MAX_CHUNKING_WARNINGS = 1000
+"""Warnings stored in a file; ``stats.warnings_by_code`` counts all of them."""
+MAX_SKIPPED_SECTION_IDS = 1000
+MAX_CHUNKED_PROBLEMS = 1000
+
+ChunkingWarningCode = Literal[
+    "combining-mark-split",
+    "mid-word-split",
+    "mid-line-split",
+    "table-split",
+    "list-split",
+    "safety-text-split",
+]
+CHUNKING_WARNING_CODES: tuple[str, ...] = ChunkingWarningCode.__args__
+
+_ConfigId = Annotated[str, Field(pattern=rf"^[0-9a-f]{{{CONFIG_ID_HEX_CHARS}}}$")]
+
+
+class ChunkingSourceModel(_Strict):
+    filename: FileName
+    """File name (not path) of the segmented (2.3) checkpoint that was chunked."""
+    sha256: _Sha256
+    """SHA-256 of that file's bytes. Validation checks only its format; use
+    ``chunking.verify_chunked_against_source`` to check it against a file."""
+    schema_version: Literal["2.3"]
+
+
+class ChunkingConfigModel(_Strict):
+    # Plain types here: the rules (ranges, combinations) are checked by
+    # ``chunking_strategies.config_problems``, the same function the chunker uses.
+    strategy: str
+    unit: str
+    chunk_size: int
+    overlap: int
+    separators: list[str] = Field(max_length=MAX_SEPARATORS)
+
+
+class ChunkerModel(_Strict):
+    name: Literal["backend.ingestion.chunking"]
+    rules_version: Literal["1"]
+    config_id: _ConfigId
+    config: ChunkingConfigModel
+
+
+class ChunkedPageModel(_Strict):
+    page_number: PositiveInt
+    printed_page: PrintedPageModel | None
+    chapter: ChapterModel | None
+    region: _RegionKey | None
+
+
+class ChunkedSectionModel(_Strict):
+    """Section structure and provenance, copied from 2.3 (without its text)."""
+
+    section_id: _SectionId
+    ordinal: NonNegativeInt
+    parent_section_id: _SectionId | None
+    depth: NonNegativeInt
+    kind: SectionKind
+    heading_path: list[str] = Field(max_length=6)
+    region: _RegionKey
+    region_kind: RegionKind
+    chapter: ChapterModel | None
+    chars: NonNegativeInt
+    """Length of the section Markdown (page separators included)."""
+    markdown_sha256: _Sha256
+    source_spans: list[SourceSpanModel] = Field(min_length=1)
+    source_pages: list[PositiveInt]
+    """The parent section's pages (``chunks[].pages`` are a chunk's own)."""
+    heading_only: bool
+    replacement_characters: NonNegativeInt
+    chunk_count: NonNegativeInt
+    """0 for a skipped (whitespace-only) section."""
+
+
+class ChunkSpanModel(_Strict):
+    page_number: PositiveInt
+    start: NonNegativeInt
+    """Inclusive offset in the cleaned page Markdown (Unicode code points)."""
+    end: NonNegativeInt
+    """Exclusive offset in the cleaned page Markdown."""
+
+
+class ChunkModel(_Strict):
+    chunk_id: Annotated[str, Field(min_length=1, max_length=640)]
+    ordinal: NonNegativeInt
+    section_id: _SectionId
+    index: NonNegativeInt
+    """Position within the section (0-based)."""
+    start: NonNegativeInt
+    """Inclusive offset in the section Markdown (Unicode code points)."""
+    end: PositiveInt
+    """Exclusive offset in the section Markdown."""
+    overlap_before: NonNegativeInt
+    """Characters shared with the previous chunk of the same section."""
+    text: str
+    text_sha256: _Sha256
+    pages: list[PositiveInt]
+    """The pages this chunk's own characters come from; empty if the chunk
+    holds only synthetic page-separator characters."""
+    source_spans: list[ChunkSpanModel]
+    whitespace_only: bool
+    replacement_characters: NonNegativeInt
+
+
+class ChunkingWarningModel(_Strict):
+    code: ChunkingWarningCode
+    chunk_id: Annotated[str, Field(min_length=1, max_length=640)]
+    """The chunk that ends at the split."""
+    offset: PositiveInt
+    """Section-relative position of the split (the chunk's ``end``)."""
+    message: Annotated[str, Field(max_length=MAX_MESSAGE_CHARS)]
+
+
+class ChunkSizeStatsModel(_Strict):
+    min: NonNegativeInt
+    max: NonNegativeInt
+    mean: float
+    median: float
+
+
+class ChunkingStatsModel(_Strict):
+    input_sections: NonNegativeInt
+    chunked_sections: NonNegativeInt
+    skipped_sections: NonNegativeInt
+    skipped_section_ids: list[_SectionId] = Field(max_length=MAX_SKIPPED_SECTION_IDS)
+    section_chars: NonNegativeInt
+    separator_chars: NonNegativeInt
+    source_chars: NonNegativeInt
+    skipped_chars: NonNegativeInt
+    chunked_chars: NonNegativeInt
+    chunks: NonNegativeInt
+    generated_chars: NonNegativeInt
+    generated_source_chars: NonNegativeInt
+    generated_separator_chars: NonNegativeInt
+    overlap_chars: NonNegativeInt
+    amplification: float | None
+    chunk_chars: ChunkSizeStatsModel | None
+    oversized_sections: NonNegativeInt
+    max_chunks_per_section: NonNegativeInt
+    heading_only_chunks: NonNegativeInt
+    whitespace_only_chunks: NonNegativeInt
+    separator_only_chunks: NonNegativeInt
+    multi_page_chunks: NonNegativeInt
+    replacement_characters: NonNegativeInt
+    warnings_by_code: dict[ChunkingWarningCode, NonNegativeInt]
+
+
+class ChunkedFileV24(_Strict):
+    schema_version: Literal["2.4"]
+    source: ChunkingSourceModel
+    chunker: ChunkerModel
+    total_pages: PositiveInt
+    document: DocumentModel
+    pages: list[ChunkedPageModel]
+    sections: list[ChunkedSectionModel]
+    chunks: list[ChunkModel] = Field(max_length=MAX_CHUNKS)
+    warnings: list[ChunkingWarningModel] = Field(max_length=MAX_CHUNKING_WARNINGS)
+    stats: ChunkingStatsModel
+
+
+# -- Rules shared by the chunker and the validator ----------------------------
+
+
+def chunk_source_spans(
+    spans: Sequence[Any], offsets: Sequence[int], start: int, end: int
+) -> list[tuple[int, int, int]]:
+    """Page spans ``(page_number, start, end)`` of section range ``[start, end)``.
+
+    ``spans`` are the section's source spans (``page_number``, ``start``,
+    ``end``, ``offset``) and ``offsets`` their ``offset`` values (sorted).
+    Each section span covers ``[offset, offset + end - start)`` of the section
+    Markdown; the page separators between them belong to no page, so a range
+    inside a separator has no spans. Offsets are code points.
+    """
+    result: list[tuple[int, int, int]] = []
+    index = max(bisect.bisect_right(offsets, start) - 1, 0)
+    while index < len(spans) and spans[index].offset < end:
+        span = spans[index]
+        low = max(start, span.offset)
+        high = min(end, span.offset + span.end - span.start)
+        if low < high:
+            shift = span.start - span.offset
+            result.append((span.page_number, low + shift, high + shift))
+        index += 1
+    return result
+
+
+def ordered_pages(spans: Sequence[tuple[int, int, int]]) -> list[int]:
+    """Distinct page numbers of ``spans``, in order."""
+    pages: list[int] = []
+    for page_number, _, _ in spans:
+        if not pages or pages[-1] != page_number:
+            pages.append(page_number)
+    return pages
+
+
+def chunk_id(config_id_: str, section_id: str, start: int, end: int) -> str:
+    return f"{config_id_}:{section_id}@{start}-{end}"
+
+
+# -- Validation ---------------------------------------------------------------
+
+
+def validate_chunked_checkpoint(
+    data: object,
+    *,
+    error: type[SchemaValidationError] = SchemaValidationError,
+) -> ChunkedFileV24:
+    """Validate a parsed chunked checkpoint (schema 2.4): **structure only**.
+
+    Strict structure, then self-consistency within the file: page numbering,
+    the configuration and its ``config_id``, section span arithmetic, chunk
+    order and coverage (exact ranges for ``fixed`` and ``sliding``; a tiling
+    for ``recursive``), overlaps that agree, chunk identifiers, hashes, page
+    spans recomputed from the section spans, each section rebuilt from its
+    chunks against ``markdown_sha256``, and warning references.
+
+    This proves the file is **consistent**, not that it is **correct**: a
+    content edit with every dependent hash recomputed passes, and the text
+    of skipped (whitespace-only) sections is not stored at all.
+    ``chunking.load_chunked_json`` additionally re-chunks the rebuilt
+    sections (which also checks statistics and warnings), and only
+    ``chunking.verify_chunked_against_source`` (which needs the trusted 2.3
+    file) proves the content matches its source.
+    """
+    if not isinstance(data, Mapping):
+        raise error([("", f"expected a JSON object, got {type(data).__name__}")])
+    data = dict(data)
+    version = data.get("schema_version")
+    if version != CHUNKED_SCHEMA_VERSION:
+        earlier = (*SUPPORTED_SCHEMA_VERSIONS, CLEANED_SCHEMA_VERSION)
+        hint = (
+            "; this is an earlier pipeline checkpoint, not a chunked one"
+            if version in (*earlier, SEGMENTED_SCHEMA_VERSION)
+            else ""
+        )
+        raise error(
+            [
+                (
+                    "schema_version",
+                    f"expected {CHUNKED_SCHEMA_VERSION!r}, got {version!r}{hint}",
+                )
+            ]
+        )
+    problems = list(_surrogate_problems(data)) if _may_contain_surrogate(data) else []
+    try:
+        model = ChunkedFileV24.model_validate(data)
+    except ValidationError as exc:
+        problems += [
+            (_location(item["loc"]), item["msg"])
+            for item in exc.errors(include_url=False)[:MAX_CHUNKED_PROBLEMS]
+        ]
+        raise error(problems, consistency_checked=False) from exc
+
+    problems += itertools.islice(_chunked_problems(model), MAX_CHUNKED_PROBLEMS)
+    if problems:
+        raise error(problems)
+    return model
+
+
+def _chunked_problems(model: ChunkedFileV24) -> Iterator[Problem]:
+    yield from itertools.islice(_page_sequence_problems(model), 100)
+    yield from _document_problems(
+        model.document, model.document.filename, model.total_pages
+    )
+    config = model.chunker.config
+    config_errors = config_problems(
+        config.strategy,
+        config.unit,
+        config.chunk_size,
+        config.overlap,
+        config.separators,
+    )
+    for message in config_errors:
+        yield "chunker.config", message
+    if config_errors:
+        return  # coverage cannot be checked without a valid configuration
+    if model.chunker.config_id != config_id(config.model_dump(mode="python")):
+        yield "chunker.config_id", "does not match the configuration"
+    structure = list(_chunked_section_problems(model))
+    yield from structure
+    if structure:
+        return  # chunks cannot be matched to sections reliably
+    yield from _chunk_problems(model)
+    yield from _chunking_warning_problems(model)
+
+
+def _chunked_section_problems(model: ChunkedFileV24) -> Iterator[Problem]:
+    seen: set[str] = set()
+    for index, section in enumerate(model.sections):
+        where = f"sections[{index}]"
+        if section.ordinal != index:
+            yield f"{where}.ordinal", f"expected {index}, got {section.ordinal}"
+        if section.section_id in seen:
+            yield f"{where}.section_id", "duplicate section_id"
+        if section.parent_section_id is not None and (
+            section.parent_section_id not in seen
+        ):
+            yield f"{where}.parent_section_id", "not an earlier section"
+        seen.add(section.section_id)
+        position = 0
+        previous_page = 0
+        for number, span in enumerate(section.source_spans):
+            if span.offset != position:
+                yield f"{where}.source_spans[{number}].offset", f"expected {position}"
+            if span.end <= span.start:
+                yield f"{where}.source_spans[{number}]", "empty or reversed span"
+            if not previous_page < span.page_number <= model.total_pages:
+                yield f"{where}.source_spans[{number}].page_number", "out of order"
+            previous_page = span.page_number
+            position = span.offset + span.end - span.start + len(PAGE_SEPARATOR)
+        if section.chars != position - len(PAGE_SEPARATOR):
+            yield f"{where}.chars", "does not match the source spans"
+        if section.source_pages != [span.page_number for span in section.source_spans]:
+            yield f"{where}.source_pages", "does not match the source spans"
+    counted = sum(section.chunk_count for section in model.sections)
+    if counted != len(model.chunks):
+        yield "chunks", f"{len(model.chunks)} chunks, but sections count {counted}"
+
+
+def _chunk_problems(model: ChunkedFileV24) -> Iterator[Problem]:
+    position = 0
+    for section in model.sections:
+        chunks = model.chunks[position : position + section.chunk_count]
+        yield from _section_chunk_problems(model, position, section, chunks)
+        position += section.chunk_count
+
+
+def _section_chunk_problems(
+    model: ChunkedFileV24,
+    first: int,
+    section: ChunkedSectionModel,
+    chunks: Sequence[ChunkModel],
+) -> Iterator[Problem]:
+    config = model.chunker.config
+    where_section = f"sections[{section.ordinal}]"
+    if not chunks:
+        return
+    ranges = [(chunk.start, chunk.end) for chunk in chunks]
+    if config.strategy == "recursive":
+        expected_starts = [0] + [end for _, end in ranges[:-1]]
+        if [start for start, _ in ranges] != expected_starts or (
+            ranges[-1][1] != section.chars
+        ):
+            yield where_section, "recursive chunks do not tile the section"
+            return
+    else:
+        expected = itertools.islice(
+            fixed_ranges(section.chars, config.chunk_size)
+            if config.strategy == "fixed"
+            else sliding_ranges(section.chars, config.chunk_size, config.overlap),
+            len(ranges) + 1,
+        )
+        if list(expected) != ranges:
+            yield where_section, f"chunk ranges do not follow {config.strategy}"
+            return
+    offsets = [span.offset for span in section.source_spans]
+    pieces: list[str] = []
+    previous: ChunkModel | None = None
+    for number, chunk in enumerate(chunks):
+        where = f"chunks[{first + number}]"
+        if chunk.ordinal != first + number:
+            yield f"{where}.ordinal", f"expected {first + number}"
+        if chunk.section_id != section.section_id or chunk.index != number:
+            yield where, "section_id or index does not match the section order"
+        if not 0 < chunk.end - chunk.start <= config.chunk_size:
+            yield where, "length is outside 1..chunk_size"
+        if chunk.chunk_id != chunk_id(
+            model.chunker.config_id, section.section_id, chunk.start, chunk.end
+        ):
+            yield f"{where}.chunk_id", "does not match config_id, section and range"
+        if len(chunk.text) != chunk.end - chunk.start:
+            yield f"{where}.text", "length does not match start and end"
+            return
+        if chunk.text_sha256 != text_sha256(chunk.text):
+            yield f"{where}.text_sha256", "does not match the text"
+        overlap = previous.end - chunk.start if previous is not None else 0
+        if chunk.overlap_before != overlap:
+            yield f"{where}.overlap_before", f"expected {overlap}"
+        if previous is not None and (
+            chunk.text[:overlap] != previous.text[len(previous.text) - overlap :]
+        ):
+            yield f"{where}.text", "overlap differs from the previous chunk"
+        if chunk.whitespace_only != (not chunk.text.strip()):
+            yield f"{where}.whitespace_only", "does not match the text"
+        if chunk.replacement_characters != chunk.text.count(_REPLACEMENT_CHARACTER):
+            yield f"{where}.replacement_characters", "does not match the text"
+        spans = chunk_source_spans(
+            section.source_spans, offsets, chunk.start, chunk.end
+        )
+        if [(s.page_number, s.start, s.end) for s in chunk.source_spans] != spans:
+            yield f"{where}.source_spans", "do not match the section's source spans"
+        if chunk.pages != ordered_pages(spans):
+            yield f"{where}.pages", "do not match the chunk's source spans"
+        pieces.append(chunk.text[overlap:])
+        previous = chunk
+    rebuilt = "".join(pieces)
+    yield from _rebuilt_section_problems(where_section, section, rebuilt)
+
+
+def _rebuilt_section_problems(
+    where: str, section: ChunkedSectionModel, rebuilt: str
+) -> Iterator[Problem]:
+    if text_sha256(rebuilt) != section.markdown_sha256:
+        yield f"{where}.markdown_sha256", "does not match the text rebuilt from chunks"
+    for span in section.source_spans[1:]:
+        separator = rebuilt[span.offset - len(PAGE_SEPARATOR) : span.offset]
+        if separator != PAGE_SEPARATOR:
+            yield f"{where}.source_spans", "page separator text is not PAGE_SEPARATOR"
+            break
+    if not rebuilt.strip():
+        yield where, "a whitespace-only section must have no chunks"
+    if section.heading_only != (section.kind == "heading" and is_heading_only(rebuilt)):
+        yield f"{where}.heading_only", "does not match the rebuilt text"
+    if section.replacement_characters != rebuilt.count(_REPLACEMENT_CHARACTER):
+        yield f"{where}.replacement_characters", "does not match the rebuilt text"
+
+
+def _chunking_warning_problems(model: ChunkedFileV24) -> Iterator[Problem]:
+    ends = {chunk.chunk_id: chunk.end for chunk in model.chunks}
+    for index, warning in enumerate(model.warnings):
+        where = f"warnings[{index}]"
+        if warning.chunk_id not in ends:
+            yield f"{where}.chunk_id", "no such chunk"
+        elif ends[warning.chunk_id] != warning.offset:
+            yield f"{where}.offset", "is not the end of its chunk"
+    total = sum(model.stats.warnings_by_code.values())
+    if len(model.warnings) != min(total, MAX_CHUNKING_WARNINGS):
+        yield (
+            "warnings",
+            f"{len(model.warnings)} listed, but stats.warnings_by_code totals "
+            f"{total} (at most {MAX_CHUNKING_WARNINGS} are listed)",
+        )
