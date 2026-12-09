@@ -1,5 +1,21 @@
 """Document ingestion: turning source publications into structured data."""
 
+from backend.ingestion.chunking import (
+    Chunk,
+    ChunkedDocument,
+    ChunkedPage,
+    ChunkedSection,
+    ChunkingLimitError,
+    ChunkingSource,
+    ChunkingWarning,
+    ChunkSpan,
+    chunk_document,
+    chunk_segmented_file,
+    load_chunked_json,
+    save_chunked_json,
+    verify_chunked_against_source,
+)
+from backend.ingestion.chunking_strategies import ChunkingConfig, ChunkingConfigError
 from backend.ingestion.cleaning import (
     CleanedDocument,
     CleanedPage,
@@ -47,10 +63,12 @@ from backend.ingestion.pdf_extractor import (
     write_json_atomic,
 )
 from backend.ingestion.schema import (
+    CHUNKED_SCHEMA_VERSION,
     CLEANED_SCHEMA_VERSION,
     SEGMENTED_SCHEMA_VERSION,
     SchemaValidationError,
     validate_checkpoint,
+    validate_chunked_checkpoint,
     validate_cleaned_checkpoint,
     validate_segmented_checkpoint,
 )
@@ -71,6 +89,23 @@ from backend.ingestion.segmentation import (
 )
 
 __all__ = [
+    "CHUNKED_SCHEMA_VERSION",
+    "Chunk",
+    "ChunkSpan",
+    "ChunkedDocument",
+    "ChunkedPage",
+    "ChunkedSection",
+    "ChunkingConfig",
+    "ChunkingConfigError",
+    "ChunkingLimitError",
+    "ChunkingSource",
+    "ChunkingWarning",
+    "chunk_document",
+    "chunk_segmented_file",
+    "load_chunked_json",
+    "save_chunked_json",
+    "validate_chunked_checkpoint",
+    "verify_chunked_against_source",
     "SEGMENTED_SCHEMA_VERSION",
     "Heading",
     "Section",

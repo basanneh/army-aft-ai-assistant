@@ -1,4 +1,5 @@
-"""Command-line interface for PDF extraction, enrichment, cleaning and segmentation.
+"""Command-line interface for PDF extraction, enrichment, cleaning, segmentation
+and chunking.
 
 Usage (from ``backend/``)::
 
@@ -20,8 +21,14 @@ Usage (from ``backend/``)::
     uv run python -m backend.ingestion segment OUTPUT.cleaned.json \\
         --output OUTPUT.segmented.json
 
-Exit codes: 0 on success, 1 on invalid input or failure. Missing metadata only
-produces warnings.
+    # Chunk a segmented checkpoint, section by section (AFT-008)
+    uv run python -m backend.ingestion chunk OUTPUT.segmented.json \\
+        --output OUTPUT.recursive-1000.chunked.json \\
+        [--strategy recursive|fixed|sliding] [--chunk-size 1000] [--overlap CHARS]
+
+Exit codes: 0 on success, 1 on invalid input or failure, 2 for invalid
+command-line arguments (argparse's convention, also used for an invalid
+chunking configuration). Missing metadata only produces warnings.
 """
 
 import argparse
@@ -31,6 +38,19 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 
+from backend.ingestion.chunking import (
+    ChunkingLimitError,
+    chunk_segmented_file,
+    save_chunked_json,
+)
+from backend.ingestion.chunking_strategies import (
+    DEFAULT_CHUNK_SIZE,
+    DEFAULT_OVERLAP,
+    DEFAULT_STRATEGY,
+    STRATEGIES,
+    ChunkingConfig,
+    ChunkingConfigError,
+)
 from backend.ingestion.cleaning import (
     check_output_path,
     clean_enriched_file,
@@ -54,7 +74,11 @@ from backend.ingestion.pdf_extractor import (
     load_extraction_json,
     save_extraction_json,
 )
-from backend.ingestion.schema import SEGMENTED_SCHEMA_VERSION, SchemaValidationError
+from backend.ingestion.schema import (
+    CHUNKED_SCHEMA_VERSION,
+    SEGMENTED_SCHEMA_VERSION,
+    SchemaValidationError,
+)
 from backend.ingestion.segmentation import save_segmented_json, segment_cleaned_file
 
 logger = logging.getLogger(__name__)
@@ -69,6 +93,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _clean_command(args[1:])
     if args and args[0] == "segment":
         return _segment_command(args[1:])
+    if args and args[0] == "chunk":
+        return _chunk_command(args[1:])
     return _extract_command(args)
 
 
@@ -332,6 +358,118 @@ def _segment_command(argv: Sequence[str]) -> int:
             segmented, args.output, protected=protected, overwrite=args.overwrite
         )
     except (ProtectedPathError, SchemaValidationError, OSError) as exc:
+        logger.error("%s", exc)
+        return 1
+    return 0
+
+
+_ESCAPES = {"n": "\n", "t": "\t", "\\": "\\"}
+
+
+def _separator(value: str) -> str:
+    """``--separator`` value: only the escapes \\n, \\t and \\\\ are decoded."""
+    result: list[str] = []
+    characters = iter(value)
+    for character in characters:
+        if character != "\\":
+            result.append(character)
+            continue
+        escaped = next(characters, "")
+        if escaped not in _ESCAPES:
+            raise argparse.ArgumentTypeError(
+                f"unsupported escape \\{escaped} (use \\n, \\t or \\\\)"
+            )
+        result.append(_ESCAPES[escaped])
+    return "".join(result)
+
+
+def _chunk_command(argv: Sequence[str]) -> int:
+    parser = argparse.ArgumentParser(
+        prog="python -m backend.ingestion chunk",
+        description="Chunk every section of a segmented checkpoint (schema 2.3) "
+        "into a separate chunked checkpoint (schema 2.4). Sizes are characters "
+        "(Unicode code points), not tokens. The input is never modified; an "
+        "existing file is replaced only with --overwrite and only if it is "
+        "already a chunked checkpoint.",
+    )
+    parser.add_argument(
+        "segmented_json", type=Path, help="Segmented checkpoint (schema 2.3)."
+    )
+    parser.add_argument(
+        "-o",
+        "--output",
+        type=Path,
+        required=True,
+        help="Path of the chunked JSON file to write "
+        "(e.g. NAME.recursive-1000.chunked.json).",
+    )
+    parser.add_argument(
+        "--strategy", choices=STRATEGIES, default=DEFAULT_STRATEGY,
+        help=f"Chunking strategy (default: {DEFAULT_STRATEGY}).",
+    )  # fmt: skip
+    parser.add_argument(
+        "--chunk-size", type=int, default=DEFAULT_CHUNK_SIZE, metavar="CHARS",
+        help=f"Maximum chunk length in characters (default: {DEFAULT_CHUNK_SIZE}).",
+    )  # fmt: skip
+    parser.add_argument(
+        "--overlap", type=int, default=None, metavar="CHARS",
+        help="Characters shared by consecutive chunks: required for sliding "
+        "(1..chunk-size/2); must be 0 or omitted for fixed and recursive.",
+    )  # fmt: skip
+    parser.add_argument(
+        "--separator", type=_separator, action="append", metavar="SEP",
+        help="Recursive separator, in priority order (repeatable; escapes \\n, "
+        "\\t, \\\\). Default: \\n\\n, \\n, '. ', ' '.",
+    )  # fmt: skip
+    parser.add_argument(
+        "--overwrite",
+        action="store_true",
+        help="Replace OUTPUT if it is an existing chunked checkpoint.",
+    )
+    parser.add_argument(
+        "--protect",
+        type=Path,
+        action="append",
+        default=[],
+        metavar="PATH",
+        help="Another file OUTPUT must never be (repeatable). The input is "
+        "always protected.",
+    )
+    args = parser.parse_args(argv)
+    if args.overlap is None:
+        if args.strategy == "sliding":
+            parser.error("--strategy sliding requires --overlap (1..chunk-size/2)")
+        args.overlap = DEFAULT_OVERLAP
+    try:
+        config = ChunkingConfig(
+            strategy=args.strategy,
+            chunk_size=args.chunk_size,
+            overlap=args.overlap,
+            separators=tuple(args.separator) if args.separator else None,
+        )
+    except ChunkingConfigError as exc:
+        parser.error(str(exc))  # exits with code 2
+
+    _configure_logging()
+    protected = [args.segmented_json, *args.protect]
+    try:
+        # Checked before the work and again (by save_chunked_json) before writing.
+        check_output_path(
+            args.output,
+            protected=protected,
+            overwrite=args.overwrite,
+            schema_version=CHUNKED_SCHEMA_VERSION,
+        )
+        chunked = chunk_segmented_file(args.segmented_json, config)
+        save_chunked_json(
+            chunked, args.output, protected=protected, overwrite=args.overwrite
+        )
+    except (
+        ProtectedPathError,
+        SchemaValidationError,
+        ChunkingLimitError,
+        OSError,
+    ) as exc:
         logger.error("%s", exc)
         return 1
     return 0

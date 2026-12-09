@@ -11,8 +11,9 @@ and Holistic Health and Fitness (H2F) assistant.
 
 Early development. The repository contains the project skeleton, a configured
 Python backend environment, a PDF extraction service, metadata enrichment,
-Markdown cleaning and section segmentation (the first stages of document
-ingestion). Chunking, embeddings and retrieval are not implemented yet. It also has an initialized React
+Markdown cleaning, section segmentation and section-aware chunking (the first
+stages of document ingestion). Embeddings and retrieval are not implemented yet.
+It also has an initialized React
 frontend that shows a landing page. Other application features are not yet
 implemented.
 
@@ -61,14 +62,14 @@ implemented.
 .
 ├── backend/                # Python backend (uv project)
 │   ├── src/backend/        # Application package
-│   │   └── ingestion/      # Document ingestion (extraction, enrichment, cleaning, segmentation)
+│   │   └── ingestion/      # Document ingestion (extraction, enrichment, cleaning, segmentation, chunking)
 │   ├── tests/              # Pytest suite (synthetic PDF fixtures in conftest.py)
 │   ├── pyproject.toml      # Dependencies and tool configuration (Ruff, Pytest, Coverage)
 │   ├── uv.lock             # Locked dependency versions
 │   └── .python-version     # Python version pin (3.12)
 ├── data/                   # Local data, git-ignored except .gitkeep files
 │   ├── raw/                # Source PDFs (place publications here)
-│   └── processed/          # Generated outputs (extraction, enriched, cleaned and segmented JSON)
+│   └── processed/          # Generated outputs (extraction, enriched, cleaned, segmented and chunked JSON)
 ├── frontend/               # React + TypeScript client (Vite, npm project)
 │   ├── src/                # Application source and tests
 │   ├── package.json        # Scripts and dependencies
@@ -1027,8 +1028,8 @@ Recorded at AFT-006 acceptance. None of these is scheduled yet.
 AFT-007 splits the cleaned page Markdown (schema 2.2) into **hierarchical
 sections** in a separate checkpoint (schema 2.3). Upstream files are never
 modified. Segmentation is deterministic: no LLM, no network, no new
-dependencies. It is the input for chunking (AFT-008), which is **not**
-implemented yet.
+dependencies. It is the input for chunking (AFT-008, see
+[Section-Aware Chunking](#section-aware-chunking)).
 
 ### Usage
 
@@ -1352,6 +1353,411 @@ twice the text plus about 1.3 KB per section and about 100 bytes per line.
 - Damaged sections are flagged (`replacement_characters`); decide explicitly
   whether to index them.
 - Chunk text remains untrusted input to any LLM.
+
+## Section-Aware Chunking
+
+AFT-008 splits every section of a segmented checkpoint (schema 2.3) into
+**chunks** in a separate checkpoint (schema 2.4), for metadata enrichment
+(AFT-009) and embedding experiments (AFT-010). Upstream files are never
+modified. Chunking is deterministic: no LLM, no network, no new dependencies,
+no LangChain and no tokenizer.
+
+### Usage
+
+From `backend/`:
+
+```bash
+uv run python -m backend.ingestion chunk ../data/processed/atp-7-22-02.segmented.json \
+    --output ../data/processed/atp-7-22-02.recursive-1000.chunked.json
+```
+
+| Option | Meaning |
+| --- | --- |
+| `--strategy {fixed,sliding,recursive}` | Default `recursive` |
+| `--chunk-size CHARS` | Maximum chunk length in **characters**, 100–20,000 (default 1000) |
+| `--overlap CHARS` | Required for `sliding`: 1 to chunk-size / 2. Must be 0 or omitted for the others |
+| `--separator SEP` | `recursive` only, repeatable, in priority order. Only the escapes `\n`, `\t` and `\\` are decoded. Default: `\n\n`, `\n`, `. `, ` ` |
+| `--overwrite` | Replace OUTPUT only if it is already a chunked (2.4) checkpoint |
+| `--protect PATH` | Another file OUTPUT must never be (repeatable). The input is always protected |
+
+Put the configuration in the output name (for example
+`.fixed-1000.chunked.json`) so experiments with different settings can sit
+side by side.
+
+**Exit codes:**
+- 0 on success;
+- 1 on invalid input, a refused output path or an exceeded resource limit;
+- 2 on invalid arguments, including an invalid chunking configuration. This is
+  argparse's convention, which the other subcommands also follow.
+
+```python
+from backend.ingestion import (
+    ChunkingConfig,
+    chunk_segmented_file,
+    load_chunked_json,
+    save_chunked_json,
+    verify_chunked_against_source,
+)
+
+config = ChunkingConfig()  # recursive, 1000 characters, no overlap
+chunked = chunk_segmented_file("../data/processed/atp-7-22-02.segmented.json", config)
+save_chunked_json(chunked, "../data/processed/atp-7-22-02.recursive-1000.chunked.json")
+loaded = load_chunked_json("../data/processed/atp-7-22-02.recursive-1000.chunked.json")
+verify_chunked_against_source(loaded, "../data/processed/atp-7-22-02.segmented.json")
+```
+
+### Strategies
+
+Each section is chunked **on its own**, so a chunk never contains text from
+two sections (or regions). A chunk's text is always the exact slice
+`section.markdown[start:end]`: nothing is stripped, rewritten or removed.
+
+| Strategy | Ranges | Result |
+| --- | --- | --- |
+| `fixed` | `[0, size)`, `[size, 2·size)`, … | Tiles the section: no gaps and no overlap |
+| `sliding` | Windows of `size` starting every `size − overlap` characters, stopping at the first window that reaches the end | Consecutive windows share **exactly** `overlap` characters, including the last pair. Every window except the last is full; the last can be shorter |
+| `recursive` | Split after each occurrence of the first separator (the separator stays with the preceding piece), merge neighbors while the result fits, and send any piece that is still too long to the next separator. After the last separator, split at fixed positions | Tiles the section. Splits at paragraphs, then lines, sentences and words when it can |
+
+**Recursive merging:** chunks produced by a deeper split are not merged with
+the next piece, so short tails can remain. For example, with size 10,
+`"aaaa\nbbbb\ncccc\n\ndd"` gives `"aaaa\nbbbb\n"`, `"cccc\n\n"`, `"dd"`.
+
+**Experimental default:** `recursive`, 1000 characters, no overlap. This is a
+starting point, not a tuned value: AFT-010 owns the experimental chunking
+configurations, and AFT-015 owns systematic retrieval evaluation.
+
+**Section cases:**
+- **Whitespace-only sections** produce no chunk. They are counted and listed
+  in `stats.skipped_section_ids`.
+- **Heading-only sections** keep one chunk; exclude them downstream with the
+  section's `heading_only` flag.
+- **Whitespace-only chunks** are kept and flagged (`whitespace_only`), for
+  example a lone `"\n"` produced by recursive splitting. Removing them would
+  break exact reconstruction.
+
+### Characters, not tokens
+
+Sizes are Unicode code points. A character limit only roughly matches a model's
+token limit: English text averages about 4 characters per token, and tables,
+numbers and damaged text differ a lot. The stored configuration records
+`"unit": "characters"`, and `"tokens"` is rejected.
+
+**Planned for AFT-010 (tokenizer selection and token-budget validation), not
+implemented** (and no tokenizer has been chosen):
+- **What gets added:** a `"tokens"` unit and a small tokenizer interface
+  (count tokens, map token boundaries to text offsets) for the model chosen in
+  AFT-010.
+- **What stays unchanged:** chunk offsets remain code points, so the records,
+  identifiers, validation and verification stay as they are. Mapping token
+  boundaries back to code points means a byte-level tokenizer can never split
+  a character.
+- **The token budget** must leave room for:
+  - the model's special tokens (for example `[CLS]` and `[SEP]`);
+  - any contextual prefix added when embedding (for example the
+    `heading_path`), kept below the model's maximum sequence length.
+
+  Sentence Transformers models silently truncate longer input, so AFT-010 must
+  check `tokens ≤ max_seq_length − prefix − special tokens`.
+
+### Chunked JSON (schema 2.4)
+
+This example was produced by the chunker from a two-page section
+(`fixed`, size 100). The `document` and `pages` blocks are omitted here.
+
+```json
+{
+  "schema_version": "2.4",
+  "source": {"filename": "sample.segmented.json", "sha256": "0000…0000", "schema_version": "2.3"},
+  "chunker": {
+    "name": "backend.ingestion.chunking",
+    "rules_version": "1",
+    "config_id": "3a7cc8f4a2cd50942c258633aada498c",
+    "config": {"strategy": "fixed", "unit": "characters", "chunk_size": 100,
+               "overlap": 0, "separators": []}
+  },
+  "total_pages": 2,
+  "document": {"…": "copied unchanged from 2.3"},
+  "pages": [{"page_number": 1, "printed_page": {"label": "1-1", "…": "…"},
+             "chapter": {"number": 1, "…": "…"}, "region": "chapter-1"}],
+  "sections": [{
+    "section_id": "chapter-1/1-rower", "ordinal": 0, "parent_section_id": null,
+    "depth": 0, "kind": "heading", "heading_path": ["1. ROWER"],
+    "region": "chapter-1", "region_kind": "chapter", "chapter": {"number": 1, "…": "…"},
+    "chars": 160, "markdown_sha256": "f21312fb…",
+    "source_spans": [{"page_number": 1, "start": 0, "end": 78, "offset": 0},
+                     {"page_number": 2, "start": 0, "end": 80, "offset": 80}],
+    "source_pages": [1, 2], "heading_only": false, "replacement_characters": 0,
+    "chunk_count": 2
+  }],
+  "chunks": [{
+    "chunk_id": "3a7cc8f4a2cd50942c258633aada498c:chapter-1/1-rower@0-100",
+    "ordinal": 0, "section_id": "chapter-1/1-rower", "index": 0,
+    "start": 0, "end": 100, "overlap_before": 0,
+    "text": "# 1. ROWER\nLie on the back with arms overhead. Sit up while bending the knees.\n\nReturn to the starti",
+    "text_sha256": "8a6a0196…",
+    "pages": [1, 2],
+    "source_spans": [{"page_number": 1, "start": 0, "end": 78},
+                     {"page_number": 2, "start": 0, "end": 20}],
+    "whitespace_only": false, "replacement_characters": 0
+  }, {
+    "chunk_id": "3a7cc8f4a2cd50942c258633aada498c:chapter-1/1-rower@100-160",
+    "ordinal": 1, "section_id": "chapter-1/1-rower", "index": 1,
+    "start": 100, "end": 160, "overlap_before": 0,
+    "text": "ng position. Keep the back straight throughout the exercise.",
+    "text_sha256": "fa16a282…",
+    "pages": [2],
+    "source_spans": [{"page_number": 2, "start": 20, "end": 80}],
+    "whitespace_only": false, "replacement_characters": 0
+  }],
+  "warnings": [{"code": "mid-word-split",
+                "chunk_id": "3a7cc8f4a2cd50942c258633aada498c:chapter-1/1-rower@0-100",
+                "offset": 100, "message": "chunk ends between two non-whitespace characters"}],
+  "stats": {"input_sections": 1, "chunks": 2, "section_chars": 160,
+            "separator_chars": 2, "source_chars": 158, "generated_chars": 160,
+            "…": "see Statistics below"}
+}
+```
+
+**Checking the arithmetic:** the section is page 1 `[0, 78)`, then the
+synthetic `"\n\n"` (section offsets 78–79), then page 2 `[0, 80)`, which starts
+at section offset 80, for 160 characters in total.
+- Chunk 0 `[0, 100)` holds page 1 `[0, 78)`, the separator and page 2 `[0, 20)`.
+  That is 78 + 2 + 20 = 100 characters, and its own pages are `[1, 2]`.
+- Chunk 1 `[100, 160)` is page 2 `[20, 80)`.
+
+### Offsets and provenance
+
+- **`start` and `end`** are offsets in the section's Markdown in Unicode
+  code points, end exclusive (the AFT-007 convention).
+- **A chunk's `source_spans`** are the exact page-local pieces of its range.
+  They are computed from the section's spans by intersection.
+  - Page separators belong to no page. A chunk made only of separator characters
+    therefore has `source_spans: []` and `pages: []`.
+  - Rule: chunk length = total span length + separator characters.
+- **Two kinds of page reference:**
+  - `chunks[].pages`: the pages this chunk's own characters come from;
+  - `sections[].source_pages`: the pages of the whole parent section.
+- **No printed page labels per chunk.** AFT-009 (contextual metadata) can
+  derive them from `pages[].printed_page`, copied unchanged from 2.3. Nothing is invented:
+  document, page and section metadata are copied, and chunk fields are
+  computed from offsets.
+
+### Chunk identifiers
+
+`chunk_id` = `<config_id>:<section_id>@<start>-<end>`.
+
+- **`config_id`** is the first 32 hex characters (128 bits) of the SHA-256 of
+  the canonical configuration JSON plus `rules_version`.
+- **Within one file:** chunk starts strictly increase within a section and
+  section IDs are unique, so chunk IDs are unique. The validator checks this
+  too.
+- **Same input, same configuration:** identical IDs and identical bytes.
+- **Different configuration:** a different `config_id`, so chunks from two
+  experiments never share an ID. Two configurations could only share an ID
+  through a SHA-256 collision, which is not a practical concern at 128 bits
+  but is not mathematically impossible.
+- **Chunking rules change** (code): `rules_version` is bumped, which changes
+  every `config_id`.
+- **New document revision:** section IDs are only unique within one file
+  (AFT-007), so the same chunk ID can name different text in another revision.
+  - To identify a chunk across revisions, use
+    `(document.edition_id, source.sha256, chunk_id)`.
+  - `text_sha256` detects changed content.
+
+### Statistics
+
+All sizes are Unicode code points.
+
+| Field | Meaning |
+| --- | --- |
+| `input_sections`, `chunked_sections`, `skipped_sections` | Sections in the input; sections with chunks; whitespace-only sections without chunks |
+| `skipped_section_ids` | IDs of skipped sections (at most 1000 listed) |
+| `section_chars` | Total section Markdown, including page separators |
+| `separator_chars` | Synthetic page-separator characters inside sections |
+| `source_chars` | `section_chars − separator_chars`: characters from the cleaned pages |
+| `skipped_chars`, `chunked_chars` | Section characters not chunked and chunked |
+| `chunks` | Number of chunks |
+| `generated_chars` | Total chunk text, counting overlap each time it appears |
+| `generated_source_chars`, `generated_separator_chars` | `generated_chars` split into page characters and separator characters |
+| `overlap_chars` | `generated_chars − chunked_chars`: characters duplicated by overlap |
+| `amplification` | `generated_chars / chunked_chars`, rounded to 4 decimal places; `null` when nothing was chunked |
+| `chunk_chars` | `{min, max, mean, median}` chunk length (mean rounded to 2 decimal places); `null` when there are no chunks |
+| `oversized_sections` | Chunked sections longer than `chunk_size` |
+| `max_chunks_per_section` | Largest number of chunks from one section |
+| `heading_only_chunks`, `whitespace_only_chunks`, `separator_only_chunks`, `multi_page_chunks` | Chunk counts by kind |
+| `replacement_characters` | U+FFFD in chunk text, counting overlap each time it appears |
+| `warnings_by_code` | Every split warning, counted (at most 1000 are listed in `warnings`) |
+
+### Split warnings (best effort)
+
+Boundaries inside a section are reported. They are **not** prevented.
+
+| Code | Chunk boundary |
+| --- | --- |
+| `combining-mark-split` | Before a combining mark, or next to a joiner or variation selector |
+| `mid-word-split` | Between two non-whitespace characters |
+| `mid-line-split` | Inside a line, at whitespace |
+| `table-split` | Between two table rows, or inside a row |
+| `list-split` | Between two list items, or inside a list item's line |
+| `safety-text-split` | Inside a paragraph whose first word is CAUTION, WARNING, DANGER or NOTE |
+
+Detection is line-prefix based, like AFT-007's container checks. It misses:
+- list continuation lines;
+- table rows indented by 4 or more spaces;
+- safety text that does not start its paragraph.
+
+**Safety-critical text is preserved verbatim across chunks,** but a split can
+leave a warning's start and end in different chunks. **Chunking alone cannot
+guarantee that a retrieved chunk contains a complete safety instruction.**
+Retrieval and generation must account for this (AFT-045).
+
+### Validation and verification
+
+| Check | When | Proves |
+| --- | --- | --- |
+| `validate_chunked_checkpoint` | Every load and save | **Consistency**, covering the items listed below |
+| Re-chunking | Every load and save (`load_chunked_json`) | The file's own sections, rebuilt from its chunks and chunked again with its configuration, give the **identical** file, including recursive boundaries, statistics and warnings |
+| `verify_chunked_against_source` | On request, with the trusted 2.3 file | **Correctness**: the SHA-256 matches, and chunking that file again gives an identical document, including the text of skipped sections (through their hashes) |
+
+`validate_chunked_checkpoint` checks:
+- strict structure;
+- that the configuration is valid and matches its `config_id`;
+- section span arithmetic and chunk order;
+- exact ranges for `fixed` and `sliding`, a tiling for `recursive`;
+- that overlaps agree;
+- IDs and hashes;
+- that page spans can be recomputed from the section spans;
+- that each section, rebuilt from its chunks, matches its `markdown_sha256`;
+- warning references.
+
+**What standalone checks cannot detect:**
+- **Consistent edits.** A file whose text was edited and whose dependent
+  hashes were all recomputed passes both standalone checks, as long as the
+  edit does not move any boundary. A test demonstrates this, and shows that
+  source verification catches it.
+- **Skipped sections.** Their whitespace is not stored, so only source
+  verification checks it.
+- **Copied section metadata.** Fields copied from 2.3 (for example
+  `heading_path`) are checked for structure, not against the source text: an
+  edited `heading_path` passes both standalone checks and is caught by source
+  verification.
+
+### Resource limits
+
+All limits apply per document. They bound **counts and serialized sizes**.
+**Peak memory is not limited** (see below).
+
+| Limit | Value | Enforced |
+| --- | --- | --- |
+| Input file | 256 MiB (`read_bounded_bytes`) | Before parsing |
+| Configuration | chunk size 100–20,000; sliding overlap ≤ size / 2; ≤ 8 separators of ≤ 16 characters | Before chunking |
+| Chunks | 200,000 | While ranges are produced, **before any text is copied** |
+| Generated characters | 64,000,000 | While ranges are produced, before any text is copied |
+| Chunk page spans | 1,000,000 | While chunks are built |
+| Output file | 256 MiB, equal to the input limit so every written file can be read back | After serializing, **before anything is written**. An existing output is left unchanged |
+| Stored warnings | 1000 (all counted) | While chunking |
+
+**Bounds:**
+- Limiting overlap to half the chunk size bounds overlap duplication to less
+  than 2× the chunked text. ATP measures 1.09× at overlap 150.
+- Recursive splitting is lazy: it never builds a list of pieces, so a section
+  made of millions of separators uses constant extra memory.
+- The split-warning scan is linear in the section length.
+
+**Output size is not peak memory.** The 256 MiB output limit caps the file
+written to disk. It does not cap the memory used to produce it, and there is no
+peak-memory limit. On ATP the traced peak while chunking is about 1 MB, but
+the process allocates much more around it:
+- **Reading:** `read_bounded_bytes` allocates a 256 MiB buffer on every read,
+  whatever the file size;
+- **Holding:** the parsed input, the in-memory chunks (about 1× the chunked
+  text, up to 2× with overlap) and the dictionary form for validation;
+- **Writing:** the output is serialized **twice**, once to check its size and
+  once by `write_json_atomic`, so two copies of the JSON text (each up to
+  256 MiB) can exist briefly.
+
+A large input that stays within every limit can therefore still need several
+times its size in memory. These allocation risks, including the double
+serialization, are AFT-029 technical debt.
+
+### Security
+
+- **Content is untrusted data.** It is sliced and copied, never executed,
+  rendered, fetched or interpreted.
+- **Instructions embedded in a document are kept verbatim and have no
+  effect.** A test checks this.
+- **Nothing is filtered:** suspicious text, safety warnings and damaged
+  characters (U+FFFD, counted in `replacement_characters`) are all kept.
+- **Logs** contain statistics, file names and positions only, never document
+  text. A test checks this with a sentinel string.
+- **Validation errors** name locations (for example `chunks[5].text`), counts
+  and expected values, never chunk or section text. Messages are
+  length-limited and escaped.
+- **Provenance** (spans, hashes, source SHA-256) is preserved for later
+  security analysis.
+- **Split detection is best effort.** The split warnings are line-prefix
+  heuristics: a missing warning does not mean a table, list or safety
+  instruction is intact.
+- **Chunking is not a prompt-injection defense.** Chunk text remains untrusted
+  input to any LLM. Malicious instructions are kept verbatim, and splitting can
+  place one in a chunk without its surrounding context; nothing here detects
+  or neutralizes them.
+
+**Deferred to the roadmap:**
+- AFT-045: input and output guardrails;
+- AFT-046: prompt-injection defenses;
+- AFT-047: publication rights, licensing and safety review;
+- AFT-048: audit and version records.
+
+### Results on ATP 7-22.02
+
+These figures use chunk size 1000. The chunk counts are **regression baselines**,
+not retrieval-quality targets.
+
+| | `fixed` | `sliding` (overlap 150) | `recursive` |
+| --- | --- | --- | --- |
+| Chunks | 643 | 658 | 667 |
+| Chunk length min / median / mean / max | 13 / 743 / 613.96 / 1000 | 17 / 802 / 655.59 / 1000 | 1 / 695 / 591.87 / 1000 |
+| Generated characters | 394,779 | 431,379 | 394,779 |
+| Overlap characters (amplification) | 0 (1.0) | 36,600 (1.0927) | 0 (1.0) |
+| Multi-page chunks | 134 | 150 | 116 |
+| Split warnings | 169 mid-word, 57 mid-line, 73 table, 106 list | 177 mid-word, 64 mid-line, 84 table, 109 list | **0 mid-word**, 2 mid-line, 72 table |
+| Output size | 1.45 MB | 1.51 MB | 1.38 MB |
+
+**Character accounting** (the same for every strategy):
+- 414 sections, none skipped;
+- 394,779 section characters, made of 394,501 characters from the cleaned
+  pages plus 278 synthetic page-separator characters (139 separators of 2
+  characters, all from AFT-007);
+- 40 heading-only chunks.
+
+**Performance:** measured on a development machine, chunking takes about
+0.02 s per strategy, with about 1 MB of traced peak memory. Loading with the
+re-chunk check takes 0.09–0.15 s. Pathological text of 2,000,000 characters (all
+newlines, no separators, alternating separators, sentences, long words) is
+split by `recursive` in 0.004–0.40 s without coverage instrumentation, and 4×
+the input takes 3.3–4.5× the time.
+
+### Limitations
+
+- **Characters, not tokens** (see above).
+- **Structure is reported, not preserved:**
+  - `fixed` and `sliding` split words and lines;
+  - `recursive` keeps words whole on ATP but still splits tables;
+  - a chunk's Markdown can be unbalanced, for example an open `**` or a table
+    row without its header.
+- **Recursive limits:** no overlap; short tails and heading-only chunks are
+  small.
+- **No contextual metadata or embedding text.** No prefix (for example the
+  `heading_path`) is added to the chunk text. AFT-009 owns contextual metadata,
+  printed-page labels, hierarchy enrichment (including the drill-group
+  limitation inherited from AFT-007), content classification and preparing
+  contextual embedding text.
+- **Front matter and contents pages are kept.** They are chunked like any
+  other section and stay in the checkpoint. They are not deleted on
+  assumptions about retrieval relevance: AFT-009 can classify them, and any
+  retrieval exclusion must be justified by AFT-015's evaluation.
+- **Validated on one real publication only** (ATP 7-22.02).
 
 ## Frontend
 
