@@ -28,6 +28,20 @@ from backend.ingestion.cleaning import (
     save_cleaned_json,
     verify_cleaned_against_source,
 )
+from backend.ingestion.contextual import (
+    ChapterRef,
+    ContextualChunk,
+    ContextualDocument,
+    ContextualSource,
+    DrillGroup,
+    PageLabel,
+    build_embedding_text,
+    contextualize_chunked_file,
+    contextualize_document,
+    load_contextual_json,
+    save_contextual_json,
+    verify_contextual_against_source,
+)
 from backend.ingestion.markdown_normalization import normalize_markdown
 from backend.ingestion.metadata import (
     ENRICHED_SCHEMA_VERSION,
@@ -65,11 +79,13 @@ from backend.ingestion.pdf_extractor import (
 from backend.ingestion.schema import (
     CHUNKED_SCHEMA_VERSION,
     CLEANED_SCHEMA_VERSION,
+    CONTEXTUAL_SCHEMA_VERSION,
     SEGMENTED_SCHEMA_VERSION,
     SchemaValidationError,
     validate_checkpoint,
     validate_chunked_checkpoint,
     validate_cleaned_checkpoint,
+    validate_contextual_checkpoint,
     validate_segmented_checkpoint,
 )
 from backend.ingestion.segmentation import (
@@ -89,6 +105,20 @@ from backend.ingestion.segmentation import (
 )
 
 __all__ = [
+    "CONTEXTUAL_SCHEMA_VERSION",
+    "ChapterRef",
+    "ContextualChunk",
+    "ContextualDocument",
+    "ContextualSource",
+    "DrillGroup",
+    "PageLabel",
+    "build_embedding_text",
+    "contextualize_chunked_file",
+    "contextualize_document",
+    "load_contextual_json",
+    "save_contextual_json",
+    "validate_contextual_checkpoint",
+    "verify_contextual_against_source",
     "CHUNKED_SCHEMA_VERSION",
     "Chunk",
     "ChunkSpan",

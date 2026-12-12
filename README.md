@@ -62,7 +62,7 @@ implemented.
 .
 ├── backend/                # Python backend (uv project)
 │   ├── src/backend/        # Application package
-│   │   └── ingestion/      # Document ingestion (extraction, enrichment, cleaning, segmentation, chunking)
+│   │   └── ingestion/      # Document ingestion (extraction, enrichment, cleaning, segmentation, chunking, chunk context)
 │   ├── tests/              # Pytest suite (synthetic PDF fixtures in conftest.py)
 │   ├── pyproject.toml      # Dependencies and tool configuration (Ruff, Pytest, Coverage)
 │   ├── uv.lock             # Locked dependency versions
@@ -1129,7 +1129,8 @@ followed by one whose level lies strictly between its parent's level and its
 own. `chapter_label` is true when the heading text is exactly `Chapter N` and
 N is the page's **metadata** chapter number (checked, not guessed).
 
-**Known limitation, deferred to AFT-009 (chunk metadata):** after the first
+**Known limitation, handled contextually by AFT-009 (see [Chunk Context and
+Embedding Text](#chunk-context-and-embedding-text)):** after the first
 drill group of a chapter, later drill groups follow an exercise and become its
 *children* (for example, `CONDITIONING DRILL 2 (CD2)` under `5. SINGLE-LEG
 PUSH-UP (MODIFIED)`). This is syntactically identical to legitimate children
@@ -1327,7 +1328,8 @@ twice the text plus about 1.3 KB per section and about 100 bytes per line.
 
 - **Hierarchy is syntactic.** Heading levels from the extractor are kept as-is;
   inversions are reported, not repaired. Drill groups after the first one in a
-  chapter are children of the previous exercise (see above; deferred to AFT-009).
+  chapter are children of the previous exercise (see above). AFT-009 adds a
+  corrected *contextual* path without changing this hierarchy.
 - **Table-of-contents pages** have running `###### Contents` headings, so the
   contents become several large sections. AFT-008 should split large sections
   and may exclude front matter from retrieval.
@@ -1537,8 +1539,9 @@ at section offset 80, for 160 characters in total.
 - **Two kinds of page reference:**
   - `chunks[].pages`: the pages this chunk's own characters come from;
   - `sections[].source_pages`: the pages of the whole parent section.
-- **No printed page labels per chunk.** AFT-009 (contextual metadata) can
-  derive them from `pages[].printed_page`, copied unchanged from 2.3. Nothing is invented:
+- **No printed page labels per chunk.** AFT-009 adds them per chunk
+  (`page_labels`, schema 2.5) from `pages[].printed_page`, copied unchanged
+  from 2.3. Nothing is invented:
   document, page and section metadata are copied, and chunk fields are
   computed from offsets.
 
@@ -1749,14 +1752,241 @@ the input takes 3.3–4.5× the time.
 - **Recursive limits:** no overlap; short tails and heading-only chunks are
   small.
 - **No contextual metadata or embedding text.** No prefix (for example the
-  `heading_path`) is added to the chunk text. AFT-009 owns contextual metadata,
-  printed-page labels, hierarchy enrichment (including the drill-group
-  limitation inherited from AFT-007), content classification and preparing
-  contextual embedding text.
+  `heading_path`) is added to the chunk text. AFT-009 adds them in a separate
+  checkpoint: see [Chunk Context and Embedding
+  Text](#chunk-context-and-embedding-text).
 - **Front matter and contents pages are kept.** They are chunked like any
   other section and stay in the checkpoint. They are not deleted on
-  assumptions about retrieval relevance: AFT-009 can classify them, and any
+  assumptions about retrieval relevance: AFT-009 labels them (`content_class`), and any
   retrieval exclusion must be justified by AFT-015's evaluation.
+- **Validated on one real publication only** (ATP 7-22.02).
+
+## Chunk Context and Embedding Text
+
+AFT-009 reads a chunked checkpoint (schema 2.4) and writes a separate
+**contextual** checkpoint (schema 2.5). Every chunk keeps its identifier,
+offsets, text, hash and page spans **unchanged**, and gains the metadata that
+embedding, filtering and citation need, plus a deterministic `embedding_text`.
+Upstream files are never modified. No LLM, no network, no tokenizer, no
+embeddings and no new dependencies.
+
+### Usage
+
+From `backend/`:
+
+```bash
+uv run python -m backend.ingestion contextualize \
+    ../data/processed/atp-7-22-02.recursive-1000.chunked.json \
+    --output ../data/processed/atp-7-22-02.recursive-1000.contextual.json
+```
+
+| Option | Meaning |
+| --- | --- |
+| `--overwrite` | Replace OUTPUT only if it is already a contextual (2.5) checkpoint |
+| `--protect PATH` | Another file OUTPUT must never be (repeatable). The input is always protected |
+
+Exit codes: 0 on success; 1 on invalid input, a refused output path or an
+exceeded size limit; 2 on invalid arguments.
+
+```python
+from backend.ingestion import (
+    contextualize_chunked_file,
+    load_contextual_json,
+    save_contextual_json,
+    verify_contextual_against_source,
+)
+
+contextual = contextualize_chunked_file("atp.recursive-1000.chunked.json")
+save_contextual_json(contextual, "atp.recursive-1000.contextual.json")
+verify_contextual_against_source(contextual, "atp.recursive-1000.chunked.json")
+```
+
+### Contextual JSON (schema 2.5)
+
+Top level:
+
+| Field | Content |
+| --- | --- |
+| `source` | File name, SHA-256 and schema (2.4) of the chunked checkpoint. Its own `source` leads back through 2.3 to the PDF: no separate lineage list |
+| `contextualizer` | Name, `rules_version` and `embedding_text_template` (`v1`) |
+| `chunker` | Copied from 2.4: chunk identifiers depend on its `config_id` |
+| `document` | Copied unchanged: `document_id`, `edition_id`, title, publication number, date, publisher, `source_fingerprint` (the PDF SHA-256) and provenance |
+| `drill_groups` | Drill groups found from heading evidence (see below) |
+| `chunks` | One record per 2.4 chunk, in the same order |
+| `stats` | Counts and context overhead (see below) |
+
+Each chunk record:
+
+| Fields | Meaning |
+| --- | --- |
+| `chunk_id`, `ordinal`, `section_id`, `index`, `start`, `end`, `text`, `text_sha256`, `pages`, `source_spans` | Copied from 2.4, byte for byte |
+| `document_id`, `edition_id` | Join keys; the other document fields stay once at the top level |
+| `page_labels` | `[{page_number, label}]` for each of the chunk's **own** pages. `label` is the printed label (`5-9`, `Glossary-1`) or `null` when the page has none: never invented |
+| `heading_path`, `parent_section_id`, `depth`, `kind` | The **syntactic** hierarchy from AFT-007, unchanged |
+| `contextual_heading_path`, `drill_group_id` | The corrected contextual path (equal to `heading_path` unless a drill-group rule applied) |
+| `chapter` | `{number, title}` from page metadata, or `null` |
+| `region`, `region_kind`, `chars` | Region of the parent section; chunk length in code points |
+| `content_class`, `heading_only`, `whitespace_only`, `damaged` | Retrieval metadata (labels only; see below) |
+| `embedding_text`, `embedding_text_sha256`, `context_chars` | Contextual text to embed; `context_chars` = its length minus the text's |
+
+### Embedding text (template `v1`)
+
+```text
+{publication_number} {title}
+Chapter {number}: {chapter title}
+{contextual heading path, joined with " > "}
+
+{original chunk text, exactly}
+```
+
+- A line whose parts are all missing is left out. With no context at all,
+  `embedding_text` is the text itself.
+- Repetition is avoided in the heading line:
+  - entries equal to the publication or chapter title are dropped;
+  - consecutive equal entries collapse (`Contents > Contents`);
+  - the last entry is dropped only when the chunk's first non-blank line
+    **is** that heading: it must parse as an ATX heading whose title matches
+    (whitespace collapsed, case ignored). Starting with `#` is not enough.
+- `embedding_text` always ends with the exact chunk text, which stays in
+  `text` on its own for citation and display.
+
+Example (ATP 7-22.02):
+
+```text
+ATP 7-22.02 HOLISTIC HEALTH AND FITNESS DRILLS AND EXERCISES
+Chapter 5: Conditioning Drills
+CONDITIONING DRILL 2 (CD2)
+
+#### **1. TURN AND LUNGE**
+
+5-19. The Turn and Lunge is the first exercise in Conditioning ...
+```
+
+**Why context:** an embedding is computed from the text alone. Without the
+prefix, "1. TURN AND LUNGE" in CD2 and "1. POWER JUMP" in CD1 carry no hint
+of their drill, chapter or publication. Whether the prefix improves
+retrieval, and how it fits model token limits, are AFT-010 and AFT-015
+questions; the template is versioned so it can change.
+
+### Drill groups (contextual, ATP 7-22.02 only)
+
+AFT-007 keeps the extractor's heading levels, so later drill groups become
+children of the previous exercise, and exercises are siblings of their drill
+group (see [Hierarchy and the publication's real
+structure](#hierarchy-and-the-publications-real-structure)). AFT-009 adds a
+**contextual** layer only; `section_id`, `heading_path` and
+`parent_section_id` are never changed.
+
+- **Scope:** applied only when `document_id` is in
+  `SUPPORTED_DRILL_GROUP_DOCUMENTS` (`atp-7-22-02`). Other documents keep
+  their syntactic paths (`stats.drill_group_rules: "not-applied"`).
+- **Opener:** a heading containing the word `DRILL`, below a root heading,
+  whose next numbered heading in the same region (before another `DRILL`
+  heading) is `1.`: the exercise numbering restarts.
+- **Members need positive evidence:** a numbered exercise in the group's range
+  (up to the next opener or the end of the region), or a syntactic descendant
+  of the opener or of a member (for example `HEEL STRIKE NOTES`). Anything
+  else in the range is listed in `unassigned_section_ids`; an exercise under a
+  different root heading is listed in `ambiguous_section_ids`. Both keep their
+  syntactic path.
+- **Paths:** members get the group title after the chapter root, unless it is
+  already in the path. An opener placed under an exercise gets `[root,
+  group title]`.
+- **Evidence** is recorded per group: `drill-heading`, `numbering-restart`,
+  and `figure-caption-code` when a member's text has a caption such as
+  `Figure 5-11. CD2.1 Turn and Lunge`. `code` comes from a trailing
+  parenthetical (`(CD2)`, `(PD MOD)`), or is `null`.
+
+### Retrieval metadata
+
+`content_class` is one label per chunk, derived from existing data. It never
+removes or excludes a chunk: any retrieval exclusion must be justified by
+AFT-015's evaluation.
+
+| Class | Rule |
+| --- | --- |
+| `contents` | Front matter whose heading path contains Contents, Figures or Tables |
+| `front-matter` | Other front matter (title page, preface, introduction) |
+| `exercise` | A drill-group member, or chapter content under a numbered heading (`5. RUN IN PLACE 2`) |
+| `chapter` | Other chapter content |
+| `glossary`, `references`, `index` | By region |
+| `back-matter` | Other back matter (source notes) |
+| `unassigned` | Pages without a region (page 261 on ATP) |
+
+`heading_only` (from the section), `whitespace_only` and `damaged`
+(U+FFFD present) can be combined with the class to filter later.
+
+### Statistics
+
+All sizes are Unicode code points.
+
+| Field | Meaning |
+| --- | --- |
+| `chunks`, `text_chars`, `embedding_chars` | Totals |
+| `context_chars` | `{total, mean, max}` of `context_chars`, or `null` with no chunks |
+| `embedding_amplification` | `embedding_chars / text_chars` |
+| `content_class` | Chunks per class |
+| `drill_group_rules`, `drill_groups`, `drill_group_members` | Drill-group detection |
+| `contextual_path_corrections` | Chunks whose contextual path differs from the syntactic one |
+| `unassigned_in_group_range`, `ambiguous_members` | Sections left unchanged for lack of evidence |
+| `missing` | Chunks without a chapter, with a page without a printed label, or without a heading path |
+
+### Validation and verification
+
+- **Standalone validation** (`load_contextual_json`,
+  `ContextualDocument.from_dict`): strict structure, then consistency within
+  the file: chunker `config_id`, chunk identifiers, ordinals, text hashes and
+  lengths, pages against spans, `page_labels` against pages, document identity
+  on every chunk, drill-group references, and every `embedding_text`,
+  `content_class` and statistic rebuilt from the file's own fields. This
+  proves the file is **consistent**, not **correct**: for example, a changed
+  printed label passes.
+- **Trusted-source verification** (`verify_contextual_against_source`): the
+  2.4 file's SHA-256 must match `source.sha256`, and contextualizing it again
+  must give an identical document. Only this proves the labels, metadata,
+  drill groups and embedding text match the source.
+- While contextualizing, chunk count, identifiers, text, hashes, offsets, page
+  spans and the document block are compared with the input before anything is
+  returned.
+
+### Security
+
+- Document text and extracted metadata, including the headings used as
+  context, are **untrusted data**. They are copied, never executed,
+  interpreted or fetched. Logs contain statistics only.
+- Adding context is **not** a prompt-injection defense; that is AFT-046.
+- Output paths are checked exactly as for the earlier stages, and the
+  serialized size is bounded (`MAX_CONTEXTUAL_OUTPUT_BYTES`, equal to the
+  input read limit) before anything is written.
+
+### Results on ATP 7-22.02
+
+Recursive strategy, 1000 characters:
+
+| Measure | Value |
+| --- | --- |
+| Chunks | 667 (all enriched; identifiers, text and hashes unchanged) |
+| Content classes | exercise 321, chapter 171, contents 95, index 29, glossary 27, front-matter 15, references 6, unassigned 2, back-matter 1 |
+| Drill groups | 28 detected, 172 member sections, 0 unassigned, 0 ambiguous |
+| Corrections | 18 drill groups placed under an exercise get a contextual parent; 268 chunks have a contextual path that differs from the syntactic one |
+| Context overhead | 73,539 characters in all; mean 110.25 and max 170 per chunk; `embedding_amplification` 1.1863 |
+| Missing metadata | 175 chunks without a chapter (front and back matter), 6 with a page without a printed label, 2 without a heading path |
+| Output | About 2.0 MB (the 2.4 file is 1.4 MB: the text is stored on its own and inside `embedding_text`) |
+| Time | About 0.1 s to contextualize, after loading and checking the 2.4 file |
+
+### Limitations
+
+- **Drill-group rules are publication-specific** and validated on ATP 7-22.02
+  only. Other publications keep syntactic paths; a general approach (for
+  example per-publication profiles) would be a separate story.
+- **`content_class` is heuristic** (Contents/Figures headings, numbered
+  headings). It labels chunks and excludes nothing.
+- **Overhead is measured in characters, not tokens.** Token limits,
+  truncation and whether the prefix helps retrieval belong to AFT-010 and
+  AFT-015.
+- **Damaged text** (U+FFFD) is flagged with `damaged`, not repaired.
+- **Chapter titles** come from page metadata; a chunk without a chapter gets
+  no chapter line rather than a guessed one.
 - **Validated on one real publication only** (ATP 7-22.02).
 
 ## Frontend

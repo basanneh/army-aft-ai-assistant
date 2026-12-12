@@ -1,5 +1,5 @@
-"""Command-line interface for PDF extraction, enrichment, cleaning, segmentation
-and chunking.
+"""Command-line interface for PDF extraction, enrichment, cleaning, segmentation,
+chunking and chunk contextualization.
 
 Usage (from ``backend/``)::
 
@@ -25,6 +25,11 @@ Usage (from ``backend/``)::
     uv run python -m backend.ingestion chunk OUTPUT.segmented.json \\
         --output OUTPUT.recursive-1000.chunked.json \\
         [--strategy recursive|fixed|sliding] [--chunk-size 1000] [--overlap CHARS]
+
+    # Add chunk metadata and contextual embedding text (AFT-009)
+    uv run python -m backend.ingestion contextualize \\
+        OUTPUT.recursive-1000.chunked.json \\
+        --output OUTPUT.recursive-1000.contextual.json
 
 Exit codes: 0 on success, 1 on invalid input or failure, 2 for invalid
 command-line arguments (argparse's convention, also used for an invalid
@@ -56,6 +61,10 @@ from backend.ingestion.cleaning import (
     clean_enriched_file,
     save_cleaned_json,
 )
+from backend.ingestion.contextual import (
+    contextualize_chunked_file,
+    save_contextual_json,
+)
 from backend.ingestion.metadata import (
     MetadataOverrideError,
     ProtectedPathError,
@@ -76,6 +85,7 @@ from backend.ingestion.pdf_extractor import (
 )
 from backend.ingestion.schema import (
     CHUNKED_SCHEMA_VERSION,
+    CONTEXTUAL_SCHEMA_VERSION,
     SEGMENTED_SCHEMA_VERSION,
     SchemaValidationError,
 )
@@ -95,6 +105,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _segment_command(args[1:])
     if args and args[0] == "chunk":
         return _chunk_command(args[1:])
+    if args and args[0] == "contextualize":
+        return _contextualize_command(args[1:])
     return _extract_command(args)
 
 
@@ -463,6 +475,68 @@ def _chunk_command(argv: Sequence[str]) -> int:
         chunked = chunk_segmented_file(args.segmented_json, config)
         save_chunked_json(
             chunked, args.output, protected=protected, overwrite=args.overwrite
+        )
+    except (
+        ProtectedPathError,
+        SchemaValidationError,
+        ChunkingLimitError,
+        OSError,
+    ) as exc:
+        logger.error("%s", exc)
+        return 1
+    return 0
+
+
+def _contextualize_command(argv: Sequence[str]) -> int:
+    parser = argparse.ArgumentParser(
+        prog="python -m backend.ingestion contextualize",
+        description="Attach document, page, section and retrieval metadata and a "
+        "deterministic contextual embedding text to every chunk of a chunked "
+        "checkpoint (schema 2.4), in a separate contextual checkpoint (schema "
+        "2.5). Chunk identifiers, text and page spans are unchanged. The input "
+        "is never modified; an existing file is replaced only with --overwrite "
+        "and only if it is already a contextual checkpoint.",
+    )
+    parser.add_argument(
+        "chunked_json", type=Path, help="Chunked checkpoint (schema 2.4)."
+    )
+    parser.add_argument(
+        "-o",
+        "--output",
+        type=Path,
+        required=True,
+        help="Path of the contextual JSON file to write "
+        "(e.g. NAME.recursive-1000.contextual.json).",
+    )
+    parser.add_argument(
+        "--overwrite",
+        action="store_true",
+        help="Replace OUTPUT if it is an existing contextual checkpoint.",
+    )
+    parser.add_argument(
+        "--protect",
+        type=Path,
+        action="append",
+        default=[],
+        metavar="PATH",
+        help="Another file OUTPUT must never be (repeatable). The input is "
+        "always protected.",
+    )
+    args = parser.parse_args(argv)
+
+    _configure_logging()
+    protected = [args.chunked_json, *args.protect]
+    try:
+        # Checked before the work and again (by save_contextual_json) before writing.
+        check_output_path(
+            args.output,
+            protected=protected,
+            overwrite=args.overwrite,
+            schema_version=CONTEXTUAL_SCHEMA_VERSION,
+        )
+        contextual = contextualize_chunked_file(args.chunked_json)
+        save_contextual_json(
+            contextual, args.output, protected=protected, overwrite=args.overwrite
         )
     except (
         ProtectedPathError,

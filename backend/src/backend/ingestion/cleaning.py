@@ -73,6 +73,7 @@ from backend.ingestion.schema import (
     CLEANED_SCHEMA_VERSION,
     CLEANER_NAME,
     CLEANING_RULES_VERSION,
+    CONTEXTUAL_SCHEMA_VERSION,
     ENRICHED_SCHEMA_VERSION,
     PAGE_STATUSES,
     PRESERVATION_REASONS,
@@ -705,8 +706,8 @@ def check_output_path(
     ``protected``; a ``.pdf`` path; a symbolic link; a leftover temporary
     file; a non-regular file; and any existing file unless ``overwrite`` is
     set **and** the file is already a checkpoint of ``schema_version``
-    (default: cleaned, schema 2.2; section segmentation passes ``"2.3"`` and
-    chunking ``"2.4"``). So
+    (default: cleaned, schema 2.2; section segmentation passes ``"2.3"``,
+    chunking ``"2.4"`` and contextualization ``"2.5"``). So
     an extraction, enrichment or other upstream checkpoint, a PDF or an
     unrelated file is never replaced, whatever its name.
 
@@ -750,6 +751,7 @@ _CHECKPOINT_KINDS = {
     CLEANED_SCHEMA_VERSION: "cleaned",
     SEGMENTED_SCHEMA_VERSION: "segmented",
     CHUNKED_SCHEMA_VERSION: "chunked",
+    CONTEXTUAL_SCHEMA_VERSION: "contextual",
 }
 
 
