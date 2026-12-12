@@ -1,0 +1,149 @@
+# Preliminary Licensing Review (AFT-047)
+
+| | |
+| --- | --- |
+| **Status** | Preliminary review complete; **AFT-047 remains open** |
+| **Date** | 2026-12-12 |
+| **Scope** | Repository, Python and frontend dependencies, PyMuPDF usage, ATP 7-22.02 rights notices |
+| **Decision** | The repository license (MIT) and PyMuPDF are **unchanged**. No public deployment until the blockers below are resolved |
+
+> This is an engineering record, not legal advice, and it does not establish
+> compliance. Items marked **Legal question** need qualified legal advice or
+> vendor clarification.
+
+Each item below is labeled as one of:
+
+- **Verified:** an engineering finding checked directly in the repository or the installed environment on the date above.
+- **Proposed:** an architectural change that has not been implemented or approved.
+- **Legal question:** unresolved; needs legal or vendor input.
+
+## 1. PyMuPDF and PyMuPDF4LLM licensing
+
+**Verified:**
+- `pymupdf` 2.2 is a direct **runtime** dependency in `backend/pyproject.toml` (`>=2.2,<2.3`). Its metadata says: "Dual Licensed - GNU AFFERO GPL 3.0 or Artifex Commercial License".
+- PyMuPDF4LLM and the layout engine ship **inside** the `pymupdf` wheel. Their source headers (`pymupdf4llm/helpers/*.py`) state AGPL with commercial licensing from Artifex.
+- The separate `pymupdf4llm` 2.2 and `pymupdf_layout` 2.2 packages are empty placeholders with **no license metadata**. License scanners report them as unknown.
+- The project's own code is MIT (`LICENSE`). `backend/pyproject.toml` declares no `license` field.
+
+**Legal question:** AGPL-3.0 applies to any distributed or network-served program that includes PyMuPDF (§13, network use). Artifex states that applications using PyMuPDF must be AGPL-licensed unless a commercial license is bought. How this applies to this project's planned architecture (section 3) is unresolved.
+
+## 2. Indirect PDF-library imports
+
+**Verified:**
+
+| Module | Imports |
+| --- | --- |
+| `backend/src/backend/ingestion/pdf_extractor.py` | `pymupdf`, `pymupdf4llm` |
+| `backend/src/backend/ingestion/metadata.py` | `pymupdf` |
+| Tests: `conftest.py`, `test_pdf_extractor.py`, `test_pdf_extractor_integration.py` | `pymupdf`; `pymupdf4llm` in the extractor test |
+| Notebooks `01a_pymupdf_basics`, `01b_pdf_extraction_exploration` | `pymupdf` |
+
+- `backend/ingestion/__init__.py` imports `pdf_extractor` and `metadata` eagerly. As a result, `import backend.ingestion.schema` or `import backend.ingestion.contextual` loads **both** `pymupdf` and `pymupdf4llm`. This was checked with `sys.modules`.
+- The JSON-only stages (cleaning, segmentation, chunking, contextualization) reuse helpers defined in PyMuPDF-importing modules:
+  - from `pdf_extractor.py`: `parse_checkpoint_json`, `write_json_atomic`
+  - from `metadata.py`: `document_to_dict`, `ProtectedPathError`, `SourceMismatchError`
+
+So today, code that only reads processed JSON still loads AGPL code.
+
+## 3. Separating offline ingestion from the production RAG runtime
+
+**Verified:** the schema 2.5 contextual checkpoint (AFT-009) contains everything retrieval and citation need: chunk text, `embedding_text`, page labels, document metadata and provenance hashes. Nothing at query time needs to parse a PDF.
+
+**Proposed** (not implemented; no existing story covers it):
+1. Two distributions:
+   - an **offline ingestion** package, containing extraction and the pipeline CLI, which declares PyMuPDF
+   - a **runtime** package, containing the API and RAG code, with no PyMuPDF dependency
+2. Move the shared schema, JSON I/O and metadata helpers into PyMuPDF-free modules, and remove the eager imports from `backend/ingestion/__init__.py`.
+3. Add a CI guard that fails if importing the runtime puts `pymupdf` or `pymupdf4llm` in `sys.modules`. Build separate container images, and audit the runtime image's dependency list.
+4. Possibly license the ingestion package AGPL-3.0-or-later and keep its exact source public. Never expose ingestion as a network service (for example, user PDF uploads) without meeting AGPL §13.
+
+**Legal question:** whether a separately packaged MIT runtime that consumes JSON produced by an AGPL tool is a separate work. Separate folders, private data files or offline execution do **not** settle this by themselves. If the answer is unfavorable, the options are an Artifex commercial license or another extractor (section 9).
+
+## 4. ONNX models and vendored code
+
+**Verified:**
+- The `pymupdf` wheel bundles 10 ONNX models under `pymupdf/layout/resources/onnx/`, for example `layout_rf2.4.1.onnx` and `table_grid_model_v4.onnx`. No separate license or notice file for them was found.
+- `pymupdf/layout/presidio/` contains vendored code, presumably from Microsoft Presidio, which is MIT upstream. No license or notice file was found in that folder.
+
+**Legal questions:**
+- Are the models covered by PyMuPDF's dual license, or by separate terms (including restrictions from training data)?
+- What attribution does the vendored code require?
+
+Both are to be confirmed with Artifex.
+
+## 5. Pose Method copyright (chapter 7)
+
+**Verified:**
+- The Acknowledgements page of ATP 7-22.02 (PDF page 19, printed xvii) states: "The copyright owners listed here have granted permission to reproduce material from their works."
+- It also states: "Running drills discussed in chapter 7 courtesy Dr. Nicholas Romanov and Severin Romanov, Pose Method, Inc. **Copyright © 2020 Pose Method Publishing, Inc.**"
+- Photos are credited to the U.S. Army Center for Initial Military Training (Enterprise Media Center, Fort Eustis).
+- Chapter 7 makes up 60 of the 414 segmented sections in the processed checkpoints.
+
+## 6. Publication rights before public retrieval and image distribution
+
+**Verified:** the publication is marked "DISTRIBUTION RESTRICTION: Approved for public release; distribution is unlimited." No PDF or processed artifact is tracked in Git or in its history. Only `.gitkeep` files exist under `data/`, and `.gitignore` covers `*.pdf`, `data/raw/*` and `data/processed/*`.
+
+**Legal questions:**
+- Distribution A is not a copyright waiver for third-party material. The permission was granted to the Army, not necessarily to downstream redistributors.
+- Before any **public** retrieval, quotation or image distribution, decide whether the chapter 7 Pose Method content, and any other third-party content (section 7), may be stored, embedded, quoted or shown. If not, how should it be excluded or attributed?
+- Images and figures are not served today. Serving them needs the same decision.
+
+**Requirement:** resolve these before public retrieval or image distribution (AFT-047).
+
+## 7. Source Notes review (remaining)
+
+**Verified:** the Acknowledgements page refers to Source Notes for "other sources of quotations and photographs". The segmented checkpoint has a `source-notes` region (one section). Its contents were **not** reviewed in the preliminary timebox.
+
+**Open:** list every quotation and photograph source from the Source Notes, and add each to the rights decision in section 6.
+
+## 8. Third-party notices and dependency license verification
+
+**Verified:**
+- **Python:** 122 installed distributions. Items needing review:
+  - `certifi` and `fqdn`: MPL-2.0. MPL applies per file and is generally fine when files are unmodified. They come in through httpx, requests and jsonschema.
+  - `isoduration` and `ptyprocess`: report `UNKNOWN` license metadata. Upstream they are believed to be ISC. They come in through Jupyter, so dev only.
+  - `pymupdf4llm` and `pymupdf_layout`: no license metadata.
+- **Frontend:**
+  - Production dependencies are only `react`, `react-dom` and `scheduler`, all MIT.
+  - Dev and build packages include `lightningcss` (12 platform packages, MPL-2.0) and one CC-BY-4.0 package. Neither is expected in the built bundle.
+- **Repository metadata:**
+  - The `LICENSE` holder line reads "Baboucarr", which appears incomplete.
+  - `pyproject.toml` has no `license` field.
+  - There is no third-party notices file.
+  - These findings come from installed package metadata and lockfile fields only. Transitive license texts were not reviewed.
+
+**Required before public deployment:**
+- Third-party notices generated for the Python runtime and for the shipped frontend bundle.
+- The unknown and missing license entries resolved.
+- The `LICENSE` holder and `pyproject.toml` license metadata completed. This is a license-metadata change and needs explicit approval.
+- The check repeated on every dependency upgrade.
+
+## 9. Docling: an alternative to investigate
+
+**Proposed investigation only (no decision):** Docling is a candidate PDF extractor that would avoid AGPL code. To evaluate it:
+- confirm its license and its model or weight licenses at the version tested
+- compare extraction quality on ATP 7-22.02 against the AFT-003–AFT-008 baselines: headings and hierarchy, tables, printed page labels, reading order, and damaged characters
+- measure the effect on schema 2.0 provenance (page boxes, table-of-contents items)
+- estimate migration cost
+
+PyMuPDF is **not** being replaced now. The other options are an Artifex commercial license and the separation in section 3.
+
+## 10. Public deployment blockers
+
+| # | Blocker | Kind | Story |
+| --- | --- | --- | --- |
+| 1 | AGPL position for PyMuPDF and PyMuPDF4LLM in the deployed system; commercial license or accepted separation | Legal question | AFT-047 |
+| 2 | Separate ingestion and runtime packaging, with a CI import guard | Proposed engineering | No existing story; to be scheduled (tracked under AFT-047 until then) |
+| 3 | Licensing of the ONNX models and the vendored `presidio` code | Legal / vendor question | AFT-047 |
+| 4 | Pose Method chapter 7 rights for retrieval and quotation | Legal question | AFT-047 |
+| 5 | Source Notes review and any further third-party rights | Open review | AFT-047 |
+| 6 | Image and figure distribution rights | Legal question | AFT-047 |
+| 7 | Third-party notices, unknown license metadata, `LICENSE` holder and `pyproject.toml` license field | Verification and metadata | AFT-047 |
+| 8 | Records of which publication edition, source hash and dependency versions are deployed (supports AGPL source offers and attribution) | Engineering | AFT-048 |
+| 9 | Input and output guardrails, and prompt-injection defenses, for a public retrieval service | Engineering (not licensing) | AFT-045, AFT-046 |
+
+**Not blockers for local, offline development.** Ingestion, chunking and the AFT-010 and AFT-015 experiments can continue on local data.
+
+## Not changed by this review
+
+The repository license, dependencies, application code, schemas and data are unchanged. No PDF or processed data was added to the repository.
