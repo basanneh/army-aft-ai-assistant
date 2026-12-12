@@ -2342,3 +2342,277 @@ def _chunking_warning_problems(model: ChunkedFileV24) -> Iterator[Problem]:
             f"{len(model.warnings)} listed, but stats.warnings_by_code totals "
             f"{total} (at most {MAX_CHUNKING_WARNINGS} are listed)",
         )
+
+
+# ---------------------------------------------------------------------------
+# Schema 2.5: contextual checkpoint (AFT-009)
+# ---------------------------------------------------------------------------
+# A contextual checkpoint copies every chunk of a chunked (2.4) checkpoint
+# unchanged (identifier, offsets, text, hash, page spans) and adds the
+# document, page, section and retrieval metadata each chunk needs downstream,
+# plus a deterministic ``embedding_text`` (context lines, a blank line, then
+# the original text). Section hierarchy is never rewritten: a corrected
+# *contextual* heading path is stored next to the syntactic one.
+
+CONTEXTUAL_SCHEMA_VERSION = "2.5"
+CONTEXTUALIZER_NAME = "backend.ingestion.contextual"
+CONTEXTUAL_RULES_VERSION = "1"
+EMBEDDING_TEXT_TEMPLATE = "v1"
+MAX_CONTEXTUAL_OUTPUT_BYTES = 256 * 1024 * 1024
+"""Serialized file size; equal to the input read limit (see 2.4)."""
+MAX_DRILL_GROUPS = 1000
+MAX_CONTEXTUAL_PROBLEMS = 1000
+
+ContentClass = Literal[
+    "contents",
+    "front-matter",
+    "exercise",
+    "chapter",
+    "glossary",
+    "references",
+    "index",
+    "back-matter",
+    "unassigned",
+]
+CONTENT_CLASSES: tuple[str, ...] = ContentClass.__args__
+DrillEvidence = Literal["drill-heading", "numbering-restart", "figure-caption-code"]
+
+
+class ContextualSourceModel(_Strict):
+    filename: FileName
+    """File name (not path) of the chunked (2.4) checkpoint."""
+    sha256: _Sha256
+    """SHA-256 of that file's bytes; checked against a file only by
+    ``contextual.verify_contextual_against_source``."""
+    schema_version: Literal["2.4"]
+
+
+class ContextualizerModel(_Strict):
+    name: Literal["backend.ingestion.contextual"]
+    rules_version: Literal["1"]
+    embedding_text_template: Literal["v1"]
+
+
+class DrillGroupModel(_Strict):
+    section_id: _SectionId
+    title: NonBlankStr
+    code: NonBlankStr | None
+    region: _RegionKey
+    syntactic_parent_section_id: _SectionId | None
+    contextual_parent_section_id: _SectionId | None
+    first_exercise_section_id: _SectionId
+    member_section_ids: list[_SectionId]
+    unassigned_section_ids: list[_SectionId]
+    """Sections inside the group's range with no evidence of membership."""
+    ambiguous_section_ids: list[_SectionId]
+    """Exercises in range whose root heading differs from the group's."""
+    evidence: list[DrillEvidence] = Field(min_length=1)
+
+
+class PageLabelModel(_Strict):
+    page_number: PositiveInt
+    label: TrimmedStr | None
+    """The printed page label, or null when the page has none (never invented)."""
+
+
+class ChapterRefModel(_Strict):
+    number: PositiveInt
+    title: NonBlankStr | None
+
+
+class ContextualChunkModel(_Strict):
+    # Copied unchanged from 2.4.
+    chunk_id: Annotated[str, Field(min_length=1, max_length=640)]
+    ordinal: NonNegativeInt
+    section_id: _SectionId
+    index: NonNegativeInt
+    start: NonNegativeInt
+    end: PositiveInt
+    text: str
+    text_sha256: _Sha256
+    pages: list[PositiveInt]
+    source_spans: list[ChunkSpanModel]
+    # Document identity (the rest is in the top-level ``document``).
+    document_id: str
+    edition_id: str
+    # Page and section metadata.
+    page_labels: list[PageLabelModel]
+    heading_path: list[str] = Field(max_length=6)
+    contextual_heading_path: list[str] = Field(max_length=7)
+    parent_section_id: _SectionId | None
+    depth: NonNegativeInt
+    kind: SectionKind
+    drill_group_id: _SectionId | None
+    chapter: ChapterRefModel | None
+    region: _RegionKey
+    region_kind: RegionKind
+    chars: NonNegativeInt
+    # Retrieval metadata (labels only: nothing is excluded here).
+    content_class: ContentClass
+    heading_only: bool
+    whitespace_only: bool
+    damaged: bool
+    # Contextual embedding text.
+    embedding_text: str
+    embedding_text_sha256: _Sha256
+    context_chars: NonNegativeInt
+
+
+class ContextCharsModel(_Strict):
+    total: NonNegativeInt
+    mean: float
+    max: NonNegativeInt
+
+
+class MissingMetadataModel(_Strict):
+    chapter: NonNegativeInt
+    """Chunks without a chapter."""
+    printed_label: NonNegativeInt
+    """Chunks with at least one page that has no printed label."""
+    heading_path: NonNegativeInt
+    """Chunks without any heading path (preambles)."""
+
+
+class ContextualStatsModel(_Strict):
+    chunks: NonNegativeInt
+    text_chars: NonNegativeInt
+    embedding_chars: NonNegativeInt
+    context_chars: ContextCharsModel | None
+    embedding_amplification: float | None
+    content_class: dict[ContentClass, NonNegativeInt]
+    drill_group_rules: Literal["applied", "not-applied"]
+    drill_groups: NonNegativeInt
+    drill_group_members: NonNegativeInt
+    contextual_path_corrections: NonNegativeInt
+    """Chunks whose contextual heading path differs from the syntactic one."""
+    unassigned_in_group_range: NonNegativeInt
+    ambiguous_members: NonNegativeInt
+    missing: MissingMetadataModel
+
+
+class ContextualFileV25(_Strict):
+    schema_version: Literal["2.5"]
+    source: ContextualSourceModel
+    contextualizer: ContextualizerModel
+    chunker: ChunkerModel
+    document: DocumentModel
+    drill_groups: list[DrillGroupModel] = Field(max_length=MAX_DRILL_GROUPS)
+    chunks: list[ContextualChunkModel] = Field(max_length=MAX_CHUNKS)
+    stats: ContextualStatsModel
+
+
+def validate_contextual_checkpoint(
+    data: object,
+    *,
+    error: type[SchemaValidationError] = SchemaValidationError,
+) -> ContextualFileV25:
+    """Validate a parsed contextual checkpoint (schema 2.5): **structure only**.
+
+    Strict structure, then self-consistency within the file: the chunker
+    configuration and ``config_id``, chunk identifiers, ordinals, hashes,
+    lengths, pages against spans, page labels against pages, document
+    identity on every chunk, ``embedding_text`` ending with the exact text,
+    and drill-group references. ``contextual.load_contextual_json``
+    additionally rebuilds every embedding text, content class and statistic
+    from the file's own fields.
+
+    This proves the file is **consistent**, not **correct**: only
+    ``contextual.verify_contextual_against_source`` (which needs the trusted
+    2.4 file) proves the metadata matches its source.
+    """
+    if not isinstance(data, Mapping):
+        raise error([("", f"expected a JSON object, got {type(data).__name__}")])
+    data = dict(data)
+    version = data.get("schema_version")
+    if version != CONTEXTUAL_SCHEMA_VERSION:
+        earlier = (
+            *SUPPORTED_SCHEMA_VERSIONS,
+            CLEANED_SCHEMA_VERSION,
+            SEGMENTED_SCHEMA_VERSION,
+            CHUNKED_SCHEMA_VERSION,
+        )
+        hint = (
+            "; this is an earlier pipeline checkpoint, not a contextual one"
+            if version in earlier
+            else ""
+        )
+        raise error(
+            [
+                (
+                    "schema_version",
+                    f"expected {CONTEXTUAL_SCHEMA_VERSION!r}, got {version!r}{hint}",
+                )
+            ]
+        )
+    problems = list(_surrogate_problems(data)) if _may_contain_surrogate(data) else []
+    try:
+        model = ContextualFileV25.model_validate(data)
+    except ValidationError as exc:
+        problems += [
+            (_location(item["loc"]), item["msg"])
+            for item in exc.errors(include_url=False)[:MAX_CONTEXTUAL_PROBLEMS]
+        ]
+        raise error(problems, consistency_checked=False) from exc
+    problems += itertools.islice(_contextual_problems(model), MAX_CONTEXTUAL_PROBLEMS)
+    if problems:
+        raise error(problems)
+    return model
+
+
+def _contextual_problems(model: ContextualFileV25) -> Iterator[Problem]:
+    document = model.document
+    yield from _document_problems(document, document.filename, document.total_pages)
+    config = model.chunker.config
+    config_errors = config_problems(
+        config.strategy, config.unit, config.chunk_size, config.overlap,
+        config.separators,
+    )  # fmt: skip
+    for message in config_errors:
+        yield "chunker.config", message
+    if not config_errors and model.chunker.config_id != config_id(
+        config.model_dump(mode="python")
+    ):
+        yield "chunker.config_id", "does not match the configuration"
+    groups = {group.section_id: group for group in model.drill_groups}
+    if len(groups) != len(model.drill_groups):
+        yield "drill_groups", "duplicate section_id"
+    seen: set[str] = set()
+    for number, chunk in enumerate(model.chunks):
+        where = f"chunks[{number}]"
+        if chunk.ordinal != number:
+            yield f"{where}.ordinal", f"expected {number}"
+        if chunk.chunk_id in seen:
+            yield f"{where}.chunk_id", "duplicate chunk_id"
+        seen.add(chunk.chunk_id)
+        if chunk.chunk_id != chunk_id(
+            model.chunker.config_id, chunk.section_id, chunk.start, chunk.end
+        ):
+            yield f"{where}.chunk_id", "does not match config_id, section and range"
+        if len(chunk.text) != chunk.end - chunk.start:
+            yield f"{where}.text", "length does not match start and end"
+        if chunk.text_sha256 != text_sha256(chunk.text):
+            yield f"{where}.text_sha256", "does not match the text"
+        spans = [(s.page_number, s.start, s.end) for s in chunk.source_spans]
+        if chunk.pages != ordered_pages(spans):
+            yield f"{where}.pages", "do not match the chunk's source spans"
+        if [label.page_number for label in chunk.page_labels] != chunk.pages:
+            yield f"{where}.page_labels", "do not match the chunk's pages"
+        if (chunk.document_id, chunk.edition_id) != (
+            document.document_id,
+            document.edition_id,
+        ):
+            yield where, "document_id or edition_id differs from the document"
+        if not chunk.embedding_text.endswith(chunk.text):
+            yield f"{where}.embedding_text", "does not end with the chunk text"
+        if chunk.context_chars != len(chunk.embedding_text) - len(chunk.text):
+            yield f"{where}.context_chars", "does not match the embedding text"
+        if chunk.embedding_text_sha256 != text_sha256(chunk.embedding_text):
+            yield f"{where}.embedding_text_sha256", "does not match the embedding text"
+        if chunk.drill_group_id is not None:
+            group = groups.get(chunk.drill_group_id)
+            if group is None:
+                yield f"{where}.drill_group_id", "no such drill group"
+            elif chunk.section_id != group.section_id and (
+                chunk.section_id not in group.member_section_ids
+            ):
+                yield f"{where}.drill_group_id", "section is not a member of the group"
