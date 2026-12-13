@@ -9,16 +9,18 @@ helpers.
 import dataclasses
 import hashlib
 import json
+import re
 import types
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import pytest
+from test_chunking import FIXED
 from test_contextual import contextual
 from test_segmentation import one_chapter
 
-from backend.embedding_experiments import runner
+from backend.embedding_experiments import output, runner
 from backend.embedding_experiments.__main__ import main
 from backend.embedding_experiments.config import (
     MODELS,
@@ -29,6 +31,7 @@ from backend.embedding_experiments.config import (
 )
 from backend.embedding_experiments.inputs import (
     count_tokens,
+    map_normalized_offset,
     normalize_embedding_text,
     prepare_inputs,
     token_stats,
@@ -71,10 +74,30 @@ JUMPER = "chapter-1/2-high-jumper"
 
 
 class FakeTokenizer:
-    def __call__(self, texts, *, add_special_tokens, truncation):
-        # The runner must count special tokens and must never truncate.
-        assert add_special_tokens is True and truncation is False
-        return {"input_ids": [[0] * (len(t.split()) + 2) for t in texts]}
+    """Whitespace words plus [CLS] and [SEP]; a fast tokenizer with offsets."""
+
+    is_fast = True
+
+    def words(self, text: str) -> list[tuple[int, int]]:
+        return [m.span() for m in re.finditer(r"\S+", text)]
+
+    def __call__(
+        self,
+        texts,
+        *,
+        add_special_tokens,
+        truncation,
+        max_length=None,
+        return_offsets_mapping=False,
+    ):
+        assert add_special_tokens is True  # special tokens are always counted
+        if not return_offsets_mapping:  # token counts: never truncated
+            assert truncation is False
+            return {"input_ids": [[0] * (len(self.words(t)) + 2) for t in texts]}
+        spans = self.words(texts)
+        if truncation:
+            spans = spans[: max_length - 2]  # right side, like BERT
+        return {"offset_mapping": [(0, 0), *spans, (0, 0)]}
 
 
 def _bag_of_words(text: str) -> np.ndarray:
@@ -379,7 +402,7 @@ def test_identity_matches_a_section_and_its_descendants_only():
                     {"id": "a", "query": "x", "category": "c", "identity_sections": []}
                 ],
             },
-            "identity section",
+            "identity_sections",
         ),
         (
             {
@@ -445,19 +468,16 @@ def test_labels_must_exist_in_the_checkpoint(files, document):
     sections = {c.section_id for c in document.chunks}
     chars = {c.chunk_id: len(c.text) for c in document.chunks}
     config = document.chunks[0].chunk_id.split(":")[0]
-    check_labels(queries, sections, chars, config)
-    with pytest.raises(QuerySetError, match="section"):
-        check_labels(queries, sections - {TURN}, chars, config)
+    assert check_labels(queries, sections, chars, config) == []
+    assert (
+        "unknown section" in check_labels(queries, sections - {TURN}, chars, config)[0]
+    )
     missing = {k: v for k, v in chars.items() if k != chunk_id(document, TURN, -1)}
-    with pytest.raises(QuerySetError, match="chunk"):
-        check_labels(queries, sections, missing, config)
+    assert "unknown chunk" in check_labels(queries, sections, missing, config)[0]
     shorter = {
         k: (1 if k == chunk_id(document, JUMPER, -1) else v) for k, v in chars.items()
     }
-    with pytest.raises(QuerySetError, match="offset"):
-        check_labels(queries, sections, shorter, config)
-    # Labels of another chunking configuration are not checked here.
-    check_labels(queries, sections, {}, "another-config")
+    assert "offset" in check_labels(queries, sections, shorter, config)[0]
 
 
 def test_evidence_groups_are_all_required_and_alternatives_suffice():
@@ -472,7 +492,8 @@ def test_evidence_groups_are_all_required_and_alternatives_suffice():
     assert groups == (frozenset({"cfg:a", "cfg:b"}), frozenset({"cfg:c"}))
     assert evidence_coverage(["cfg:b", "cfg:z"], groups) == (1, 2)  # incomplete
     assert evidence_coverage(["cfg:a", "cfg:c"], groups) == (2, 2)  # complete
-    assert query.groups_for("missing") == ()
+    with pytest.raises(QuerySetError, match="no label"):  # never dropped
+        query.groups_for("other")
 
 
 def test_packaged_query_set_is_well_formed():
@@ -657,3 +678,444 @@ def test_tokens_only_needs_no_query_set(files):
     assert report["runs"][0]["status"] == "not-run"
     savings = [t for t in report["token_analysis"] if "normalization_savings" in t]
     assert savings[0]["normalization_savings"]["saved"] == 0  # no contents chunks
+
+
+# --- review corrections C10-C15 -------------------------------------------------
+
+
+def spy_loader():
+    calls: list[str] = []
+
+    def load(spec, *, offline):
+        calls.append(spec.model_id)
+        return fake_loader(spec, offline=offline)
+
+    return load, calls
+
+
+def rewrite_queries(files, change) -> None:
+    data = json.loads(files.queries.read_text())
+    change(data["queries"])
+    files.queries.write_text(json.dumps(data))
+
+
+OTHER_CONFIG = "f" * 32
+
+
+def test_checkpoint_with_unknown_config_id_is_rejected_before_loading(files):
+    def relabel(queries):
+        for q in queries:
+            for g in q.get("evidence_groups", []):
+                g["chunk_ids"] = [
+                    OTHER_CONFIG + ":" + c.split(":", 1)[1] for c in g["chunk_ids"]
+                ]
+            q.pop("answer_end_offsets", None)
+
+    rewrite_queries(files, relabel)
+    load, calls = spy_loader()
+    with pytest.raises(QuerySetError, match="incompatible with this query set"):
+        runner.run_experiments(
+            [files.checkpoint], [spec_run()], queries_path=files.queries, loader=load
+        )
+    assert calls == []
+
+
+def test_partially_incompatible_evidence_groups_are_rejected(files):
+    def break_group_two(queries):
+        group = queries[0]["evidence_groups"][1]
+        group["chunk_ids"] = [OTHER_CONFIG + ":" + group["chunk_ids"][0].split(":")[1]]
+
+    rewrite_queries(files, break_group_two)
+    load, calls = spy_loader()
+    with pytest.raises(QuerySetError, match="q1: evidence group 2 has no label"):
+        runner.run_experiments(
+            [files.checkpoint], [spec_run()], queries_path=files.queries, loader=load
+        )
+    assert calls == []
+
+
+def test_a_later_incompatible_checkpoint_is_rejected_before_loading(files):
+    fixed = files.tmp / "doc.fixed.contextual.json"
+    save_contextual_json(contextual(one_chapter(MARKDOWN), FIXED)[1], fixed)
+    load, calls = spy_loader()
+    with pytest.raises(QuerySetError) as error:
+        runner.run_experiments(
+            [files.checkpoint, fixed],
+            [spec_run()],
+            queries_path=files.queries,
+            loader=load,
+        )
+    assert "doc.fixed.contextual.json" in str(error.value)
+    assert "doc.contextual.json:" not in str(error.value)  # the first is valid
+    assert calls == []
+
+
+def test_unlabelled_query_is_distinct_from_incompatible_labels(files):
+    report, _ = run_matrix(files, [spec_run()])
+    by_id = {q["id"]: q for q in report["runs"][0]["retrieval"]["per_query"]}
+    assert by_id["q3"]["evidence_labelled"] is False  # intentionally unlabelled
+    assert report["runs"][0]["retrieval"]["answer_evidence"]["queries"] == 2
+
+
+VALID_ID = "0" * 32 + ":s@0-5"
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        ({"identity_sections": "s"}, "identity_sections must be a non-empty list"),
+        ({"evidence_groups": [{"chunk_ids": VALID_ID}]}, "chunk_ids must be"),
+        ({"evidence_groups": [{"chunk_ids": [" "]}]}, "trimmed strings"),
+        ({"evidence_groups": [{"chunk_ids": ["cfg:z"]}]}, "malformed chunk ids"),
+        ({"evidence_groups": {"chunk_ids": [VALID_ID]}}, "must be a list"),
+        ({"id": 5}, "id must be"),
+        ({"id": " a"}, "id must be"),
+        ({"answer_end_offsets": {VALID_ID: True}}, "positive integers"),
+        ({"answer_end_offsets": {VALID_ID: 0}}, "positive integers"),
+        ({"answer_end_offsets": [[VALID_ID, 3]]}, "must be an object"),
+    ],
+)
+def test_malformed_query_fields_are_rejected(tmp_path, change, message):
+    query = {
+        "id": "a",
+        "query": "x",
+        "category": "c",
+        "identity_sections": ["s"],
+        "evidence_groups": [{"chunk_ids": [VALID_ID]}],
+    }
+    path = tmp_path / "q.json"
+    path.write_text(json.dumps({"version": "1", "queries": [query | change]}))
+    with pytest.raises(QuerySetError, match=message):
+        load_query_set(path)
+
+
+# Normalized answer visibility (C12).
+
+
+@pytest.mark.parametrize(
+    ("offset", "expected"),
+    [(2, 2), (3, 3), (4, 3), (7, 3), (8, 4), (9, 5)],
+)
+def test_offsets_map_through_dot_leader_normalization(offset, expected):
+    text = "Ab.....cd"  # the 5-dot run [2, 7) becomes one space: "Ab cd"
+    assert normalize_embedding_text(text, "contents") == "Ab cd"
+    assert map_normalized_offset(text, "contents", offset) == expected
+    assert map_normalized_offset(text, "exercise", offset) == offset
+
+
+def visibility(chunk, mode, seq_len, *, tokenizer=None, end=None, tokens=None):
+    loaded = fake_loader(MODELS["minilm"], offline=True)
+    if tokenizer is not None:
+        loaded.model.tokenizer = tokenizer
+    base = chunk.text if mode == "raw" else chunk.embedding_text
+    text = (
+        prepare_inputs([chunk], mode)[0]
+        if hasattr(chunk, "chunk_id")
+        else (
+            normalize_embedding_text(base, chunk.content_class)
+            if mode == "normalized"
+            else base
+        )
+    )
+    count = tokens or count_tokens(loaded.model.tokenizer, [text])[0]
+    return runner.answer_visibility(
+        loaded,
+        chunk,
+        mode,
+        text,
+        len(chunk.text) if end is None else end,
+        seq_len,
+        count,
+    )
+
+
+CONTENTS = types.SimpleNamespace(
+    text="Turn and lunge ........ 5-2 High jumper ........ 5-3",
+    embedding_text="Contents\n\nTurn and lunge ........ 5-2 High jumper ........ 5-3",
+    content_class="contents",
+)
+
+
+def test_normalized_contents_answer_visibility_is_mapped():
+    end = CONTENTS.text.index(" High")  # the answer ends after "5-2"
+    row = visibility(CONTENTS, "normalized", 512, end=end)
+    original = len("Contents\n\n") + end
+    assert row["answer_end_offset_original_input"] == original
+    assert row["answer_end_offset_embedding_input"] == original - 7  # 8 dots -> 1
+    assert row["normalization_changed_offset"] is True
+    assert row["visible_to_model"] is True
+    assert row["answer_end_token"] == 6  # [CLS] Contents Turn and lunge 5-2
+    assert visibility(CONTENTS, "normalized", 5, end=end)["visible_to_model"] is False
+    # Ending inside a dot leader requires the whole replacement space.
+    inside = visibility(
+        CONTENTS, "normalized", 512, end=CONTENTS.text.index("....") + 2
+    )
+    assert inside["visible_to_model"] is True and inside["answer_end_token"] == 5
+
+
+class BoundaryTokenizer:
+    """Known words are one token; anything else is split into characters."""
+
+    is_fast = True
+
+    def __init__(self, side="right"):
+        self.side = side
+
+    def spans(self, text):
+        out = []
+        for m in re.finditer(r"\S+", text):
+            if m.group() in {"the", "jumper", "was", "here"}:
+                out.append(m.span())
+            else:
+                out += [(i, i + 1) for i in range(m.start(), m.end())]
+        return out
+
+    def __call__(
+        self,
+        texts,
+        *,
+        add_special_tokens,
+        truncation,
+        max_length=None,
+        return_offsets_mapping=False,
+    ):
+        if not return_offsets_mapping:
+            return {"input_ids": [[0] * (len(self.spans(t)) + 2) for t in texts]}
+        spans = self.spans(texts)
+        if truncation and len(spans) > max_length - 2:
+            keep = max_length - 2
+            spans = spans[:keep] if self.side == "right" else spans[len(spans) - keep :]
+        return {"offset_mapping": [(0, 0), *spans, (0, 0)]}
+
+
+def test_visibility_uses_the_full_input_tokenization_not_a_prefix():
+    chunk = types.SimpleNamespace(
+        text="the jumper", embedding_text="the jumper", content_class="exercise"
+    )
+    tokenizer = BoundaryTokenizer()
+    # The old method tokenized the prefix "the jump": 7 tokens, so "cut" at 4.
+    assert count_tokens(tokenizer, ["the jump"]) == [7]
+    row = visibility(chunk, "contextual", 4, tokenizer=tokenizer, end=8)
+    assert row["visible_to_model"] is True and row["answer_end_token"] == 3
+
+
+def test_visibility_checks_the_boundary_token_under_left_truncation():
+    chunk = types.SimpleNamespace(
+        text="the jumper was here",
+        embedding_text="the jumper was here",
+        content_class="exercise",
+    )
+    tokenizer = BoundaryTokenizer(side="left")
+    row = visibility(chunk, "contextual", 4, tokenizer=tokenizer, end=10)
+    # The last surviving token ends after the answer, but the answer was cut.
+    assert row["visible_to_model"] is False
+
+
+def test_unknown_visibility_is_reported_not_treated_as_visible():
+    chunk = types.SimpleNamespace(
+        text="the jumper", embedding_text="prefix only", content_class="exercise"
+    )
+    row = visibility(chunk, "contextual", 512)
+    assert row["visible_to_model"] is None and "tail" in row["reason"]
+    assert runner.visibility_counts([row]) == {
+        "checked": 1,
+        "visible": 0,
+        "not_visible": 0,
+        "unknown": 1,
+    }
+    assert output._visible(row).startswith("unknown (")
+
+
+def test_query_and_document_normalization_match_the_signature(files, monkeypatch):
+    calls = []
+
+    class Recording(FakeEncoder):
+        def encode_document(self, texts, **kwargs):
+            calls.append(kwargs["normalize_embeddings"])
+            return super().encode_document(texts, **kwargs)
+
+        def encode_query(self, query, **kwargs):
+            calls.append(kwargs["normalize_embeddings"])
+            return super().encode_query(query, **kwargs)
+
+    def load(spec, *, offline):
+        return dataclasses.replace(
+            fake_loader(spec, offline=offline), model=Recording()
+        )
+
+    monkeypatch.setattr(runner, "NORMALIZE_EMBEDDINGS", False)
+    report, _ = runner.run_experiments(
+        [files.checkpoint],
+        [spec_run()],
+        queries_path=files.queries,
+        loader=load,
+        query_repeats=1,
+        rank_repeats=1,
+    )
+    assert calls and set(calls) == {False}  # documents, warm-up and timed queries
+    assert report["runs"][0]["fingerprint"]["model"]["normalize_embeddings"] is False
+
+
+# CLI selection and output side effects (C13, C15).
+
+
+@pytest.mark.parametrize("selection", ["", ",", " , "])
+def test_empty_run_selection_exits_2(files, selection):
+    out = files.tmp / "exp" / "report.json"
+    assert cli(files, "--output", str(out), "--runs", selection) == 2
+    assert not out.parent.exists()
+
+
+def test_run_experiments_rejects_an_empty_matrix(files):
+    with pytest.raises(ExperimentConfigError, match="empty"):
+        run_matrix(files, [])
+
+
+@pytest.mark.parametrize("name", ["new/dir/report.txt", "doc.contextual.json"])
+def test_refused_outputs_create_no_directories(files, name):
+    out = files.tmp / name
+    assert cli(files, "--output", str(out), "--overwrite") == 1
+    assert not (files.tmp / "new").exists()
+
+
+# Output reliability (C11).
+
+
+def test_failed_write_removes_its_temporary_file(tmp_path, monkeypatch):
+    target = tmp_path / "report.md"
+
+    def fail(*_):
+        raise OSError("disk full")
+
+    for name in ("fsync", "replace"):
+        monkeypatch.setattr(output.os, name, fail)
+        with pytest.raises(OSError, match="disk full"):
+            output._write_bytes_atomic(b"x", target)
+        monkeypatch.undo()
+        assert list(tmp_path.iterdir()) == []
+
+
+def test_leftover_temporary_file_is_refused_in_preflight_even_with_overwrite(files):
+    out = files.tmp / "exp" / "report.json"
+    assert cli(files, "--output", str(out), "--save-embeddings") == 0
+    for leftover in (
+        ".report.md.tmp",
+        ".report.r04.npy.tmp",
+        output._temporary(output.journal_path(out)).name,
+    ):
+        (out.parent / leftover).write_bytes(b"partial")
+        load, calls = spy_loader()
+        args = ["--output", str(out), "--overwrite", "--save-embeddings"]
+        assert (
+            main(
+                [
+                    "run",
+                    "--checkpoint",
+                    str(files.checkpoint),
+                    "--queries",
+                    str(files.queries),
+                    "--runs",
+                    "r04",
+                    *args,
+                ],
+                loader=load,
+            )
+            == 1
+        )
+        assert calls == []  # refused before any work
+        (out.parent / leftover).unlink()
+
+
+def test_interrupted_write_is_recovered_through_the_journal(files, monkeypatch):
+    out = files.tmp / "exp" / "report.json"
+
+    def crash(*_args, **_kwargs):
+        raise OSError("killed before the report")
+
+    monkeypatch.setattr(output, "write_json_atomic", crash)
+    assert cli(files, "--output", str(out), "--save-embeddings") == 1
+    monkeypatch.undo()
+    md, npy, journal = (
+        out.with_suffix(".md"),
+        out.with_name("report.r04.npy"),
+        output.journal_path(out),
+    )
+    assert md.exists() and npy.exists() and journal.exists() and not out.exists()
+
+    assert (
+        cli(files, "--output", str(out), "--save-embeddings") == 1
+    )  # needs --overwrite
+    assert cli(files, "--output", str(out), "--save-embeddings", "--overwrite") == 0
+    assert not journal.exists()
+    artifacts = json.loads(out.read_text())["artifacts"]
+    assert artifacts["summary"]["sha256"] == hashlib.sha256(md.read_bytes()).hexdigest()
+
+    # Without a manifest that lists it, the same summary is not ours to replace.
+    report_bytes = out.read_bytes()
+    out.unlink()
+    assert cli(files, "--output", str(out), "--save-embeddings", "--overwrite") == 1
+    out.write_bytes(report_bytes)
+
+
+def test_stale_embeddings_are_removed_and_artifacts_recorded(files):
+    out = files.tmp / "exp" / "report.json"
+    assert (
+        cli(files, "--output", str(out), "--runs", "r03,r04", "--save-embeddings") == 0
+    )
+    stale = out.with_name("report.r03.npy")
+    assert stale.exists()
+    assert cli(files, "--output", str(out), "--save-embeddings", "--overwrite") == 0
+    assert not stale.exists()
+    report = json.loads(out.read_text())
+    artifacts = report["artifacts"]
+    assert artifacts["removed_stale"] == ["report.r03.npy"]
+    (entry,) = artifacts["embeddings"]
+    path = out.with_name(entry["file"])
+    assert entry["sha256"] == hashlib.sha256(path.read_bytes()).hexdigest()
+    assert entry["fingerprint"] == report["runs"][0]["fingerprint"]
+    assert entry["shape"] == list(np.load(path, allow_pickle=False).shape)
+
+
+def test_unrelated_npy_with_a_companion_name_is_never_replaced_or_deleted(files):
+    out = files.tmp / "exp" / "report.json"
+    out.parent.mkdir()
+    unrelated = out.with_name("report.r03.npy")
+    np.save(unrelated, np.ones((3, DIM), dtype=np.float32), allow_pickle=False)
+    before = unrelated.read_bytes()
+    # Not targeted: kept and named in the report.
+    assert cli(files, "--output", str(out), "--save-embeddings") == 0
+    assert unrelated.read_bytes() == before
+    report = json.loads(out.read_text())
+    assert report["artifacts"]["unlisted_files_present"] == ["report.r03.npy"]
+    # Targeted: refused, even with --overwrite.
+    assert (
+        cli(
+            files,
+            "--output",
+            str(out),
+            "--runs",
+            "r03",
+            "--save-embeddings",
+            "--overwrite",
+        )
+        == 1
+    )
+    assert unrelated.read_bytes() == before
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        {"file": "../report.r04.npy", "sha256": "0" * 64},
+        {"file": "/tmp/report.r04.npy", "sha256": "0" * 64},
+        {"file": "report.r04.npy", "sha256": "not-a-checksum"},
+    ],
+)
+def test_malformed_manifest_entries_are_refused(files, entry):
+    out = files.tmp / "exp" / "report.json"
+    assert cli(files, "--output", str(out), "--save-embeddings") == 0
+    report = json.loads(out.read_text())
+    report["artifacts"]["embeddings"].append(entry)
+    out.write_text(json.dumps(report))
+    assert cli(files, "--output", str(out), "--save-embeddings", "--overwrite") == 1
+    assert out.with_name("report.r04.npy").exists()

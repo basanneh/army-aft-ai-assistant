@@ -31,6 +31,29 @@ def normalize_embedding_text(text: str, content_class: str) -> str:
     return _DOT_LEADER.sub(" ", text)
 
 
+def map_normalized_offset(text: str, content_class: str, offset: int) -> int:
+    """Map an end offset in ``text`` to the same point after normalization.
+
+    Uses the normalization's own pattern. Each dot leader (``m.start`` to
+    ``m.end``) becomes one space, so later offsets shift left by
+    ``len - 1``. An offset strictly inside a leader maps to the end of its
+    replacement space: the whole replaced leader must be visible, which is
+    the conservative choice.
+    """
+    if not 0 <= offset <= len(text):
+        raise ValueError(f"offset {offset} outside text of length {len(text)}")
+    if content_class != "contents":
+        return offset
+    shift = 0
+    for m in _DOT_LEADER.finditer(text):
+        if offset <= m.start():
+            break
+        if offset < m.end():
+            return m.start() - shift + 1
+        shift += m.end() - m.start() - 1
+    return offset - shift
+
+
 def prepare_inputs(chunks: Sequence[ContextualChunk], mode: InputMode) -> list[str]:
     """Return one embedding input per chunk, in chunk order."""
     if mode == "raw":

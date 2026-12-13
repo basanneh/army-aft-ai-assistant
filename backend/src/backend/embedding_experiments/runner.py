@@ -40,6 +40,8 @@ from backend.embedding_experiments.inputs import (
     NORMALIZATION_RULE,
     NORMALIZATION_VERSION,
     count_tokens,
+    map_normalized_offset,
+    normalize_embedding_text,
     oversized,
     prepare_inputs,
     token_stats,
@@ -49,6 +51,7 @@ from backend.embedding_experiments.retrieval import (
     CollectionFingerprint,
     EvalQuery,
     ModelSignature,
+    QuerySetError,
     QueryVector,
     check_labels,
     evidence_coverage,
@@ -61,12 +64,14 @@ from backend.embedding_experiments.retrieval import (
 )
 from backend.ingestion.chunking_strategies import config_id
 from backend.ingestion.cleaning import read_bounded_bytes
-from backend.ingestion.contextual import ContextualDocument
+from backend.ingestion.contextual import ContextualChunk, ContextualDocument
 from backend.ingestion.pdf_extractor import parse_checkpoint_json
 
 logger = logging.getLogger(__name__)
 
-REPORT_SCHEMA_VERSION = "aft-010-embedding-report/1"
+REPORT_SCHEMA_VERSION = "aft-010-embedding-report/2"
+# Earlier report versions that --overwrite may still replace.
+REPLACEABLE_REPORT_SCHEMAS = ("aft-010-embedding-report/1", REPORT_SCHEMA_VERSION)
 QUERY_WARMUP = 2
 DOCUMENT_WARMUP_BATCHES = 1
 PACKAGE_QUERY_SET = Path(__file__).with_name("queries.v1.json")
@@ -239,32 +244,102 @@ def _rate(values: Sequence[bool]) -> float | None:
 
 def answer_visibility(
     loaded: LoadedModel,
+    chunk: ContextualChunk,
+    input_mode: str,
     input_text: str,
-    chunk_text: str,
     answer_end: int,
     seq_len: int,
     input_tokens: int,
 ) -> dict[str, Any]:
-    """Was the end of the answer inside the model's token window?
+    """Did the token covering the end of the answer survive truncation?
 
-    The chunk text is the tail of every embedding input (the contextual
-    prefix comes first), so the answer's position in the input is known from
-    its offset in the chunk. The prefix up to there is tokenized with special
-    tokens: if that count fits ``seq_len``, the model saw the answer. A chunk
-    whose answer was cut off can still be retrieved, and stays relevant: the
-    original chunk returned to the user contains the answer either way.
-    Token boundaries at the cut are approximate (one token at most).
+    ``answer_end`` is an offset in the chunk text. The chunk text is the tail
+    of the raw and contextual inputs, so its offset there is known; in
+    normalized mode it is mapped through the normalization
+    (``map_normalized_offset``). The complete input, prompt included, is then
+    tokenized twice the way the encoder does it (special tokens; once without
+    and once with truncation to ``seq_len``), with the tokenizer's offset
+    mapping. The token covering the last answer character is found in the
+    full tokenization, and the answer is visible only if that same token is
+    among the tokens kept by truncation, whichever side truncation removes.
+    Anything that cannot be determined reliably is reported as unknown
+    (``visible_to_model: None``) with a reason; it is never counted as visible.
     """
-    if not input_text.endswith(chunk_text):
-        return {"visible_to_model": None, "reason": "input is not chunk-text-suffixed"}
-    end = len(input_text) - len(chunk_text) + answer_end
-    prompt = loaded.spec.document_prompt
-    answer_tokens = count_tokens(loaded.model.tokenizer, [prompt + input_text[:end]])[0]
-    return {
-        "answer_end_token": answer_tokens,
+    row: dict[str, Any] = {
+        "answer_end_offset_chunk": answer_end,
+        "answer_end_offset_original_input": None,
+        "answer_end_offset_embedding_input": None,
+        "normalization_changed_offset": False,
+        "answer_end_token": None,
         "input_tokens": input_tokens,
         "seq_len": seq_len,
-        "visible_to_model": answer_tokens <= seq_len,
+        "visible_to_model": None,
+    }
+
+    def unknown(reason: str) -> dict[str, Any]:
+        return row | {"reason": reason}
+
+    base = chunk.text if input_mode == "raw" else chunk.embedding_text
+    if not base.endswith(chunk.text) or answer_end > len(chunk.text):
+        return unknown("the chunk text is not the tail of the embedding text")
+    original = len(base) - len(chunk.text) + answer_end
+    row["answer_end_offset_original_input"] = original
+    if input_mode == "normalized":
+        if normalize_embedding_text(base, chunk.content_class) != input_text:
+            return unknown("the input is not the normalization of the embedding text")
+        mapped = map_normalized_offset(base, chunk.content_class, original)
+    elif base != input_text:
+        return unknown("the input is not the expected embedding text")
+    else:
+        mapped = original
+    row["answer_end_offset_embedding_input"] = mapped
+    row["normalization_changed_offset"] = mapped != original
+
+    prompt = loaded.spec.document_prompt
+    full = prompt + input_text  # how the encoder applies a prompt
+    end = len(prompt) + len(input_text[:mapped].rstrip())
+    if end <= len(prompt):
+        return unknown("no answer text before the offset")
+    tokenizer = loaded.model.tokenizer
+    if not getattr(tokenizer, "is_fast", False):
+        return unknown("the tokenizer provides no offset mapping")
+    try:
+        whole = tokenizer(
+            full,
+            add_special_tokens=True,
+            truncation=False,
+            return_offsets_mapping=True,
+        )["offset_mapping"]
+        kept = tokenizer(
+            full,
+            add_special_tokens=True,
+            truncation=True,
+            max_length=seq_len,
+            return_offsets_mapping=True,
+        )["offset_mapping"]
+    except (KeyError, TypeError, ValueError, NotImplementedError) as error:
+        return unknown(f"offset mapping unavailable ({type(error).__name__})")
+    whole = [tuple(o) for o in whole]
+    kept = {tuple(o) for o in kept if o[1] > o[0]}  # content tokens only
+    if len(whole) != input_tokens:
+        return unknown("the token count differs from the token analysis")
+    covering = [i for i, (s, e) in enumerate(whole) if e > s and s < end <= e]
+    if not covering:
+        return unknown("no token covers the end of the answer")
+    index = covering[-1]
+    row["answer_end_token"] = index + 1  # 1-based, special tokens included
+    row["visible_to_model"] = whole[index] in kept
+    return row
+
+
+def visibility_counts(rows: Sequence[dict[str, Any]]) -> dict[str, int]:
+    """How many answer ends were checked, visible, cut, or unknown."""
+    values = [r["visible_to_model"] for r in rows]
+    return {
+        "checked": len(values),
+        "visible": sum(v is True for v in values),
+        "not_visible": sum(v is False for v in values),
+        "unknown": sum(v is None for v in values),
     }
 
 
@@ -371,7 +446,7 @@ def _execute(
             model.encode_query(
                 q.query,
                 prompt=spec.query_prompt,
-                normalize_embeddings=True,
+                normalize_embeddings=NORMALIZE_EMBEDDINGS,
                 convert_to_numpy=True,
             )
         for _ in range(query_repeats):
@@ -379,7 +454,7 @@ def _execute(
             vector = model.encode_query(
                 q.query,
                 prompt=spec.query_prompt,
-                normalize_embeddings=True,
+                normalize_embeddings=NORMALIZE_EMBEDDINGS,
                 convert_to_numpy=True,
             )
             query_times.append(time.perf_counter() - start)
@@ -428,8 +503,9 @@ def _execute(
                 "answer_visibility": [
                     answer_visibility(
                         loaded,
+                        chunks[index[c]],
+                        run.input_mode,
                         texts[index[c]],
-                        chunks[index[c]].text,
                         offset,
                         run.seq_len,
                         counts[index[c]],
@@ -467,6 +543,9 @@ def _execute(
                 "unlabelled_queries": len(queries) - len(evidence_ranks),
                 "note": "any labelled evidence chunk in the top 5",
             },
+            "answer_visibility": visibility_counts(
+                [v for q in per_query for v in q["answer_visibility"]]
+            ),
             "evidence_completeness": {
                 "queries": len(completeness),
                 "complete@5": _rate([c for c, _ in completeness]),
@@ -520,6 +599,8 @@ def run_experiments(
         ExperimentConfigError, QuerySetError, EmbeddingValidationError,
         IncompatibleEmbeddingsError, OSError, InvalidExtractionFileError.
     """
+    if not runs:
+        raise ExperimentConfigError("no runs selected: the experiment matrix is empty")
     warnings = {r.run_id: validate_run(r) for r in runs}
     if len({r.run_id for r in runs}) != len(runs):
         raise ExperimentConfigError("duplicate run ids")
@@ -531,10 +612,18 @@ def run_experiments(
     query_set = None
     if encode:  # token analysis alone needs no query set
         queries, query_version, query_sha = load_query_set(queries_path)
+        # Every checkpoint is checked before any model is loaded, and all
+        # problems are reported together.
+        problems = []
         for cp in checkpoints:
             sections = {c.section_id for c in cp.document.chunks}
             chars = {c.chunk_id: len(c.text) for c in cp.document.chunks}
-            check_labels(queries, sections, chars, cp.config_id)
+            problems += [
+                f"{cp.path.name}: {p}"
+                for p in check_labels(queries, sections, chars, cp.config_id)
+            ]
+        if problems:
+            raise QuerySetError("labels incompatible: " + "; ".join(problems))
         query_set = {
             "version": query_version,
             "sha256": query_sha,

@@ -79,3 +79,11 @@ def test_pinned_models_are_the_ones_loaded(quick_run):
         assert model["max_position_embeddings"] == 512
     assert report["environment"]["hf_hub_offline"] is True
     assert report["environment"]["torch"]["cuda_build"] is None
+
+
+def test_answer_visibility_is_determined_with_the_real_tokenizers(quick_run):
+    report, _, _ = quick_run
+    for run in report["runs"]:
+        counts = run["retrieval"]["answer_visibility"]
+        assert counts["checked"] > 0, run["config"]["run_id"]
+        assert counts["unknown"] == 0, run["config"]["run_id"]

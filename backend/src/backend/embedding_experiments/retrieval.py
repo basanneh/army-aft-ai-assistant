@@ -8,6 +8,7 @@ model configuration.
 
 import hashlib
 import json
+import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -162,17 +163,95 @@ class EvalQuery:
         return tuple(c for group in self.evidence_groups for c in group)
 
     def groups_for(self, config_id: str) -> tuple[frozenset[str], ...]:
-        """The evidence groups that have chunks in this chunking configuration."""
+        """Every evidence group, restricted to this chunking configuration.
+
+        Raises:
+            QuerySetError: A group has no chunk for ``config_id``. Groups are
+                never dropped, so a missing label cannot shrink a denominator
+                (``check_labels`` rejects such a checkpoint before any run).
+        """
         prefix = f"{config_id}:"
-        groups = (
+        groups = tuple(
             frozenset(c for c in g if c.startswith(prefix))
             for g in self.evidence_groups
         )
-        return tuple(g for g in groups if g)
+        if any(not g for g in groups):
+            raise QuerySetError(
+                f"{self.id}: an evidence group has no label for chunker config "
+                f"{config_id}"
+            )
+        return groups
+
+
+# <config_id>:<section_id>@<start>-<end>, as made by the AFT-008 chunkers.
+_CHUNK_ID = re.compile(r"[0-9a-f]{32}:[^\s@:]+@\d+-\d+")
+
+
+def _text(q: Mapping[str, Any], key: str, where: str) -> str:
+    value = q.get(key)
+    if not isinstance(value, str) or not value.strip() or value != value.strip():
+        raise QuerySetError(f"{where}: {key} must be a non-empty, trimmed string")
+    return value
+
+
+def _strings(value: Any, field_name: str, where: str) -> tuple[str, ...]:
+    if not isinstance(value, list) or not value:
+        raise QuerySetError(f"{where}: {field_name} must be a non-empty list")
+    for item in value:
+        if not isinstance(item, str) or not item.strip() or item != item.strip():
+            raise QuerySetError(
+                f"{where}: {field_name} must hold non-empty, trimmed strings, "
+                f"not {item!r}"
+            )
+    if len(set(value)) != len(value):
+        raise QuerySetError(f"{where}: {field_name} has duplicates")
+    return tuple(value)
+
+
+def _parse_query(q: Any, index: int) -> EvalQuery:
+    if not isinstance(q, dict):
+        raise QuerySetError(f"query #{index}: must be an object")
+    where = f"query #{index}"
+    qid = _text(q, "id", where)
+    where = qid
+    text, category = _text(q, "query", where), _text(q, "category", where)
+    sections = _strings(q.get("identity_sections"), "identity_sections", where)
+    raw_groups = q.get("evidence_groups", [])
+    if not isinstance(raw_groups, list):
+        raise QuerySetError(f"{where}: evidence_groups must be a list")
+    groups = []
+    for n, g in enumerate(raw_groups, 1):
+        if not isinstance(g, dict):
+            raise QuerySetError(f"{where}: evidence group {n} must be an object")
+        if "label" in g and not isinstance(g["label"], str):
+            raise QuerySetError(f"{where}: evidence group {n} label must be a string")
+        if g.get("chunk_ids") == []:
+            raise QuerySetError(f"{where}: empty evidence group {n}")
+        ids = _strings(g.get("chunk_ids"), f"evidence group {n} chunk_ids", where)
+        bad = [c for c in ids if not _CHUNK_ID.fullmatch(c)]
+        if bad:
+            raise QuerySetError(f"{where}: malformed chunk ids {bad}")
+        groups.append(ids)
+    offsets = q.get("answer_end_offsets", {})
+    if not isinstance(offsets, dict):
+        raise QuerySetError(f"{where}: answer_end_offsets must be an object")
+    evidence = {c for g in groups for c in g}
+    if set(offsets) - evidence or not all(
+        type(v) is int and v > 0
+        for v in offsets.values()  # bool is not an offset
+    ):
+        raise QuerySetError(
+            f"{where}: answer offsets must be positive integers, for evidence chunks"
+        )
+    return EvalQuery(qid, text, category, sections, tuple(groups), dict(offsets))
 
 
 def load_query_set(path: str | Path) -> tuple[tuple[EvalQuery, ...], str, str]:
     """Load the query set; return (queries, version, sha256 of the file).
+
+    Every field is type-checked: lists must be lists (a string is never
+    split into characters), ids are non-empty trimmed strings, chunk ids
+    have the chunkers' form, and offsets are positive integers (not bools).
 
     Raises:
         QuerySetError: Malformed, empty, or duplicate ids.
@@ -180,39 +259,20 @@ def load_query_set(path: str | Path) -> tuple[tuple[EvalQuery, ...], str, str]:
     raw = read_bounded_bytes(path)
     try:
         data = json.loads(raw)
-        queries = tuple(
-            EvalQuery(
-                id=q["id"],
-                query=q["query"],
-                category=q["category"],
-                identity_sections=tuple(q["identity_sections"]),
-                evidence_groups=tuple(
-                    tuple(g["chunk_ids"]) for g in q.get("evidence_groups", ())
-                ),
-                answer_end_offsets=dict(q.get("answer_end_offsets", {})),
-            )
-            for q in data["queries"]
-        )
-        version = str(data["version"])
-    except (ValueError, KeyError, TypeError) as error:
+    except ValueError as error:
         raise QuerySetError(f"malformed query set: {error!r}") from None
+    if not isinstance(data, dict) or not isinstance(data.get("queries"), list):
+        raise QuerySetError("malformed query set: expected an object with queries")
+    if not isinstance(data.get("version"), str | int) or isinstance(
+        data.get("version"), bool
+    ):
+        raise QuerySetError("malformed query set: version is missing")
+    queries = tuple(_parse_query(q, i) for i, q in enumerate(data["queries"], 1))
     if not queries:
         raise QuerySetError("the query set is empty")
     if len({q.id for q in queries}) != len(queries):
         raise QuerySetError("duplicate query ids")
-    if any(not q.identity_sections or not q.query.strip() for q in queries):
-        raise QuerySetError("every query needs text and at least one identity section")
-    for q in queries:
-        if any(not g for g in q.evidence_groups):
-            raise QuerySetError(f"{q.id}: empty evidence group")
-        offsets = q.answer_end_offsets
-        if set(offsets) - set(q.evidence_chunk_ids) or not all(
-            isinstance(v, int) and v > 0 for v in offsets.values()
-        ):
-            raise QuerySetError(
-                f"{q.id}: answer offsets must be positive, for evidence chunks"
-            )
-    return queries, version, hashlib.sha256(raw).hexdigest()
+    return queries, str(data["version"]), hashlib.sha256(raw).hexdigest()
 
 
 def check_labels(
@@ -220,38 +280,51 @@ def check_labels(
     section_ids: set[str],
     chunk_chars: Mapping[str, int],
     config_id: str,
-) -> None:
-    """Every label must exist in the checkpoint it applies to.
+) -> list[str]:
+    """Problems with the labels for one checkpoint (empty list: compatible).
 
-    Evidence chunk ids are strategy-specific (they start with the chunker's
-    ``config_id``); only those for this checkpoint are checked, and an answer
-    offset must lie within its chunk (``chunk_chars``: id -> text length).
-
-    Raises:
-        QuerySetError: Listing the unknown labels.
+    Identity sections must exist. Evidence chunk ids are strategy-specific
+    (they start with the chunker's ``config_id``): **every** evidence group of
+    a labelled query must have at least one chunk for this ``config_id``, and
+    each such chunk must exist; an answer offset must lie within its chunk
+    (``chunk_chars``: id -> text length). A query without evidence groups is
+    intentionally unlabelled and is not a problem.
     """
-    unknown = (
-        [
-            f"{q.id}: section {s}"
-            for q in queries
-            for s in q.identity_sections
-            if s not in section_ids
+    prefix = f"{config_id}:"
+    problems = [
+        f"{q.id}: unknown section {s}"
+        for q in queries
+        for s in q.identity_sections
+        if s not in section_ids
+    ]
+    labelled = [q for q in queries if q.evidence_groups]
+    if labelled and not any(
+        c.startswith(prefix) for q in labelled for c in q.evidence_chunk_ids
+    ):
+        problems.append(
+            f"no evidence label matches chunker config {config_id}: the checkpoint "
+            "is incompatible with this query set"
+        )
+    else:
+        problems += [
+            f"{q.id}: evidence group {n} has no label for chunker config {config_id}"
+            for q in labelled
+            for n, g in enumerate(q.evidence_groups, 1)
+            if not any(c.startswith(prefix) for c in g)
         ]
-        + [
-            f"{q.id}: chunk {c}"
-            for q in queries
-            for c in q.evidence_chunk_ids
-            if c.startswith(f"{config_id}:") and c not in chunk_chars
-        ]
-        + [
-            f"{q.id}: offset {n} beyond chunk {c}"
-            for q in queries
-            for c, n in q.answer_end_offsets.items()
-            if c in chunk_chars and n > chunk_chars[c]
-        ]
-    )
-    if unknown:
-        raise QuerySetError("unknown labels: " + "; ".join(unknown))
+    problems += [
+        f"{q.id}: unknown chunk {c}"
+        for q in queries
+        for c in q.evidence_chunk_ids
+        if c.startswith(prefix) and c not in chunk_chars
+    ]
+    problems += [
+        f"{q.id}: offset {n} beyond chunk {c}"
+        for q in queries
+        for c, n in q.answer_end_offsets.items()
+        if c in chunk_chars and n > chunk_chars[c]
+    ]
+    return problems
 
 
 def evidence_coverage(

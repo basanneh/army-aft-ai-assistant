@@ -2045,7 +2045,32 @@ The runner writes `REPORT.json` and a `REPORT.md` summary, by default
 without it, models are fetched once from the Hugging Face Hub at their pinned
 revisions. Exit codes: 0 on success (a run may still be reported as
 *blocked*), 1 on invalid input, a refused output or a failed check, 2 for
-invalid arguments.
+invalid arguments (including a `--runs` value that selects no runs).
+
+Outputs are checked before any model is loaded, and a refused output creates
+no directories. Ownership of an existing `.md` or `.npy` companion is
+established **only by a manifest**: the `artifacts` section of the previous
+report, or the write journal `.REPORT.pending.json`. A file counts as owned
+only if a manifest lists its exact name with the SHA-256 it still has, and
+ownership is checked again just before each replacement or removal.
+
+- `--overwrite` replaces owned companions. It removes owned embeddings that
+  the new report no longer covers, and records them in
+  `artifacts.removed_stale`.
+- An unlisted file with a companion's name is never replaced or deleted,
+  whatever its format. As a target it is refused, with instructions to move
+  it or choose another `--output`. Otherwise it is left in place and named in
+  `artifacts.unlisted_files_present`.
+- A leftover temporary file (`.NAME.tmp`) is refused before any work, even
+  with `--overwrite`. A failed write removes its own temporary file.
+- Writing order: the journal, the `.npy` files, the summary, removal of stale
+  owned files, the report (the completion manifest), then removal of the
+  journal. Each file is replaced atomically, but the set of files is not.
+  After an interruption the journal still proves ownership, so rerunning with
+  `--overwrite` recovers.
+- The journal does **not** make concurrent runs on the same output safe.
+- A schema-1 report can still be replaced with `--overwrite`, but it lists
+  no artifacts, so its `.md` must first be moved.
 
 ### Models (pinned)
 
@@ -2123,11 +2148,30 @@ sufficient chunks (the drill's exercise list, or the exercise paragraph that
 names its drill). Each query reports how many groups were found in the top 5,
 and **Complete@5** counts queries where all of them were.
 
+Labels are checked against **every** supplied checkpoint before any model is
+loaded. Every required evidence group of a labelled query must have a chunk
+for that checkpoint's chunker configuration. A checkpoint from a different
+configuration (another chunk size or chunking-rules version) is rejected, so
+groups are never silently dropped from a denominator. A query with no
+evidence groups is intentionally unlabelled and reported as such.
+
 For the three queries on chunks over MiniLM's 256 tokens (q08–q10), the query
 set stores the character offset where the answer ends (an offset, not text).
 The runner reports whether that point fell inside the model's token window
 (**answer visibility**), separately from whether the original chunk was
-retrieved. A chunk whose answer was cut from the embedding input still counts
+retrieved.
+
+- The offset is first placed in the embedding input. In normalized mode it is
+  mapped through the dot-leader replacement; an offset inside a leader needs
+  the whole replacement.
+- The complete input, prompt included, is tokenized with the tokenizer's
+  offset mapping, both without truncation and with it as the encoder applies
+  it.
+- The answer is visible only if the token covering its last character
+  survives truncation.
+
+Anything that cannot be determined is reported as unknown with a reason,
+never as visible. Each run counts checked, visible, cut and unknown. A chunk whose answer was cut from the embedding input still counts
 as evidence when retrieved, because the chunk returned to the user holds the
 answer.
 
@@ -2153,8 +2197,11 @@ count), the query set version and hash, models (revision, license and its
 source, tokenizer, instructions, device, batch size, load time), token
 analysis for every model, input mode and checkpoint, and per run:
 configuration, warnings, status, truncation, fingerprint, embedding checks,
-retrieval metrics and performance. It contains ids, numbers and section
-slugs only, never source text or vectors.
+retrieval metrics, answer visibility and performance. Its `artifacts` section
+lists every companion file written, with its SHA-256; embeddings also carry
+shape, dtype and the run's collection fingerprint. It contains ids, numbers,
+section slugs and file names only, never source text or vectors. Report
+schema: `aft-010-embedding-report/2`.
 
 Performance figures separate model loading, document encoding (after one
 warm-up batch; a single timed run), query encoding (2 warm-ups and 20
@@ -2221,8 +2268,10 @@ What the numbers show, with ten queries (one query moves a rate by 0.1):
   retrieved the drill's exercise list (evidence) without the exercise's own
   section (identity).
 - **Answer visibility:** every labelled answer was inside the token window
-  in every run. q09's answer ends at about token 245 of 256, so only its
-  figure caption was cut. No result here depended on truncated text.
+  in every run: 33 checked, 33 visible, 0 cut, 0 unknown. With contextual or
+  normalized input, the token covering the end of q09's answer is token 244
+  of 256 (counting the leading special token) and survives truncation, so
+  only the figure caption was cut. No result here depended on truncated text.
 
 **Recommendations (provisional):**
 - Model: BGE Small with normalized contextual input at 512 tokens, which
@@ -2260,6 +2309,8 @@ is set and both pinned models are cached.
   ATP 7-22.02 only.
 - MiniLM at 512 tokens is beyond its configured default.
 - Timings are single runs on one machine.
+- Output files are each atomic, but not as a set (see Usage); concurrent runs
+  on the same output are not supported.
 - Importing the runner still loads PyMuPDF through `backend.ingestion`
   (see the licensing review); separating them is AFT-011.
 

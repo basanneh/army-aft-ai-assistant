@@ -82,8 +82,11 @@ def main(argv: Sequence[str] | None = None, *, loader=None) -> int:
     )
 
     runs = MATRICES[args.matrix]
-    if args.runs:
+    if args.runs is not None:
         wanted = {r.strip() for r in args.runs.split(",") if r.strip()}
+        if not wanted:
+            logger.error("--runs selects no run ids")
+            return 2
         unknown = wanted - {r.run_id for r in runs}
         if unknown:
             logger.error(
@@ -91,6 +94,9 @@ def main(argv: Sequence[str] | None = None, *, loader=None) -> int:
             )
             return 2
         runs = tuple(r for r in runs if r.run_id in wanted)
+    if not runs:
+        logger.error("no runs selected")
+        return 2
     if args.command == "run" and args.query_repeats < 1:
         logger.error("--query-repeats must be at least 1")
         return 2
@@ -114,7 +120,6 @@ def main(argv: Sequence[str] | None = None, *, loader=None) -> int:
     output = args.output
     protected = [*args.checkpoint, *([args.queries] if args.queries else [])]
     try:
-        output.parent.mkdir(parents=True, exist_ok=True)
         check_outputs(
             output,
             [r.run_id for r in runs],
