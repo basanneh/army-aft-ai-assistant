@@ -1,0 +1,227 @@
+{
+  "version": "1",
+  "status": "reviewed and approved 2026-12-13 (C7-C9)",
+  "description": "AFT-010 exploratory query set. identity_sections: the exercise or drill sections the query is about (exercise identity). evidence_groups: manually reviewed answer-bearing chunks; every group is required for complete evidence, and any one chunk of a group satisfies it (chunk ids are per chunking strategy). answer_end_offsets: character offset in a chunk's text where the answer ends, used to check whether the answer was inside the embedding model's token window. Notes are paraphrases; no source text is stored.",
+  "queries": [
+    {
+      "id": "q01",
+      "query": "How do I perform the turn and lunge exercise?",
+      "category": "direct-exercise",
+      "identity_sections": [
+        "chapter-5/conditioning-drills/1-turn-and-lunge"
+      ],
+      "evidence_groups": [
+        {
+          "label": "starting position and counts 1-3",
+          "chunk_ids": [
+            "b233403caccefacb863043309fff8dfa:chapter-5/conditioning-drills/1-turn-and-lunge@0-957",
+            "b62b19cbd433141e0e75e89b4b73abcd:chapter-5/conditioning-drills/1-turn-and-lunge@0-1000",
+            "f8e65d82607f386a6ddb99b49539bacb:chapter-5/conditioning-drills/1-turn-and-lunge@0-1000"
+          ]
+        },
+        {
+          "label": "count 4 and repetitions",
+          "chunk_ids": [
+            "b233403caccefacb863043309fff8dfa:chapter-5/conditioning-drills/1-turn-and-lunge@957-1217",
+            "b62b19cbd433141e0e75e89b4b73abcd:chapter-5/conditioning-drills/1-turn-and-lunge@1000-1217",
+            "f8e65d82607f386a6ddb99b49539bacb:chapter-5/conditioning-drills/1-turn-and-lunge@850-1217"
+          ]
+        }
+      ],
+      "evidence_note": "Starting position and counts 1-4 (split across chunks)."
+    },
+    {
+      "id": "q02",
+      "query": "What is the first exercise in Conditioning Drill 2?",
+      "category": "exercise-order",
+      "identity_sections": [
+        "chapter-5/conditioning-drills/1-turn-and-lunge"
+      ],
+      "evidence_groups": [
+        {
+          "label": "first exercise of CD2 (either source suffices)",
+          "chunk_ids": [
+            "b233403caccefacb863043309fff8dfa:chapter-5/conditioning-drills/5-single-leg-push-up-modified/conditioning-drill-2-cd2@0-310",
+            "b62b19cbd433141e0e75e89b4b73abcd:chapter-5/conditioning-drills/5-single-leg-push-up-modified/conditioning-drill-2-cd2@0-310",
+            "f8e65d82607f386a6ddb99b49539bacb:chapter-5/conditioning-drills/5-single-leg-push-up-modified/conditioning-drill-2-cd2@0-310",
+            "b233403caccefacb863043309fff8dfa:chapter-5/conditioning-drills/1-turn-and-lunge@0-957",
+            "b62b19cbd433141e0e75e89b4b73abcd:chapter-5/conditioning-drills/1-turn-and-lunge@0-1000",
+            "f8e65d82607f386a6ddb99b49539bacb:chapter-5/conditioning-drills/1-turn-and-lunge@0-1000"
+          ]
+        }
+      ],
+      "evidence_note": "CD2 exercise list in order; Turn and Lunge paragraph naming it first."
+    },
+    {
+      "id": "q03",
+      "query": "How do I perform the modified rower?",
+      "category": "modified-exercise",
+      "identity_sections": [
+        "chapter-3/preparation-drills/4-rower-modified"
+      ],
+      "evidence_groups": [
+        {
+          "label": "answer-bearing chunk",
+          "chunk_ids": [
+            "b233403caccefacb863043309fff8dfa:chapter-3/preparation-drills/4-rower-modified@0-749",
+            "b62b19cbd433141e0e75e89b4b73abcd:chapter-3/preparation-drills/4-rower-modified@0-749",
+            "f8e65d82607f386a6ddb99b49539bacb:chapter-3/preparation-drills/4-rower-modified@0-749"
+          ]
+        }
+      ],
+      "evidence_note": "Modified starting position and counts."
+    },
+    {
+      "id": "q04",
+      "query": "What is the starting position for the high jumper?",
+      "category": "instructional-detail",
+      "identity_sections": [
+        "chapter-3/preparation-drills/3-high-jumper"
+      ],
+      "evidence_groups": [
+        {
+          "label": "answer-bearing chunk",
+          "chunk_ids": [
+            "b233403caccefacb863043309fff8dfa:chapter-3/preparation-drills/3-high-jumper@0-987",
+            "b62b19cbd433141e0e75e89b4b73abcd:chapter-3/preparation-drills/3-high-jumper@0-1000",
+            "f8e65d82607f386a6ddb99b49539bacb:chapter-3/preparation-drills/3-high-jumper@0-1000"
+          ]
+        }
+      ],
+      "evidence_note": "Starting-position sentence of the standard High Jumper."
+    },
+    {
+      "id": "q05",
+      "query": "How do I perform the second exercise in the Guerilla Drill?",
+      "category": "exercise-order",
+      "identity_sections": [
+        "chapter-6/climbing-and-guerilla-drills/2-lunge-walk"
+      ],
+      "evidence_groups": [
+        {
+          "label": "answer-bearing chunk",
+          "chunk_ids": [
+            "b233403caccefacb863043309fff8dfa:chapter-6/climbing-and-guerilla-drills/2-lunge-walk@0-827",
+            "b62b19cbd433141e0e75e89b4b73abcd:chapter-6/climbing-and-guerilla-drills/2-lunge-walk@0-827",
+            "f8e65d82607f386a6ddb99b49539bacb:chapter-6/climbing-and-guerilla-drills/2-lunge-walk@0-827"
+          ]
+        }
+      ],
+      "evidence_note": "Lunge Walk paragraph naming it second, with its steps."
+    },
+    {
+      "id": "q06",
+      "query": "Which drill includes the turn and lunge?",
+      "category": "drill-group",
+      "identity_sections": [
+        "chapter-5/conditioning-drills/5-single-leg-push-up-modified/conditioning-drill-2-cd2",
+        "chapter-5/conditioning-drills/1-turn-and-lunge"
+      ],
+      "evidence_groups": [
+        {
+          "label": "CD2 contains the Turn and Lunge (either source suffices)",
+          "chunk_ids": [
+            "b233403caccefacb863043309fff8dfa:chapter-5/conditioning-drills/5-single-leg-push-up-modified/conditioning-drill-2-cd2@0-310",
+            "b62b19cbd433141e0e75e89b4b73abcd:chapter-5/conditioning-drills/5-single-leg-push-up-modified/conditioning-drill-2-cd2@0-310",
+            "f8e65d82607f386a6ddb99b49539bacb:chapter-5/conditioning-drills/5-single-leg-push-up-modified/conditioning-drill-2-cd2@0-310",
+            "b233403caccefacb863043309fff8dfa:chapter-5/conditioning-drills/1-turn-and-lunge@0-957",
+            "b62b19cbd433141e0e75e89b4b73abcd:chapter-5/conditioning-drills/1-turn-and-lunge@0-1000",
+            "f8e65d82607f386a6ddb99b49539bacb:chapter-5/conditioning-drills/1-turn-and-lunge@0-1000"
+          ]
+        }
+      ],
+      "evidence_note": "CD2 exercise list; Turn and Lunge paragraph naming CD2."
+    },
+    {
+      "id": "q07",
+      "query": "How is the high jumper modified?",
+      "category": "modified-exercise",
+      "identity_sections": [
+        "chapter-3/preparation-drills/3-high-jumper-modified"
+      ],
+      "evidence_groups": [
+        {
+          "label": "answer-bearing chunk",
+          "chunk_ids": [
+            "b233403caccefacb863043309fff8dfa:chapter-3/preparation-drills/3-high-jumper-modified@0-892",
+            "b62b19cbd433141e0e75e89b4b73abcd:chapter-3/preparation-drills/3-high-jumper-modified@0-892",
+            "f8e65d82607f386a6ddb99b49539bacb:chapter-3/preparation-drills/3-high-jumper-modified@0-892"
+          ]
+        }
+      ],
+      "evidence_note": "What may be reduced, and the modified movement."
+    },
+    {
+      "id": "q08",
+      "query": "How many exercises are in the Preparation Drill?",
+      "category": "drill-group",
+      "identity_sections": [
+        "chapter-3/preparation-drills/the-preparation-drill"
+      ],
+      "evidence_groups": [
+        {
+          "label": "answer-bearing chunk",
+          "chunk_ids": [
+            "b233403caccefacb863043309fff8dfa:chapter-3/preparation-drills/the-preparation-drill@0-925",
+            "b62b19cbd433141e0e75e89b4b73abcd:chapter-3/preparation-drills/the-preparation-drill@0-925",
+            "f8e65d82607f386a6ddb99b49539bacb:chapter-3/preparation-drills/the-preparation-drill@0-925"
+          ]
+        }
+      ],
+      "answer_end_offsets": {
+        "b233403caccefacb863043309fff8dfa:chapter-3/preparation-drills/the-preparation-drill@0-925": 296,
+        "b62b19cbd433141e0e75e89b4b73abcd:chapter-3/preparation-drills/the-preparation-drill@0-925": 296,
+        "f8e65d82607f386a6ddb99b49539bacb:chapter-3/preparation-drills/the-preparation-drill@0-925": 296
+      },
+      "evidence_note": "Drill introduction giving the count and the list (chunk is over 256 MiniLM tokens)."
+    },
+    {
+      "id": "q09",
+      "query": "How many times should the 8-count foot strike be repeated?",
+      "category": "previously-oversized",
+      "identity_sections": [
+        "chapter-7/running-drills/3-8-count-foot-strike"
+      ],
+      "evidence_groups": [
+        {
+          "label": "answer-bearing chunk",
+          "chunk_ids": [
+            "b233403caccefacb863043309fff8dfa:chapter-7/running-drills/3-8-count-foot-strike@0-977",
+            "b62b19cbd433141e0e75e89b4b73abcd:chapter-7/running-drills/3-8-count-foot-strike@0-977",
+            "f8e65d82607f386a6ddb99b49539bacb:chapter-7/running-drills/3-8-count-foot-strike@0-977"
+          ]
+        }
+      ],
+      "answer_end_offsets": {
+        "b233403caccefacb863043309fff8dfa:chapter-7/running-drills/3-8-count-foot-strike@0-977": 883,
+        "b62b19cbd433141e0e75e89b4b73abcd:chapter-7/running-drills/3-8-count-foot-strike@0-977": 883,
+        "f8e65d82607f386a6ddb99b49539bacb:chapter-7/running-drills/3-8-count-foot-strike@0-977": 883
+      },
+      "evidence_note": "Repetition range near the end of a chunk over 256 MiniLM tokens (contextual input); the answer ends at about token 245, so only the figure caption is cut at 256."
+    },
+    {
+      "id": "q10",
+      "query": "What does the Recovery Drill include?",
+      "category": "previously-oversized",
+      "identity_sections": [
+        "chapter-16/recovery-drills/the-recovery-drill"
+      ],
+      "evidence_groups": [
+        {
+          "label": "answer-bearing chunk",
+          "chunk_ids": [
+            "b233403caccefacb863043309fff8dfa:chapter-16/recovery-drills/the-recovery-drill@0-966",
+            "b62b19cbd433141e0e75e89b4b73abcd:chapter-16/recovery-drills/the-recovery-drill@0-966",
+            "f8e65d82607f386a6ddb99b49539bacb:chapter-16/recovery-drills/the-recovery-drill@0-966"
+          ]
+        }
+      ],
+      "answer_end_offsets": {
+        "b233403caccefacb863043309fff8dfa:chapter-16/recovery-drills/the-recovery-drill@0-966": 251,
+        "b62b19cbd433141e0e75e89b4b73abcd:chapter-16/recovery-drills/the-recovery-drill@0-966": 251,
+        "f8e65d82607f386a6ddb99b49539bacb:chapter-16/recovery-drills/the-recovery-drill@0-966": 251
+      },
+      "evidence_note": "Recovery Drill introduction (chunk is over 256 MiniLM tokens)."
+    }
+  ]
+}

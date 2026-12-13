@@ -1989,6 +1989,280 @@ Recursive strategy, 1000 characters:
   no chapter line rather than a guessed one.
 - **Validated on one real publication only** (ATP 7-22.02).
 
+## Embedding Experiments
+
+AFT-010 adds a reproducible **experiment runner** (`backend.embedding_experiments`)
+that compares embedding models, sequence limits, input modes and chunking
+strategies on contextual checkpoints (schema 2.5). It is exploratory: it is
+not the production embedding service (AFT-011), stores nothing in a vector
+database, and its retrieval metrics come from about 10 manually reviewed
+queries, not a formal evaluation (AFT-015).
+
+### Setup
+
+The model libraries live in a separate `embeddings` dependency group, so
+production dependencies are unchanged. PyTorch comes from the CPU-only wheel
+index (no CUDA libraries).
+
+```bash
+# From backend/
+uv sync --group embeddings
+```
+
+A plain `uv sync` removes the group again (which also breaks notebook 08
+until the group is re-synced).
+
+### Usage
+
+```bash
+# Contextual checkpoints for the other chunking strategies (AFT-009 CLI)
+uv run python -m backend.ingestion contextualize \
+    ../data/processed/atp-7-22-02.fixed-1000.chunked.json \
+    --output ../data/processed/atp-7-22-02.fixed-1000.contextual.json
+uv run python -m backend.ingestion contextualize \
+    ../data/processed/atp-7-22-02.sliding-1000-150.chunked.json \
+    --output ../data/processed/atp-7-22-02.sliding-1000-150.contextual.json
+
+# Token analysis only (no encoding, no query set needed)
+uv run --group embeddings python -m backend.embedding_experiments tokens --offline \
+    --checkpoint ../data/processed/atp-7-22-02.recursive-1000.contextual.json \
+    --checkpoint ../data/processed/atp-7-22-02.fixed-1000.contextual.json \
+    --checkpoint ../data/processed/atp-7-22-02.sliding-1000-150.contextual.json \
+    --output ../data/processed/experiments/aft-010.tokens.json
+
+# The experiment matrix (--matrix quick runs r03, r04 and r07 only)
+uv run --group embeddings python -m backend.embedding_experiments run --offline \
+    --checkpoint ../data/processed/atp-7-22-02.recursive-1000.contextual.json \
+    --checkpoint ../data/processed/atp-7-22-02.fixed-1000.contextual.json \
+    --checkpoint ../data/processed/atp-7-22-02.sliding-1000-150.contextual.json \
+    --matrix full [--runs r04,r07] [--overwrite] [--save-embeddings]
+```
+
+The runner writes `REPORT.json` and a `REPORT.md` summary, by default
+`data/processed/experiments/aft-010.report.json` (git-ignored).
+`--save-embeddings` also writes one `REPORT.<run>.npy` per successful run
+(saved with `allow_pickle=False`). `--offline` uses only cached model files;
+without it, models are fetched once from the Hugging Face Hub at their pinned
+revisions. Exit codes: 0 on success (a run may still be reported as
+*blocked*), 1 on invalid input, a refused output or a failed check, 2 for
+invalid arguments.
+
+### Models (pinned)
+
+| Key | Model | Revision | License (model card) | Default / max tokens | Query instruction |
+| --- | --- | --- | --- | --- | --- |
+| `minilm` | `sentence-transformers/all-MiniLM-L6-v2` | `1110a243…` | Apache-2.0 | 256 / 512 | none |
+| `bge-small` | `BAAI/bge-small-en-v1.5` | `5c38ec7c…` | MIT | 512 / 512 | `Represent this sentence for searching relevant passages: ` |
+
+Both produce 384-dimensional float32 vectors. Models load on CPU with
+`trust_remote_code=False` and safetensors weights only, and each loaded
+model is checked against its spec (dimensions, position limit). A sequence
+limit above the model's configured default (MiniLM at 512) is allowed but
+recorded as a warning: quality beyond the trained default is unverified.
+
+### Input modes and normalization
+
+| Mode | Input |
+| --- | --- |
+| `raw` | the chunk `text` |
+| `contextual` | the AFT-009 `embedding_text` (context prefix + exact text) |
+| `normalized` | `embedding_text` with normalization `v1` applied |
+
+Normalization `v1` replaces each run of three or more dots with one space,
+**only in `contents`-class chunks** (table-of-contents dot leaders). Every dot
+run in ATP 7-22.02 is in a contents chunk, and exercise text is never
+changed. Inputs are new strings: chunk ids, text, hashes and citation
+metadata in the checkpoint are never modified.
+
+### Truncation policy
+
+Token counts use each model's own tokenizer, **with** special tokens and
+**without** truncation, before anything is encoded. Each run of the matrix
+either `allow`s truncation (runs r01–r03 and r05–r06, which use
+unnormalized text or MiniLM's 256 default) or `forbid`s it. An `allow` run
+reports every truncated chunk id and the number of tokens discarded. A
+`forbid` run with any oversized input is reported as `blocked` and not
+encoded; no chunk is ever dropped, shortened or rewritten.
+
+### Experiment matrix
+
+| Run | Model | Tokens | Input | Chunking | Truncation |
+| --- | --- | --- | --- | --- | --- |
+| r01 | MiniLM | 256 | raw | recursive | allow |
+| r02 | MiniLM | 256 | contextual | recursive | allow |
+| r03 | MiniLM | 256 | normalized | recursive | allow |
+| r04 | MiniLM | 512 | normalized | recursive | forbid |
+| r05 | BGE | 512 | raw | recursive | allow |
+| r06 | BGE | 512 | contextual | recursive | allow |
+| r07 | BGE | 512 | normalized | recursive | forbid |
+| r08–r09 | BGE | 512 | normalized | fixed, sliding | forbid |
+| r10–r11 | MiniLM | 512 | normalized | fixed, sliding | forbid |
+
+Chunking comparisons change only the checkpoint; model, limit, input mode and
+batch size stay the same.
+
+### Evaluation
+
+The query set (`queries.v1.json`, 10 queries) covers direct, modified,
+drill-group, ordering and instructional-detail questions, including chunks
+that exceed MiniLM's 256 tokens. Two measures are kept separate:
+
+- **Exercise identity:** a result is a hit if its `section_id` is a labelled
+  section or below it. Section ids are the same for every chunking strategy.
+- **Answer evidence:** a result is a hit if it is one of the manually
+  reviewed chunks that contain the answer. Chunk ids differ by strategy, so
+  each strategy has its own labels.
+
+Both report Hit@1, Hit@3, Hit@5, MRR@5 and per-query ranks. Neither measures
+whether an answer is correct, nor end-to-end RAG accuracy.
+
+Answer evidence is labelled as **groups**: every group is required, and any
+one chunk in a group satisfies it. q01's instructions span two chunks (two
+required groups); q02 and q06 have one group with two independently
+sufficient chunks (the drill's exercise list, or the exercise paragraph that
+names its drill). Each query reports how many groups were found in the top 5,
+and **Complete@5** counts queries where all of them were.
+
+For the three queries on chunks over MiniLM's 256 tokens (q08–q10), the query
+set stores the character offset where the answer ends (an offset, not text).
+The runner reports whether that point fell inside the model's token window
+(**answer visibility**), separately from whether the original chunk was
+retrieved. A chunk whose answer was cut from the embedding input still counts
+as evidence when retrieved, because the chunk returned to the user holds the
+answer.
+
+**Contents interference** counts table-of-contents chunks in each top 5, and
+the queries where one outranks the first exercise-identity hit.
+
+### Compatibility and validation
+
+Every document collection carries a fingerprint: model id and revision,
+sequence limit, tokenizer and lower-casing, query and document
+instructions, input mode and normalization version, vector normalization,
+dimensions and dtype, the input checkpoint SHA-256 and a SHA-256 of the
+ordered chunk ids. A query is searched only against a collection whose model
+configuration matches. Document and query vectors are checked for shape,
+float32 dtype, finite values and unit length, and vectors must align with the
+checkpoint's chunk order.
+
+### Report
+
+The JSON report records the environment (CPU, memory, Python and library
+versions, offline mode), inputs (file, SHA-256, chunker configuration, chunk
+count), the query set version and hash, models (revision, license and its
+source, tokenizer, instructions, device, batch size, load time), token
+analysis for every model, input mode and checkpoint, and per run:
+configuration, warnings, status, truncation, fingerprint, embedding checks,
+retrieval metrics and performance. It contains ids, numbers and section
+slugs only, never source text or vectors.
+
+Performance figures separate model loading, document encoding (after one
+warm-up batch; a single timed run), query encoding (2 warm-ups and 20
+repeats per query; median and p95) and exact ranking (100 repeats per query).
+Peak RSS is the process high-water mark, not per-model memory. Single runs on
+one laptop CPU are not reliable evidence of performance differences.
+
+### Results on ATP 7-22.02 (token analysis)
+
+Normalized inputs need 33.46% fewer tokens than contextual ones on the
+recursive chunking (151,646 → 100,898 tokens; fixed 33.52%, sliding 35.40%).
+At 512 tokens, every normalized input fits for all three chunking strategies
+(longest 406, 401 and 419 tokens). Raw and contextual inputs still have 72–83
+chunks over 512 tokens, all of them `contents`-class (dot-leader) chunks.
+With MiniLM at 256 tokens, 24 normalized recursive chunks are over the limit.
+
+### Results on ATP 7-22.02 (retrieval, 10 queries, exploratory)
+
+Full matrix, offline, pinned revisions, 2026-12-13; all 11 runs completed,
+none blocked. Every collection is 384-dimensional float32: 1.0 MB for 667
+recursive chunks (about 1.5 KB per chunk).
+
+| Run | Model, tokens | Input | Chunking | Truncated chunks | Id Hit@1 / @5 | Id MRR@5 | Ev Hit@5 | Complete@5 | Encode s | Query ms (median) |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| r01 | MiniLM, 256 | raw | recursive | 88 | 0.3 / 0.8 | 0.478 | 0.9 | 0.8 | 49.1 | 16.8 |
+| r02 | MiniLM, 256 | contextual | recursive | 103 | 0.6 / 0.7 | 0.650 | 0.6 | 0.5 | 46.6 | 10.8 |
+| r03 | MiniLM, 256 | normalized | recursive | 24 | 0.6 / 0.7 | 0.650 | 0.6 | 0.5 | 31.4 | 10.9 |
+| r04 | MiniLM, 512 | normalized | recursive | 0 | 0.6 / 0.7 | 0.650 | 0.6 | 0.5 | 35.7 | 11.0 |
+| r05 | BGE, 512 | raw | recursive | 76 | 0.5 / 0.9 | 0.653 | 1.0 | 0.9 | 129.7 | 23.0 |
+| r06 | BGE, 512 | contextual | recursive | 76 | 0.6 / 0.9 | 0.717 | 0.9 | 0.9 | 130.2 | 23.0 |
+| r07 | BGE, 512 | normalized | recursive | 0 | 0.6 / 0.9 | 0.717 | 0.9 | 0.9 | 73.1 | 23.3 |
+| r08 | BGE, 512 | normalized | fixed | 0 | 0.6 / 0.9 | 0.725 | 0.9 | 0.9 | 68.4 | 24.3 |
+| r09 | BGE, 512 | normalized | sliding | 0 | 0.6 / 0.9 | 0.733 | 0.9 | 0.9 | 75.5 | 24.5 |
+| r10 | MiniLM, 512 | normalized | fixed | 0 | 0.6 / 0.6 | 0.600 | 0.6 | 0.5 | 33.1 | 11.0 |
+| r11 | MiniLM, 512 | normalized | sliding | 0 | 0.5 / 0.7 | 0.545 | 0.7 | 0.6 | 37.1 | 11.0 |
+
+What the numbers show, with ten queries (one query moves a rate by 0.1):
+
+- **Model:** BGE Small found the right exercise in the top 5 for 9 of 10
+  queries, against 7 for MiniLM with the same inputs (r07 vs r04), and found
+  complete evidence for 9 against 5. With contextual inputs, MiniLM missed q10 in every
+  run and q05 (the second exercise of the Guerilla Drill) in four of five. BGE costs about
+  twice the encoding time and query latency (23 ms vs 11 ms median), with
+  the same dimensions and storage.
+- **Context prefix:** it helped on top-1 for both models (MiniLM Hit@1
+  0.3 → 0.6, BGE MRR@5 0.653 → 0.717) but also moved some answers out of
+  the top 5 (MiniLM Hit@5 0.8 → 0.7; answer evidence 0.9 → 0.6).
+- **Normalization** left the ranks of the relevant results (exercise
+  identity and answer evidence) unchanged for every query, for both models,
+  so every metric above is the same as with the contextual input. It removed
+  all truncation at 512 tokens and cut BGE encoding from 130 s to 73 s. The
+  rest of the top 5 did change: other results were replaced in 4 of 10
+  queries for MiniLM and 2 of 10 for BGE, mostly by table-of-contents chunks
+  (mean contents chunks per top 5: MiniLM 0.1 → 0.5, BGE 0 → 0.2). For BGE
+  none of them outranked the correct exercise.
+- **MiniLM at 512 vs 256 tokens** (r04 vs r03): identical relevant-result
+  ranks and identical top 5 lists on all queries.
+- **Chunking:** for BGE, recursive, fixed and sliding are within one query
+  of each other (MRR@5 0.717, 0.725, 0.733). For MiniLM, fixed and sliding
+  were worse.
+- **Failures:** q08 ("How many exercises are in the Preparation Drill?")
+  missed in 10 of 11 runs. The top results were other Preparation Drill and
+  chapter 1 overview chunks that do not state the count. q02 often
+  retrieved the drill's exercise list (evidence) without the exercise's own
+  section (identity).
+- **Answer visibility:** every labelled answer was inside the token window
+  in every run. q09's answer ends at about token 245 of 256, so only its
+  figure caption was cut. No result here depended on truncated text.
+
+**Recommendations (provisional):**
+- Model: BGE Small with normalized contextual input at 512 tokens, which
+  needs no truncation on this corpus.
+- Chunking: keep recursive. Fixed and sliding showed no meaningful gain, and
+  sliding stores overlapping text.
+- Contents interference: treat it as something to watch, for example by
+  down-weighting or filtering `contents` chunks during retrieval. Whether to
+  do so is AFT-015's decision, not this one's.
+- None of this is enough to select a production model. A larger, formal
+  evaluation (AFT-015) is needed first.
+
+Timings are single runs on an i7-7600U laptop CPU (4 threads) and are not
+reliable evidence of performance differences. Exact ranking over 667 vectors
+took about 0.06 ms (median). The process's peak memory (high-water mark)
+reached 970 MiB. Load time includes the first import of the libraries (6.6 s
+for the first model, 0.2 s for the second).
+
+### Tests
+
+```bash
+uv run pytest tests/test_embedding_experiments.py           # fake models, no downloads
+AFT_EMBEDDING_MODELS=1 uv run --group embeddings pytest -m integration \
+    tests/test_embedding_experiments_integration.py         # real models, offline
+```
+
+The unit tests use a fake tokenizer and encoder and need only NumPy (also in
+the dev group). The real-model test runs only when `AFT_EMBEDDING_MODELS=1`
+is set and both pinned models are cached.
+
+### Limitations
+
+- About 10 queries; the metrics are exploratory, not statistically meaningful.
+- Labels were drafted from the checkpoints and reviewed by hand; they cover
+  ATP 7-22.02 only.
+- MiniLM at 512 tokens is beyond its configured default.
+- Timings are single runs on one machine.
+- Importing the runner still loads PyMuPDF through `backend.ingestion`
+  (see the licensing review); separating them is AFT-011.
+
 ## Frontend
 
 The browser client lives in [`frontend/`](frontend/). Setup, commands,
