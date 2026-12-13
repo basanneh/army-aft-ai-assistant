@@ -118,6 +118,50 @@ Both are to be confirmed with Artifex.
 - The `LICENSE` holder and `pyproject.toml` license metadata completed. This is a license-metadata change and needs explicit approval.
 - The check repeated on every dependency upgrade.
 
+### 8a. Embedding experiment dependencies and models (AFT-010, added 2026-12-13)
+
+**Verified** (package metadata, lockfile and the model cards in the local
+Hugging Face cache, at the pinned revisions):
+- The ML packages are in a separate `embeddings` dependency group, not in
+  the production `dependencies`. PyTorch is the CPU-only wheel
+  (`torch 2.15.0+cpu` from download.pytorch.org/whl/cpu): the same version
+  as before, without the CUDA and Triton packages.
+- `all-MiniLM-L6-v2` at `1110a243fdf4706b3f48f1d95db1a4f5529b4d41`: the
+  model card front matter says `license: apache-2.0`. The snapshot has no
+  LICENSE or NOTICE file.
+- `bge-small-en-v1.5` at `5c38ec7c405ec4b44b94cc5a9bb96e735b38267a`: the
+  model card front matter says `license: mit`. The snapshot has no LICENSE
+  file, so there is no copyright line to reproduce.
+- Both models use safetensors weights and no custom code; they load with
+  `trust_remote_code=False`.
+- Direct libraries:
+
+  | Package | Version | License metadata |
+  | --- | --- | --- |
+  | sentence-transformers | 6.3.0 | Apache-2.0, ships a `NOTICE.txt` |
+  | torch | 2.15.0+cpu | Apache-2.0 and bundled permissive licenses (BSD-2/3, BSL-1.0, ISC, MIT, Zlib, LLVM exception) |
+  | transformers | 5.27.1 | Apache 2.0 |
+  | huggingface-hub | 2.7.0 | Apache-2.0 |
+  | tokenizers | 0.23.3 | Apache classifier only; no license file installed |
+  | safetensors | 0.8.0 | Apache classifier only |
+  | numpy | 2.5.5 | BSD-3-Clause and others |
+
+- Transitive packages needing attention: `tqdm` is MPL-2.0 AND MIT;
+  `kernels` (Apache-2.0 metadata) installs no license file. The other added
+  packages report BSD, MIT, ISC or Apache-2.0.
+
+**Legal questions (not resolved here):**
+- Whether the model-card license alone is enough to distribute or deploy
+  the weights, given that neither snapshot contains a license file.
+- The terms of the training data behind both models, which the model
+  licenses do not settle.
+- The Apache-2.0 `NOTICE` obligations (sentence-transformers) and the
+  MPL-2.0 file obligations (tqdm) if these packages are ever shipped.
+
+**Not changed:** the repository license, PyMuPDF, and the production
+dependencies. Separating the ingestion and runtime imports is still
+AFT-011.
+
 ## 9. Docling: an alternative to investigate
 
 **Proposed investigation only (no decision):** Docling is a candidate PDF extractor that would avoid AGPL code. To evaluate it:

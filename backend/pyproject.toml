@@ -25,10 +25,27 @@ build-backend = "uv_build"
 dev = [
     "ipykernel>=7.4.0",
     "jupyter>=1.1.1",
+    "numpy>=2.5,<3",
     "pytest>=9.2.0",
     "pytest-cov>=7.1.0",
     "ruff>=0.17.6",
 ]
+# Embedding experiments (AFT-010) only: not a production runtime dependency.
+# Install with `uv sync --group embeddings`; run with `uv run --group embeddings`.
+embeddings = [
+    "numpy>=2.5,<3",
+    "sentence-transformers>=6.3,<7",
+    "torch>=2.15,<2.16",
+]
+
+# CPU-only PyTorch wheels (no CUDA libraries), used only for the embeddings group.
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[tool.uv.sources]
+torch = [{ index = "pytorch-cpu" }]
 
 # Ruff configuration
 [tool.ruff]
