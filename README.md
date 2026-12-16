@@ -142,6 +142,10 @@ needs (FastAPI, Pydantic, Uvicorn); it no longer includes PyMuPDF (AFT-011).
 | `pdf` | `pymupdf` (with PyMuPDF4LLM), for PDF extraction and the ingestion CLI | Yes (default group) |
 | `embeddings` | sentence-transformers, CPU-only torch, NumPy | No: add `--group embeddings` |
 
+NumPy is in `dev` and `embeddings`, not in `[project].dependencies`:
+importing `backend.embeddings` (or the experiment modules, which import it)
+needs one of those groups.
+
 `uv sync` and `uv run` therefore behave as before for development. An
 environment for the embedding runtime leaves the `pdf` group out; see
 [Embedding Service](#embedding-service).
@@ -1700,6 +1704,14 @@ A large input that stays within every limit can therefore still need several
 times its size in memory. These allocation risks, including the double
 serialization, are AFT-029 technical debt.
 
+**Flaky timing test (found during AFT-011, 2026-12-16).**
+`tests/test_chunking.py::test_pathological_documents_are_linear` compares
+wall-clock times (`large / small < 6`). Under CPU load it failed in 2 of about
+5 runs, on different cases (`many-sections`, `list`), and passed on the others
+and in the final full suite; the chunker was not changed. It is AFT-029
+technical debt (for example, take the minimum of several repeats, or measure
+CPU time instead of wall-clock time). AFT-011 did not change the test.
+
 ### Security
 
 - **Content is untrusted data.** It is sliced and copied, never executed,
@@ -2347,7 +2359,7 @@ code; those are AFT-012 to AFT-014.
 | Setting | Default | Notes |
 | --- | --- | --- |
 | Model | `bge-small`: `BAAI/bge-small-en-v1.5` @ `5c38ec7c405ec4b44b94cc5a9bb96e735b38267a` | Provisional AFT-010 choice until AFT-015. Alternative: `minilm` (`sentence-transformers/all-MiniLM-L6-v2` @ `1110a243fdf4706b3f48f1d95db1a4f5529b4d41`) |
-| Sequence limit | 512 tokens | Checked against the model's 512 positions; MiniLM above its default 256 logs a warning |
+| Sequence limit | The model's configured default: BGE Small 512, MiniLM 256 tokens | A longer limit, up to the model's 512 positions, only when passed explicitly (`load("minilm", seq_len=512)`, the AFT-010 r04 setting); it logs a warning and is recorded in the space |
 | Batch size | 16 | 1 to 256 |
 | Device | CPU | |
 | Output | 384-dimensional, unit-normalized float32 | Cosine similarity = dot product |
@@ -2373,7 +2385,8 @@ loads with `local_files_only`, so it never downloads. A missing model raises
 never library messages, which can contain cache paths or tokens. If a Hugging
 Face library was already imported in online mode, offline mode cannot take
 effect and `load()` raises `EmbeddingConfigError` instead of silently going
-online. Offline mode is process-wide and cannot be turned off again, so
+online; that check runs before the variables are written, so a refused request
+leaves the environment (and subprocesses started later) unchanged. Offline mode is process-wide and cannot be turned off again, so
 `load(offline=False)` after it is enabled also raises `EmbeddingConfigError`:
 download in a separate process, as above.
 
@@ -2400,10 +2413,10 @@ service.space.to_dict()                        # the settings it identifies
 
 | Method | Purpose |
 | --- | --- |
-| `embed_chunks(chunks)` | **The canonical path for contextual chunks** (AFT-013 must use it). Verifies each `ContextualChunk` (text and `embedding_text` hashes; the template v1 structure: `context_chars`, at most three context lines, the blank-line separator, the chapter line, and the chunk text at the end), applies normalization version 1, then encodes all in one batch call. Row `i` belongs to `chunks[i]`. |
+| `embed_chunks(chunks)` | **The canonical path for contextual chunks** (AFT-013 must use it). Verifies each `ContextualChunk` (text and `embedding_text` hashes; the template v1 structure: `context_chars`, at most three context lines, the blank-line separator, exactly the chapter line AFT-009 builds for the chunk's chapter (`Chapter 1` never matches `Chapter 10`), and the chunk text at the end), applies normalization version 1, then encodes all in one batch call. Row `i` belongs to `chunks[i]`. |
 | `embed_documents(texts)`, `embed_document(text)` | Low-level: encode text the caller has **already prepared**, for ad-hoc encoding, tests and experiments. The service cannot check how the text was prepared, so these vectors may be stored under the fingerprint only if every text came from `document_input()`, which is what `embed_chunks` guarantees; never fill an index with them. An empty list returns a `(0, 384)` array without calling the model. |
 | `embed_query(text)` | One query. Pass the bare query; the instruction is added exactly once. |
-| `count_tokens(text, kind=...)` | The tokens the model will see, with special tokens and the prompt. |
+| `count_tokens(text, kind=...)` | The tokens the model will see, with special tokens and the prompt. The count may exceed the sequence limit (that is how callers find out), but text over 20,000 characters is rejected (`InputTooLongError`) before the tokenizer runs. |
 
 ### Validation
 
@@ -2430,10 +2443,14 @@ name inputs by index or chunk id and never contain their text.
   counter must agree with the encoder (prompt counted once), and an input of
   exactly the limit must reach the model uncut. So the token check and
   inference agree. The sequence limit is set only if construction succeeds.
-- **Before every encode:** the service re-describes the model (except the
+- **Before every encode and token count:** the service requires the model's
+  tokenizer to be the same object it counts tokens with (a replacement that
+  looks identical is still refused), re-describes the model (except the
   tokenizer hash, the one costly step) and refuses to run if the sequence
-  limit or any recorded setting has changed. The service owns its model: do
-  not share one `LoadedModel` between services.
+  limit or any recorded setting has changed. Identity and settings checks
+  cannot see changes made inside the tokenizer object itself. The service
+  owns its model: do not share one `LoadedModel` between services, or with
+  code that changes it.
 - **Prompts:** always passed explicitly, so a model's built-in default prompts
   can never be added.
 
@@ -2477,14 +2494,32 @@ AFT_EMBEDDING_MODELS=1 uv run --group embeddings pytest -m integration \
   tests/test_embedding_service_integration.py
 ```
 
-They compare production document and query vectors with the AFT-010 r07
-reference (max absolute difference 1e-5, cosine at least 0.99999) and check
-the golden fingerprint.
+They check, against `backend/tests/fixtures/aft010_quick_matrix_baseline.json`
+(the AFT-010 quick-matrix results r03, r04 and r07, extracted from the
+AFT-010 report and never regenerated from current code):
+
+- **Retrieval, always:** the AFT-010 runner reproduces every top-5 chunk id,
+  identity and evidence rank and metric, and the production service (BGE at
+  512 and MiniLM at 512) reproduces every top-5.
+- **Vectors, when the git-ignored AFT-010 `.npy` files are present and match
+  the fixture's SHA-256:** maximum absolute difference 1e-5, cosine at least
+  0.99999. Otherwise these tests are skipped and say the vectors were not
+  verified; they never fall back to comparing the service with itself.
+- **Consistency** with vectors the AFT-010 runner produces now. The runner
+  shares the code in `backend.embeddings`, so this alone cannot catch a
+  regression in that shared code.
+- The golden fingerprints of each model and limit.
+
+The fixture holds identifiers, ranks, metrics and hashes only: no publication
+text, vectors or model data. Its source report, hashes and extraction
+procedure are documented in
+[backend/tests/fixtures/README.md](backend/tests/fixtures/README.md).
 
 ### Dependency boundary (no PyMuPDF at runtime)
 
 `backend.embeddings`, checkpoint loading (`backend.ingestion.contextual`,
-`schema`) and the experiment runner import no PDF library. PyMuPDF is imported
+`schema`) and the experiment runner import no PDF library. (`backend.embeddings`
+does import NumPy, from the `embeddings` group.) PyMuPDF is imported
 only inside the two functions that open a PDF; without the `pdf` group they
 raise `PDFDependencyError` (an `ImportError`) that names the group, and the
 ingestion CLI reports it and exits with status 1. The page-count check
@@ -2521,7 +2556,10 @@ technical only. It does not resolve the AGPL or publication-rights questions
 - **Reject rather than truncate.** A truncated vector looks valid but
   represents less text than its citation claims. AFT-010 found that
   normalization makes every chunk fit 512 tokens, so rejecting costs nothing
-  on the current corpus.
+  on the current corpus with BGE Small. At MiniLM's default of 256 tokens, 24
+  recursive chunks are over the limit and `embed_chunks` rejects them (AFT-010
+  r03 truncated them instead); MiniLM needs an explicit `seq_len=512` for this
+  corpus.
 - **Prompts passed explicitly.** `encode_query` falls back to a model's
   configured `query` prompt only when no prompt is given. Passing the prompt
   every time, and never prefixing the text, means exactly one instruction.
@@ -2536,14 +2574,16 @@ technical only. It does not resolve the AGPL or publication-rights questions
 | --- | --- | --- |
 | `tests/test_embedding_service.py` | Validation, batching, prompts, configuration integrity, fingerprint, input contract, log safety (fakes) | Always |
 | `tests/test_pdf_free_runtime.py` | No PDF library imported; with `AFT_PDF_FREE_ENV=1`, the PDF-free environment loads and embeds | Always / opt-in |
-| `tests/test_embedding_service_integration.py` | Real BGE: vectors, instruction once, token boundary, AFT-010 r07 document and query regression, offline load from an empty cache | `AFT_EMBEDDING_MODELS=1` |
+| `tests/test_embedding_service_integration.py` | Real models: vectors, instruction once, token boundary, golden fingerprints, AFT-010 quick-matrix regression against the committed historical baseline (retrieval always, vectors when the saved files are present), consistency with the AFT-010 runner, offline load from an empty cache. The fixture checks run without models | `AFT_EMBEDDING_MODELS=1` |
 
 ### Limitations
 
 - BGE Small is provisional until AFT-015 evaluates retrieval on more queries.
 - CPU only, one process. Concurrent calls on one instance are not guaranteed
   safe; AFT-014 decides how to share it.
-- MiniLM at 512 tokens is beyond its configured default of 256.
+- MiniLM at 512 tokens (explicit only) is beyond its configured default of 256.
+- Query vectors have no saved AFT-010 reference; they are checked through the
+  historical top-5 rankings and against the runner's encode path.
 - The `pdf` and `embeddings` groups are uv dependency groups, not package
   extras; separate distributions or images are not built yet.
 - The import guard runs in the test suite; there is no CI workflow yet.

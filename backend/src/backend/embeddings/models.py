@@ -234,12 +234,14 @@ class LoadedModel:
 def apply_offline_mode() -> None:
     """Forbid Hub network access; must run before any Hugging Face import.
 
+    The check runs before anything is written, so a rejected call leaves
+    ``os.environ`` exactly as it was (subprocesses started later, such as a
+    model download, are not forced offline by a failed request).
+
     Raises:
         RuntimeError: huggingface_hub was already imported in online mode,
             so setting the variables now would have no effect.
     """
-    os.environ["HF_HUB_OFFLINE"] = "1"
-    os.environ["TRANSFORMERS_OFFLINE"] = "1"
     if "huggingface_hub" in sys.modules:
         from huggingface_hub import constants
 
@@ -247,6 +249,8 @@ def apply_offline_mode() -> None:
             raise RuntimeError(
                 "offline mode requested after huggingface_hub was imported online"
             )
+    os.environ["HF_HUB_OFFLINE"] = "1"
+    os.environ["TRANSFORMERS_OFFLINE"] = "1"
 
 
 def offline_mode_active() -> bool:

@@ -1,8 +1,11 @@
 """The experiment matrix (AFT-010), and the pinned models it runs.
 
 The model specs are defined in ``backend.embeddings.models`` (shared with the
-production service since AFT-011) and re-exported here. Everything here is plain data plus validation: no model library is imported,
-so these definitions can be used and tested without downloading weights.
+production service since AFT-011) and re-exported here. Everything here is
+plain data plus validation: no model library is imported, so these
+definitions can be used and tested without downloading weights. Importing it
+imports ``backend.embeddings`` and therefore NumPy (``embeddings`` or ``dev``
+group).
 """
 
 from dataclasses import dataclass

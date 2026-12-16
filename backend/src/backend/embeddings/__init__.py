@@ -5,8 +5,12 @@ provisional AFT-010 choice until AFT-015), validates every input and output,
 and identifies its embedding space with a fingerprint that later stories
 store with every vector.
 
-Importing this package loads no model library and no PDF library; the
-``embeddings`` dependency group is needed only when a model is loaded.
+Importing this package imports NumPy (vector validation and outputs), but no
+model library and no PDF library. NumPy is not a ``[project]`` dependency: it
+comes from the ``embeddings`` dependency group (or ``dev``), so an environment
+built with ``uv sync --no-default-groups`` alone cannot import this package.
+sentence-transformers and torch, also in ``embeddings``, are imported only
+when a model is loaded.
 """
 
 from backend.embeddings.inputs import (
@@ -25,7 +29,6 @@ from backend.embeddings.models import (
 )
 from backend.embeddings.service import (
     DEFAULT_MODEL,
-    DEFAULT_SEQ_LEN,
     EmbeddingService,
     InputTooLongError,
 )
@@ -37,7 +40,6 @@ from backend.embeddings.vectors import (
 
 __all__ = [
     "DEFAULT_MODEL",
-    "DEFAULT_SEQ_LEN",
     "DOCUMENT_INPUT",
     "MODELS",
     "NORMALIZATION_VERSION",

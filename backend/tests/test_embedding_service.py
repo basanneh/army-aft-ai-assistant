@@ -10,11 +10,20 @@ models.
 
 import dataclasses
 import logging
+import os
 import re
+import sys
+import types
 
 import numpy as np
 import pytest
-from embedding_fakes import DIM, FakeEncoder, FakeTokenizer, _bag_of_words
+from embedding_fakes import (
+    DIM,
+    FakeBertTokenizer,
+    FakeEncoder,
+    FakeTokenizer,
+    _bag_of_words,
+)
 from test_contextual import contextual
 from test_segmentation import one_chapter
 
@@ -31,6 +40,7 @@ from backend.embeddings import (
     ModelLoadError,
     document_input,
 )
+from backend.embeddings import models as models_module
 from backend.embeddings import service as service_module
 from backend.embeddings.models import LoadedModel, describe_model
 from backend.ingestion.schema import text_sha256
@@ -47,13 +57,17 @@ FAKE_CONFIG = {
     "bge-small": {"pooling_mode": "cls", "do_lower_case": True},
     "minilm": {"pooling_mode": "mean", "do_lower_case": False},
 }
-# Fingerprints of the fake-model spaces. They differ from the real ones only
-# through the tokenizer hash (the fake tokenizer has its own definition); the
-# real fingerprints are checked in test_embedding_service_integration.py.
+# Fingerprints of the fake-model spaces at each model's default sequence limit
+# (BGE 512, MiniLM 256). They differ from the real ones only through the
+# tokenizer hash (the fake tokenizer has its own definition); the real
+# fingerprints are checked in test_embedding_service_integration.py.
 FAKE_GOLDEN = {
     "bge-small": "ee2d1b73e4db084e144f7a2f0e4b2a8c7c37f731ac1ddea6514f5d05112cac41",
-    "minilm": "8f52598e3d668db734d53deb0c6c48d9cae2d5a3b1f052bc6537e586e5c3802f",
+    "minilm": "7d5af66da09507ac79998552b1fb00c3aa76b6d9f9921c7f256c128d0986a6f2",
 }
+# MiniLM at an explicit 512 tokens (the AFT-010 r04 setting): unchanged from
+# before the per-model default.
+FAKE_MINILM_512 = "8f52598e3d668db734d53deb0c6c48d9cae2d5a3b1f052bc6537e586e5c3802f"
 # fingerprint.model of AFT-010 run r07 (data/processed/experiments/aft-010.report.json).
 R07_MODEL_SIGNATURE = {
     "model_id": "BAAI/bge-small-en-v1.5",
@@ -199,6 +213,67 @@ def test_offline_mode_after_an_online_hub_import_is_a_config_error(monkeypatch):
         EmbeddingService.load(loader=lambda spec, *, offline: loaded(spec.key))
 
 
+def _fake_hub(monkeypatch, *, offline: bool) -> None:
+    hub = types.SimpleNamespace(constants=types.SimpleNamespace(HF_HUB_OFFLINE=offline))
+    monkeypatch.setitem(sys.modules, "huggingface_hub", hub)
+    monkeypatch.setattr(
+        service_module, "apply_offline_mode", models_module.apply_offline_mode
+    )
+
+
+@pytest.mark.parametrize("previous", [None, "0", ""])
+def test_rejected_offline_mode_leaves_the_environment_unchanged(monkeypatch, previous):
+    names = ("HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE")
+    for name in names:
+        if previous is None:
+            monkeypatch.delenv(name, raising=False)
+        else:
+            monkeypatch.setenv(name, previous)
+    before = {name: os.environ.get(name) for name in names}
+    _fake_hub(monkeypatch, offline=False)  # the Hub was imported online
+    calls = []
+    with pytest.raises(EmbeddingConfigError, match="HF_HUB_OFFLINE=1"):
+        EmbeddingService.load(loader=lambda spec, *, offline: calls.append(spec))
+    assert {name: os.environ.get(name) for name in names} == before
+    assert calls == []  # nothing was loaded
+
+
+def test_accepted_offline_mode_sets_both_variables(monkeypatch):
+    for name in ("HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE"):
+        monkeypatch.delenv(name, raising=False)
+    _fake_hub(monkeypatch, offline=True)
+    service = EmbeddingService.load(loader=lambda spec, *, offline: loaded(spec.key))
+    assert os.environ["HF_HUB_OFFLINE"] == os.environ["TRANSFORMERS_OFFLINE"] == "1"
+    assert service.model_key == "bge-small"
+
+
+# --- sequence limit -----------------------------------------------------------
+
+
+def test_sequence_limit_defaults_to_each_models_own_configured_limit(caplog):
+    caplog.set_level(logging.WARNING)
+
+    def load(key, **kwargs):
+        return EmbeddingService.load(
+            key,
+            offline=False,
+            loader=lambda spec, *, offline: loaded(spec.key),
+            **kwargs,
+        )
+
+    assert load("bge-small").seq_len == 512
+    assert make("bge-small").seq_len == 512
+    minilm = load("minilm")
+    assert minilm.seq_len == make("minilm").seq_len == 256
+    assert minilm.space.seq_len == 256
+    assert "exceeds the model's configured default" not in caplog.text
+    explicit = load("minilm", seq_len=512)  # AFT-010 r04: allowed, with a warning
+    assert explicit.seq_len == 512 and explicit.fingerprint == FAKE_MINILM_512
+    assert "exceeds the model's configured default of 256" in caplog.text
+    with pytest.raises(EmbeddingConfigError, match="seq_len"):
+        load("minilm", seq_len=513)  # beyond the model's positions
+
+
 def test_online_load_after_offline_mode_is_a_clear_config_error(monkeypatch):
     monkeypatch.setattr(service_module, "offline_mode_active", lambda: True)
     calls = []
@@ -328,6 +403,33 @@ def test_character_guard_rejects_huge_input_before_tokenizing():
         service.embed_documents(["x" * (service_module.MAX_INPUT_CHARS + 1)])
     assert info.value.unit == "characters"
     assert encoder.tokenizer.calls == 0 and encoder.calls == []
+
+
+def test_count_tokens_applies_the_character_guard_before_tokenizing():
+    encoder = RecordingEncoder()
+    encoder.tokenizer = SpyTokenizer()
+    service = make(model=encoder)
+    limit = service_module.MAX_INPUT_CHARS
+    at_limit = (words(limit // 6) + " " + SECRET)[:limit].ljust(limit, "x")
+    assert len(at_limit) == limit
+    encoder.tokenizer.calls = 0
+    # Within the character guard, counting works even past the token budget.
+    assert service.count_tokens(at_limit) > service.seq_len
+    assert encoder.tokenizer.calls == 1
+    for kind in ("document", "query"):
+        with pytest.raises(InputTooLongError) as info:
+            service.count_tokens(at_limit + "x", kind=kind)
+        assert (info.value.size, info.value.limit) == (limit + 1, limit)
+        assert info.value.unit == "characters"
+        assert SECRET not in str(info.value)
+    assert encoder.tokenizer.calls == 1  # the oversized inputs were never tokenized
+    assert service.count_tokens("") == 2  # empty text is countable: [CLS] [SEP]
+
+
+@pytest.mark.parametrize("bad", [None, 3, b"bytes", ["text"]])
+def test_count_tokens_rejects_non_strings(bad):
+    with pytest.raises(TypeError, match="must be str"):
+        make().count_tokens(bad)
 
 
 @pytest.mark.parametrize("text", ["", " ", "\n\t "])
@@ -462,6 +564,22 @@ def test_model_changed_after_construction_is_refused(change, field):
         service.embed_documents(["The rower."])
     with pytest.raises(EmbeddingConfigError, match=field):
         service.embed_query("What is the rower?")
+    assert encoder.calls == []
+
+
+def test_replaced_tokenizer_with_the_same_properties_is_refused():
+    encoder = RecordingEncoder()
+    service = make(model=encoder)
+    before = describe_model(encoder)
+    encoder.tokenizer = FakeBertTokenizer()  # a different object, same definition
+    assert describe_model(encoder) == before  # every described property matches
+    for use in (
+        lambda: service.count_tokens("The rower."),
+        lambda: service.embed_documents(["The rower."]),
+        lambda: service.embed_query("What is the rower?"),
+    ):
+        with pytest.raises(EmbeddingConfigError, match="tokenizer"):
+            use()
     assert encoder.calls == []
 
 
@@ -631,6 +749,20 @@ def test_chunks_whose_input_contract_cannot_be_verified_are_rejected(chunks, tam
     with pytest.raises(EmbeddingInputError, match=re.escape(chunks[0].chunk_id)):
         make(model=encoder).embed_chunks([tamper(chunks[0])])
     assert encoder.calls == []
+
+
+@pytest.mark.parametrize(
+    "line",
+    ["Chapter 10", "Chapter 11: Rowing", "Chapter 12: Drills", "Chapter 1: Drills"],
+)
+def test_chapter_line_must_match_the_chunks_chapter_exactly(chunks, line):
+    chunk = chunks[0]
+    assert (chunk.chapter.number, chunk.chapter.title) == (1, None)
+    document_line = chunk.embedding_text.split("\n", 1)[0]
+    assert document_input(_with_context(chunk, f"{document_line}\nChapter 1\n\n"))
+    wrong = _with_context(chunk, f"{document_line}\n{line}\n\n")  # hashes recomputed
+    with pytest.raises(EmbeddingInputError, match="template v1"):
+        document_input(wrong)
 
 
 # --- no text in logs or errors ------------------------------------------------

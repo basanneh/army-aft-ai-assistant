@@ -69,7 +69,6 @@ from backend.ingestion.contextual import ContextualChunk
 logger = logging.getLogger(__name__)
 
 DEFAULT_MODEL = "bge-small"
-DEFAULT_SEQ_LEN = 512
 MAX_BATCH_SIZE = 256
 MAX_INPUT_CHARS = 20_000
 """Checked before tokenizing, so a huge string cannot tie up the tokenizer.
@@ -98,6 +97,21 @@ def _check_int(name: str, value: Any, low: int, high: int) -> int:
             f"{name} must be an integer in {low}..{high}, not {value!r}"
         )
     return value
+
+
+def _resolve_seq_len(spec: ModelSpec, seq_len: int | None) -> int:
+    """``None`` means the model's own configured limit, never one shared value."""
+    if seq_len is None:
+        return spec.default_seq_len
+    return _check_int("seq_len", seq_len, 1, spec.max_position_embeddings)
+
+
+def _check_string(index: int, text: Any) -> None:
+    """Type and character guard, before any tokenizer runs on ``text``."""
+    if not isinstance(text, str):
+        raise TypeError(f"input {index} must be str, not {type(text).__name__}")
+    if len(text) > MAX_INPUT_CHARS:
+        raise InputTooLongError(index, len(text), MAX_INPUT_CHARS, "characters")
 
 
 def _check_description(spec_id: str, live: ModelDescription) -> None:
@@ -173,12 +187,12 @@ class EmbeddingService:
         self,
         loaded: LoadedModel,
         *,
-        seq_len: int = DEFAULT_SEQ_LEN,
+        seq_len: int | None = None,
         batch_size: int = DEFAULT_BATCH_SIZE,
     ) -> None:
         spec = loaded.spec
         validate_spec(spec)
-        _check_int("seq_len", seq_len, 1, spec.max_position_embeddings)
+        seq_len = _resolve_seq_len(spec, seq_len)
         _check_int("batch_size", batch_size, 1, MAX_BATCH_SIZE)
         model = loaded.model
         live = describe_model(model)  # never trust the recorded description
@@ -231,12 +245,17 @@ class EmbeddingService:
         cls,
         model: str = DEFAULT_MODEL,
         *,
-        seq_len: int = DEFAULT_SEQ_LEN,
+        seq_len: int | None = None,
         batch_size: int = DEFAULT_BATCH_SIZE,
         offline: bool = True,
         loader: ModelLoader = load_model,
     ) -> Self:
         """Load a pinned model once and return a service that reuses it.
+
+        ``seq_len`` defaults to the model's configured limit (BGE Small 512,
+        MiniLM 256). A longer limit, up to the model's position embeddings,
+        must be passed explicitly (AFT-010 run r04 used MiniLM at 512); it
+        is logged as a warning and recorded in the embedding space.
 
         With ``offline`` (the default) Hugging Face network access is
         disabled before any of its libraries is imported, and the model must
@@ -254,7 +273,7 @@ class EmbeddingService:
             raise EmbeddingConfigError(
                 f"unknown model {model!r}; choose one of {sorted(MODELS)}"
             )
-        _check_int("seq_len", seq_len, 1, spec.max_position_embeddings)
+        seq_len = _resolve_seq_len(spec, seq_len)
         _check_int("batch_size", batch_size, 1, MAX_BATCH_SIZE)
         if not offline and offline_mode_active():
             raise EmbeddingConfigError(
@@ -327,12 +346,9 @@ class EmbeddingService:
 
     def _check_texts(self, texts: Sequence[Any], prompt: str) -> None:
         for index, text in enumerate(texts):
-            if not isinstance(text, str):
-                raise TypeError(f"input {index} must be str, not {type(text).__name__}")
+            _check_string(index, text)
             if not text.strip():
                 raise EmbeddingInputError(f"input {index} is empty or whitespace only")
-            if len(text) > MAX_INPUT_CHARS:
-                raise InputTooLongError(index, len(text), MAX_INPUT_CHARS, "characters")
         counts = count_tokens(self._tokenizer, [prompt + t for t in texts])
         for index, tokens in enumerate(counts):
             if tokens > self.seq_len:
@@ -342,10 +358,15 @@ class EmbeddingService:
         """Refuse to encode if the model no longer matches the recorded space.
 
         Re-describes the live model without re-hashing the tokenizer (the one
-        costly step); the tokenizer's definition is covered by its class,
-        vocabulary size, lower-casing and sides, and by the revision pin.
+        costly step), and requires the model's tokenizer to be the very
+        object the service counts tokens with: a replacement with the same
+        class, vocabulary size and sides is still refused. An identity check
+        cannot see changes made *inside* that tokenizer object; the service
+        relies on owning the model (see the class docstring) for those.
         """
         changed = []
+        if self._model.tokenizer is not self._tokenizer:
+            changed.append("tokenizer")
         if self._model.max_seq_length != self.seq_len:
             changed.append("max_seq_length")
         now = describe_model(self._model, hash_tokenizer=False)
@@ -402,10 +423,20 @@ class EmbeddingService:
 
     def count_tokens(self, text: str, *, kind: InputKind = "document") -> int:
         """Tokens the model will see for ``text``: special tokens and the
-        prompt for ``kind`` included, never truncated."""
-        if not isinstance(text, str):
-            raise TypeError(f"input must be str, not {type(text).__name__}")
-        return count_tokens(self._tokenizer, [self._prompt(kind) + text])[0]
+        prompt for ``kind`` included, never truncated.
+
+        The result may exceed :attr:`seq_len` (counting is how callers find
+        that out), but text over ``MAX_INPUT_CHARS`` characters is rejected
+        before the tokenizer runs.
+
+        Raises:
+            TypeError: ``text`` is not a string.
+            InputTooLongError: ``text`` exceeds the character guard.
+        """
+        prompt = self._prompt(kind)
+        _check_string(0, text)
+        self._check_unchanged()
+        return count_tokens(self._tokenizer, [prompt + text])[0]
 
     # --- encoding -----------------------------------------------------------
 
@@ -434,8 +465,8 @@ class EmbeddingService:
         if not texts:
             return np.empty((0, self.dimensions), dtype=np.float32)
         prompt = self._spec.document_prompt
-        self._check_texts(texts, prompt)
         self._check_unchanged()
+        self._check_texts(texts, prompt)
         vectors = self._model.encode_document(
             texts,
             prompt=prompt,
@@ -480,8 +511,8 @@ class EmbeddingService:
                 "the query already starts with the model's query instruction; "
                 "pass the bare query"
             )
-        self._check_texts([text], prompt)
         self._check_unchanged()
+        self._check_texts([text], prompt)
         vector = self._model.encode_query(
             text,
             prompt=prompt,

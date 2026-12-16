@@ -15,7 +15,7 @@ import re
 from collections.abc import Callable, Sequence
 from typing import Any
 
-from backend.ingestion.contextual import ContextualChunk
+from backend.ingestion.contextual import ContextualChunk, chapter_line
 from backend.ingestion.schema import text_sha256
 
 NORMALIZATION_VERSION = "1"
@@ -106,9 +106,10 @@ def _follows_template(chunk: ContextualChunk) -> bool:
 
     The context is ``context_chars`` long: either empty, or 1 to 3 non-empty
     lines (document, chapter, headings) followed by one blank line. A chunk
-    with a chapter has its ``Chapter N`` line. The document title itself is
-    not on the chunk, so the lines' wording is not rebuilt here; the hashes
-    above already tie the text to the checkpoint that AFT-009 validated.
+    with a chapter has exactly the line AFT-009's ``chapter_line`` builds for
+    it (``Chapter 1`` never matches ``Chapter 10``). The document title is
+    not on the chunk, so the other lines' wording is not rebuilt here; the
+    hashes above already tie the text to the checkpoint that AFT-009 validated.
     """
     context_chars = len(chunk.embedding_text) - len(chunk.text)
     if chunk.context_chars != context_chars:
@@ -121,9 +122,7 @@ def _follows_template(chunk: ContextualChunk) -> bool:
     lines = context[:-2].split("\n")
     if not 1 <= len(lines) <= 3 or not all(line.strip() for line in lines):
         return False
-    return chunk.chapter is None or any(
-        line.startswith(f"Chapter {chunk.chapter.number}") for line in lines
-    )
+    return chunk.chapter is None or chapter_line(chunk.chapter) in lines
 
 
 # A tokenizer is any callable with the Hugging Face signature used below.

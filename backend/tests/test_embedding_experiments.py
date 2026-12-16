@@ -257,7 +257,8 @@ def test_offline_mode_is_refused_once_the_hub_is_imported_online(monkeypatch):
     monkeypatch.setitem(__import__("sys").modules, "huggingface_hub", online)
     with pytest.raises(RuntimeError, match="after huggingface_hub was imported"):
         runner.apply_offline_mode()
-    assert __import__("os").environ["HF_HUB_OFFLINE"] == "1"
+    # A refused request changes nothing (AFT-011 C9): the variable stays unset.
+    assert "HF_HUB_OFFLINE" not in __import__("os").environ
 
 
 # --- vectors and compatibility ------------------------------------------------------

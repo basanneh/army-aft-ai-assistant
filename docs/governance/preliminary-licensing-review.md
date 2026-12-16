@@ -47,7 +47,11 @@ Each item below is labeled as one of:
 So today, code that only reads processed JSON still loads AGPL code.
 
 **Update, AFT-011 (verified 2026-12-15):**
-- `pdf_extractor.py` and `metadata.py` no longer import PyMuPDF at module level. `pymupdf` and `pymupdf4llm` are imported inside `pdf_libraries()`, which only the two functions that open a PDF call: `extract_pdf` and the source-PDF page-count check. `tests/conftest.py` imports `pymupdf` only inside the synthetic-PDF fixture.
+- `pdf_extractor.py` and `metadata.py` no longer import PyMuPDF at module level. The libraries are imported only inside two helpers in `pdf_extractor.py`, each called only by a function that opens a PDF:
+  - `pdf_libraries()` imports `pymupdf` and `pymupdf4llm`; it is called by `extract_pdf`.
+  - `pymupdf_library()` imports `pymupdf` only; it is called by the source-PDF page-count check in `metadata.fingerprint_source`.
+
+  Both raise `PDFDependencyError` when the `pdf` group is missing. `tests/conftest.py` imports `pymupdf` only inside the synthetic-PDF fixture.
 - So `backend.ingestion`, `contextual`, `schema`, `backend.embeddings` and the experiment runner now import **without** loading either library. `tests/test_pdf_free_runtime.py` checks this in a fresh interpreter on every test run.
 - The shared JSON helpers (`parse_checkpoint_json`, `write_json_atomic`, `document_to_dict`, …) still **live** in these two modules. They were not moved, because the lazy imports make that unnecessary for runtime separation.
 - Verified in a separate environment built without the `pdf` group (`uv sync --no-default-groups --group embeddings`): `pymupdf`, `pymupdf4llm` and `fitz` were not installed, and the contextual checkpoint loaded and was embedded with the real model.
