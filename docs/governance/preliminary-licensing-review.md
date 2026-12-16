@@ -4,7 +4,7 @@
 | --- | --- |
 | **Status** | Preliminary review complete; **AFT-047 remains open** |
 | **Date** | 2026-12-12 |
-| **Updated** | 2026-12-15: AFT-011 dependency boundary (sections 2, 3, 8a and 10). No licensing conclusion changed |
+| **Updated** | 2026-12-15: AFT-011 dependency boundary (sections 2, 3, 8a and 10). 2026-12-16: AFT-012 database dependencies (section 8b). No licensing conclusion changed |
 | **Scope** | Repository, Python and frontend dependencies, PyMuPDF usage, ATP 7-22.02 rights notices |
 | **Decision** | The repository license (MIT) and PyMuPDF are **unchanged**. No public deployment until the blockers below are resolved |
 
@@ -184,6 +184,29 @@ Hugging Face cache, at the pinned revisions):
 moved from the production dependencies to the `pdf` dependency group, and the
 ingestion and runtime imports were separated (see sections 2 and 3). No
 package, model or version was added or changed.
+
+### 8b. Database dependencies (AFT-012, added 2026-12-16)
+
+**Verified** (installed package metadata and the image's own files):
+- `psycopg` and `psycopg-binary` 3.3.10, in a separate `db` dependency group:
+  `License-Expression: LGPL-3.0-only`, each with a `LICENSE.txt`. The binary
+  wheel bundles shared libraries, among them libpq, OpenSSL (`libssl`,
+  `libcrypto`), Kerberos, OpenLDAP and Cyrus SASL, each under its own license.
+- The development database image `pgvector/pgvector:1.0.0-pg17-trixie`
+  (pinned by digest) contains PostgreSQL 17.12 (PostgreSQL License), pgvector
+  1.0.0 (PostgreSQL License text in the image's `/usr/share/doc/pgvector/LICENSE`)
+  and Debian trixie
+  packages under their own licenses. It is used for local development only
+  and is not distributed by this project.
+
+**Legal questions (not resolved here):**
+- The LGPL-3.0 obligations (for example, allowing relinking or replacement of
+  the library) if psycopg is ever shipped in an image or distribution, and the
+  notices required for the libraries bundled in the binary wheel.
+- Which database image and license notices a deployment would use.
+
+**Not changed:** the repository license, PyMuPDF, and the embedding packages
+and models.
 
 ## 9. Docling: an alternative to investigate
 

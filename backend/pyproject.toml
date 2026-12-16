@@ -47,8 +47,16 @@ embeddings = [
     "torch>=2.15,<2.16",
 ]
 
+# PostgreSQL driver (AFT-012): psycopg 3 with its binary wheel, which bundles
+# libpq. LGPL-3.0-only; see docs/governance/preliminary-licensing-review.md.
+# A default group, so `uv run pytest` can import it. A runtime environment
+# adds `--group db`.
+db = [
+    "psycopg[binary]>=3.3,<3.4",
+]
+
 [tool.uv]
-default-groups = ["dev", "pdf"]
+default-groups = ["dev", "pdf", "db"]
 
 # CPU-only PyTorch wheels (no CUDA libraries), used only for the embeddings group.
 [[tool.uv.index]]
