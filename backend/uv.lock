@@ -158,10 +158,10 @@ wheels = [
 name = "backend"
 version = "0.1.0"
 source = { editable = "." }
+default-groups = ["dev", "pdf"]
 dependencies = [
     { name = "fastapi" },
     { name = "pydantic" },
-    { name = "pymupdf" },
     { name = "uvicorn" },
 ]
 
@@ -180,12 +180,14 @@ embeddings = [
     { name = "torch", version = "2.15.0", source = { registry = "https://download.pytorch.org/whl/cpu" }, marker = "sys_platform == 'darwin'" },
     { name = "torch", version = "2.15.0+cpu", source = { registry = "https://download.pytorch.org/whl/cpu" }, marker = "sys_platform != 'darwin'" },
 ]
+pdf = [
+    { name = "pymupdf" },
+]
 
 [package.metadata]
 requires-dist = [
     { name = "fastapi", specifier = ">=0.165.0" },
     { name = "pydantic", specifier = ">=2.14.4" },
-    { name = "pymupdf", specifier = ">=2.2,<2.3" },
     { name = "uvicorn", specifier = ">=0.55.0" },
 ]
 
@@ -203,6 +205,7 @@ embeddings = [
     { name = "sentence-transformers", specifier = ">=6.3,<7" },
     { name = "torch", specifier = ">=2.15,<2.16", index = "https://download.pytorch.org/whl/cpu" },
 ]
+pdf = [{ name = "pymupdf", specifier = ">=2.2,<2.3" }]
 
 [[package]]
 name = "beautifulsoup4"

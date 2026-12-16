@@ -1,0 +1,140 @@
+"""Fake tokenizer and encoder shared by the embedding tests (AFT-010, AFT-011).
+
+No model library is imported. The tokenizer splits on whitespace and adds
+[CLS] and [SEP]; the encoder returns deterministic unit-length bag-of-words
+vectors, and reproduces the sentence-transformers calls the code relies on:
+``encode_document``/``encode_query`` with an explicit prompt (plain
+concatenation), ``preprocess`` (the encoder's own, truncating tokenization),
+``get_embedding_dimension``, ``max_seq_length``, and the module stack
+(transformer, pooling, normalize, with the real modules' qualified names) that
+``backend.embeddings.models.describe_model`` reads.
+"""
+
+import hashlib
+import re
+import types
+from typing import Any
+
+import numpy as np
+
+from backend.embeddings.models import MODELS
+
+DIM = MODELS["minilm"].dimensions
+
+
+class FakeTokenizer:
+    """Whitespace words plus [CLS] and [SEP]; a fast tokenizer with offsets."""
+
+    is_fast = True
+    truncation_side = "right"
+    padding_side = "right"
+    definition = "fake whitespace tokenizer v1"
+
+    def __len__(self) -> int:
+        return 30522
+
+    @property
+    def backend_tokenizer(self) -> Any:
+        """Stands in for the serialized tokenizer definition that is hashed."""
+        return types.SimpleNamespace(to_str=lambda: self.definition)
+
+    def words(self, text: str) -> list[tuple[int, int]]:
+        return [m.span() for m in re.finditer(r"\S+", text)]
+
+    def __call__(
+        self,
+        texts,
+        *,
+        add_special_tokens,
+        truncation,
+        max_length=None,
+        return_offsets_mapping=False,
+    ):
+        assert add_special_tokens is True  # special tokens are always counted
+        if not return_offsets_mapping:  # token counts: never truncated
+            assert truncation is False
+            return {"input_ids": [[0] * (len(self.words(t)) + 2) for t in texts]}
+        spans = self.words(texts)
+        if truncation:
+            spans = spans[: max_length - 2]  # right side, like BERT
+        return {"offset_mapping": [(0, 0), *spans, (0, 0)]}
+
+
+def _bag_of_words(text: str) -> np.ndarray:
+    vector = np.zeros(DIM, dtype=np.float32)
+    for word in text.lower().replace(".", " ").split():
+        vector[int(hashlib.sha256(word.encode()).hexdigest(), 16) % DIM] += 1.0
+    vector[0] += 1e-3  # never all-zero
+    return vector / np.linalg.norm(vector)
+
+
+class FakeBertTokenizer(FakeTokenizer):
+    """Reports its class name as ``BertTokenizer``, like the real models'."""
+
+
+FakeBertTokenizer.__name__ = "BertTokenizer"
+
+
+def _module_class(qualified: str, **attributes: Any) -> type:
+    """A class whose qualified name is a real sentence-transformers module's."""
+    module, _, name = qualified.rpartition(".")
+    return type(name, (), {"__module__": module, "__qualname__": name, **attributes})
+
+
+Transformer = _module_class(
+    "sentence_transformers.base.modules.transformer.Transformer"
+)
+Pooling = _module_class(
+    "sentence_transformers.sentence_transformer.modules.pooling.Pooling",
+    get_config_dict=lambda self: dict(self.config),
+)
+Normalize = _module_class("sentence_transformers.base.modules.normalize.Normalize")
+
+
+class FakeEncoder:
+    def __init__(
+        self, *, pooling_mode: str = "cls", do_lower_case: bool = True
+    ) -> None:
+        self.tokenizer = FakeBertTokenizer()
+        self.max_seq_length = 256
+        self.encoded: list[str] = []
+        transformer = Transformer()
+        transformer.do_lower_case = do_lower_case
+        transformer.auto_model = types.SimpleNamespace(
+            config=types.SimpleNamespace(max_position_embeddings=512)
+        )
+        pooling = Pooling()
+        pooling.config = {
+            "embedding_dimension": DIM,
+            "include_prompt": True,
+            "pooling_mode": pooling_mode,
+        }
+        self.modules = [transformer, pooling, Normalize()]
+
+    def __iter__(self):
+        return iter(self.modules)
+
+    def __getitem__(self, index: int) -> Any:
+        return self.modules[index]
+
+    def encode_document(self, texts, *, prompt, **_: Any) -> np.ndarray:
+        self.encoded.extend(texts)
+        return np.stack([_bag_of_words(prompt + t) for t in texts])
+
+    def encode_query(self, query, *, prompt, **_: Any) -> np.ndarray:
+        return _bag_of_words(prompt + query)
+
+    # Used by the AFT-011 service; unused by the AFT-010 runner.
+
+    similarity_fn_name = "cosine"
+
+    def get_embedding_dimension(self) -> int:
+        return DIM
+
+    def preprocess(self, texts, prompt=None, **_: Any) -> dict[str, np.ndarray]:
+        """The encoder's own tokenization: prompt prepended, truncated."""
+        lengths = [
+            min(len(self.tokenizer.words((prompt or "") + t)) + 2, self.max_seq_length)
+            for t in texts
+        ]
+        return {"input_ids": np.zeros((len(texts), max(lengths)), dtype=np.int64)}

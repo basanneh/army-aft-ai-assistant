@@ -29,14 +29,13 @@ from types import MappingProxyType
 from typing import Any, Literal
 from urllib.parse import urlparse
 
-import pymupdf
-
 from backend.ingestion.layout_text import BoxText, find_box_texts
 from backend.ingestion.pdf_extractor import (
     ENRICHED_SCHEMA_VERSION,
     ExtractionResult,
     PageText,
     extraction_from_model,
+    pymupdf_library,
     read_checkpoint_json,
     write_json_atomic,
 )
@@ -1205,6 +1204,7 @@ def fingerprint_source(
             from the extraction, it changed since ``pre_extraction_sha256`` was
             taken, or its hash differs from ``recorded_sha256``.
         ValueError: A given fingerprint is not a SHA-256 hex digest.
+        PDFDependencyError: A PDF is given but PyMuPDF is not installed.
     """
     warnings = [] if warnings is None else warnings
     if recorded_sha256 is not None:
@@ -1220,6 +1220,7 @@ def fingerprint_source(
         return None
 
     path = Path(pdf_path)
+    pymupdf = pymupdf_library()  # imported only when a PDF is opened
     try:
         with pymupdf.open(path, filetype="pdf") as doc:
             page_count = doc.page_count

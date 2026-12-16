@@ -4,6 +4,7 @@
 | --- | --- |
 | **Status** | Preliminary review complete; **AFT-047 remains open** |
 | **Date** | 2026-12-12 |
+| **Updated** | 2026-12-15: AFT-011 dependency boundary (sections 2, 3, 8a and 10). No licensing conclusion changed |
 | **Scope** | Repository, Python and frontend dependencies, PyMuPDF usage, ATP 7-22.02 rights notices |
 | **Decision** | The repository license (MIT) and PyMuPDF are **unchanged**. No public deployment until the blockers below are resolved |
 
@@ -45,6 +46,12 @@ Each item below is labeled as one of:
 
 So today, code that only reads processed JSON still loads AGPL code.
 
+**Update, AFT-011 (verified 2026-12-15):**
+- `pdf_extractor.py` and `metadata.py` no longer import PyMuPDF at module level. `pymupdf` and `pymupdf4llm` are imported inside `pdf_libraries()`, which only the two functions that open a PDF call: `extract_pdf` and the source-PDF page-count check. `tests/conftest.py` imports `pymupdf` only inside the synthetic-PDF fixture.
+- So `backend.ingestion`, `contextual`, `schema`, `backend.embeddings` and the experiment runner now import **without** loading either library. `tests/test_pdf_free_runtime.py` checks this in a fresh interpreter on every test run.
+- The shared JSON helpers (`parse_checkpoint_json`, `write_json_atomic`, `document_to_dict`, …) still **live** in these two modules. They were not moved, because the lazy imports make that unnecessary for runtime separation.
+- Verified in a separate environment built without the `pdf` group (`uv sync --no-default-groups --group embeddings`): `pymupdf`, `pymupdf4llm` and `fitz` were not installed, and the contextual checkpoint loaded and was embedded with the real model.
+
 ## 3. Separating offline ingestion from the production RAG runtime
 
 **Verified:** the schema 2.5 contextual checkpoint (AFT-009) contains everything retrieval and citation need: chunk text, `embedding_text`, page labels, document metadata and provenance hashes. Nothing at query time needs to parse a PDF.
@@ -56,6 +63,14 @@ So today, code that only reads processed JSON still loads AGPL code.
 2. Move the shared schema, JSON I/O and metadata helpers into PyMuPDF-free modules, and remove the eager imports from `backend/ingestion/__init__.py`.
 3. Add a CI guard that fails if importing the runtime puts `pymupdf` or `pymupdf4llm` in `sys.modules`. Build separate container images, and audit the runtime image's dependency list.
 4. Possibly license the ingestion package AGPL-3.0-or-later and keep its exact source public. Never expose ingestion as a network service (for example, user PDF uploads) without meeting AGPL §13.
+
+**Partly implemented in AFT-011 (engineering only):**
+- **Step 2:** PyMuPDF imports are lazy, as described in the section 2 update. The eager imports in `backend/ingestion/__init__.py` remain, but no longer load PyMuPDF.
+- **Packaging:** `pymupdf` moved from `[project].dependencies` to a `pdf` dependency group. It is a default group, so `uv sync` and the ingestion CLI work as before, and a runtime environment can leave it out.
+- **Step 3:** the import guard exists as a test in the normal suite, not yet in CI. There is no CI workflow yet.
+- **Not done:** separate distributions (step 1), separate container images, and an audit of a runtime image's dependency list.
+
+This technical separation does **not** answer the legal question below, and it does not resolve any AGPL obligation.
 
 **Legal question:** whether a separately packaged MIT runtime that consumes JSON produced by an AGPL tool is a separate work. Separate folders, private data files or offline execution do **not** settle this by themselves. If the answer is unfavorable, the options are an Artifex commercial license or another extractor (section 9).
 
@@ -123,7 +138,10 @@ Both are to be confirmed with Artifex.
 **Verified** (package metadata, lockfile and the model cards in the local
 Hugging Face cache, at the pinned revisions):
 - The ML packages are in a separate `embeddings` dependency group, not in
-  the production `dependencies`. PyTorch is the CPU-only wheel
+  the production `dependencies`. Since AFT-011 the same group also serves
+  the production embedding service (`backend.embeddings`), so these packages
+  and models will be part of a deployed runtime; the legal questions below
+  apply to that deployment. PyTorch is the CPU-only wheel
   (`torch 2.15.0+cpu` from download.pytorch.org/whl/cpu): the same version
   as before, without the CUDA and Triton packages.
 - `all-MiniLM-L6-v2` at `1110a243fdf4706b3f48f1d95db1a4f5529b4d41`: the
@@ -158,9 +176,10 @@ Hugging Face cache, at the pinned revisions):
 - The Apache-2.0 `NOTICE` obligations (sentence-transformers) and the
   MPL-2.0 file obligations (tqdm) if these packages are ever shipped.
 
-**Not changed:** the repository license, PyMuPDF, and the production
-dependencies. Separating the ingestion and runtime imports is still
-AFT-011.
+**Not changed:** the repository license and PyMuPDF. In AFT-011, `pymupdf`
+moved from the production dependencies to the `pdf` dependency group, and the
+ingestion and runtime imports were separated (see sections 2 and 3). No
+package, model or version was added or changed.
 
 ## 9. Docling: an alternative to investigate
 
@@ -177,7 +196,7 @@ PyMuPDF is **not** being replaced now. The other options are an Artifex commerci
 | # | Blocker | Kind | Story |
 | --- | --- | --- | --- |
 | 1 | AGPL position for PyMuPDF and PyMuPDF4LLM in the deployed system; commercial license or accepted separation | Legal question | AFT-047 |
-| 2 | Separate ingestion and runtime packaging, with a CI import guard | Proposed engineering | No existing story; to be scheduled (tracked under AFT-047 until then) |
+| 2 | Separate ingestion and runtime packaging, with a CI import guard | Engineering, partly done | AFT-011 did the `pdf` dependency group, lazy PyMuPDF imports, an import-guard test and a verified PDF-free environment. Separate distributions or images and the CI guard are still to be scheduled (tracked under AFT-047 until then) |
 | 3 | Licensing of the ONNX models and the vendored `presidio` code | Legal / vendor question | AFT-047 |
 | 4 | Pose Method chapter 7 rights for retrieval and quotation | Legal question | AFT-047 |
 | 5 | Source Notes review and any further third-party rights | Open review | AFT-047 |

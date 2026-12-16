@@ -1,12 +1,22 @@
-"""Pinned embedding models and the experiment matrix (AFT-010).
+"""The experiment matrix (AFT-010), and the pinned models it runs.
 
-Everything here is plain data plus validation: no model library is imported,
+The model specs are defined in ``backend.embeddings.models`` (shared with the
+production service since AFT-011) and re-exported here. Everything here is plain data plus validation: no model library is imported,
 so these definitions can be used and tested without downloading weights.
 """
 
-import re
 from dataclasses import dataclass
 from typing import Literal
+
+from backend.embeddings.models import (
+    DEFAULT_BATCH_SIZE,
+    DEFAULT_DEVICE,
+    MODELS,
+    NORMALIZE_EMBEDDINGS,
+    EmbeddingConfigError,
+    ModelSpec,
+    validate_spec,
+)
 
 InputMode = Literal["raw", "contextual", "normalized"]
 TruncationPolicy = Literal["allow", "forbid"]
@@ -15,73 +25,30 @@ INPUT_MODES: tuple[InputMode, ...] = ("raw", "contextual", "normalized")
 TRUNCATION_POLICIES: tuple[TruncationPolicy, ...] = ("allow", "forbid")
 STRATEGIES: tuple[str, ...] = ("recursive", "fixed", "sliding")
 
-DEFAULT_DEVICE = "cpu"
-DEFAULT_BATCH_SIZE = 16
-NORMALIZE_EMBEDDINGS = True
+__all__ = [
+    "DEFAULT_BATCH_SIZE",
+    "DEFAULT_DEVICE",
+    "FULL_MATRIX",
+    "INPUT_MODES",
+    "MATRICES",
+    "MODELS",
+    "NORMALIZE_EMBEDDINGS",
+    "STRATEGIES",
+    "TRUNCATION_POLICIES",
+    "ExperimentConfigError",
+    "InputMode",
+    "ModelSpec",
+    "RunSpec",
+    "TruncationPolicy",
+    "validate_run",
+    "validate_spec",
+]
 
-_REVISION = re.compile(r"^[0-9a-f]{40}$")
-
-
-class ExperimentConfigError(ValueError):
-    """An experiment or model configuration is invalid."""
-
-
-@dataclass(frozen=True, slots=True)
-class ModelSpec:
-    """One embedding model, pinned to an exact Hub revision.
-
-    ``license`` and ``license_source`` record what was verified in the model
-    card at ``revision``; they are not a legal opinion.
-    """
-
-    key: str
-    model_id: str
-    revision: str
-    license: str
-    license_source: str
-    dimensions: int
-    max_position_embeddings: int
-    default_seq_len: int
-    query_prompt: str
-    document_prompt: str
-
-
-def _card(model_id: str, revision: str) -> str:
-    return f"https://huggingface.co/{model_id}/blob/{revision}/README.md"
-
-
-_MINILM = "sentence-transformers/all-MiniLM-L6-v2"
-_MINILM_REV = "1110a243fdf4706b3f48f1d95db1a4f5529b4d41"
-_BGE = "BAAI/bge-small-en-v1.5"
-_BGE_REV = "5c38ec7c405ec4b44b94cc5a9bb96e735b38267a"
-
-MODELS: dict[str, ModelSpec] = {
-    "minilm": ModelSpec(
-        key="minilm",
-        model_id=_MINILM,
-        revision=_MINILM_REV,
-        license="Apache-2.0",
-        license_source=f"{_card(_MINILM, _MINILM_REV)} (front matter: license: apache-2.0)",
-        dimensions=384,
-        max_position_embeddings=512,
-        default_seq_len=256,
-        query_prompt="",
-        document_prompt="",
-    ),
-    "bge-small": ModelSpec(
-        key="bge-small",
-        model_id=_BGE,
-        revision=_BGE_REV,
-        license="MIT",
-        license_source=f"{_card(_BGE, _BGE_REV)} (front matter: license: mit)",
-        dimensions=384,
-        max_position_embeddings=512,
-        default_seq_len=512,
-        # The retrieval instruction from the model card, for queries only.
-        query_prompt="Represent this sentence for searching relevant passages: ",
-        document_prompt="",
-    ),
-}
+# Shared with the production service (AFT-011): defined in
+# backend.embeddings.models and re-exported here unchanged.
+ExperimentConfigError = EmbeddingConfigError
+"""An experiment or model configuration is invalid (same class as
+``EmbeddingConfigError``)."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -131,15 +98,6 @@ def validate_run(run: RunSpec) -> list[str]:
             f"default of {spec.default_seq_len}; quality beyond it is unverified"
         )
     return warnings
-
-
-def validate_spec(spec: ModelSpec) -> None:
-    if not _REVISION.fullmatch(spec.revision):
-        raise ExperimentConfigError(
-            f"{spec.model_id}: revision must be a full 40-character commit SHA"
-        )
-    if spec.dimensions <= 0 or spec.default_seq_len > spec.max_position_embeddings:
-        raise ExperimentConfigError(f"{spec.model_id}: inconsistent model spec")
 
 
 def _run(n, model, seq, mode, strategy, truncation, purpose) -> RunSpec:

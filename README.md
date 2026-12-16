@@ -12,7 +12,8 @@ and Holistic Health and Fitness (H2F) assistant.
 Early development. The repository contains the project skeleton, a configured
 Python backend environment, a PDF extraction service, metadata enrichment,
 Markdown cleaning, section segmentation and section-aware chunking (the first
-stages of document ingestion). Embeddings and retrieval are not implemented yet.
+stages of document ingestion), and an embedding service (AFT-011). Vector
+storage and retrieval are not implemented yet.
 It also has an initialized React
 frontend that shows a landing page. Other application features are not yet
 implemented.
@@ -27,7 +28,8 @@ implemented.
 | Package & environment manager | [uv](https://docs.astral.sh/uv/) (build backend: `uv_build`) |
 | Web framework | FastAPI, served with Uvicorn |
 | Data validation | Pydantic v2 |
-| PDF processing | PyMuPDF (`pymupdf>=2.2,<2.3`), including its bundled PyMuPDF4LLM Markdown and layout engine |
+| PDF processing | PyMuPDF (`pymupdf>=2.2,<2.3`), including its bundled PyMuPDF4LLM Markdown and layout engine; in the `pdf` dependency group (offline ingestion only) |
+| Embeddings | sentence-transformers with CPU-only PyTorch, in the `embeddings` dependency group |
 | Testing | Pytest, pytest-cov |
 | Linting & formatting | Ruff |
 | Notebooks | Jupyter, ipykernel |
@@ -128,6 +130,21 @@ use npm and `package-lock.json`; see
 | Add a runtime dependency | `uv add <package>` |
 | Add a development dependency | `uv add --dev <package>` |
 | Remove a dependency | `uv remove <package>` |
+| Embedding service and experiments | `uv sync --group embeddings` |
+| PDF-free runtime environment (no PyMuPDF) | `uv sync --no-default-groups --group embeddings` |
+
+**Dependency groups.** `[project].dependencies` holds only what the runtime
+needs (FastAPI, Pydantic, Uvicorn); it no longer includes PyMuPDF (AFT-011).
+
+| Group | Contents | Installed by plain `uv sync` |
+| --- | --- | --- |
+| `dev` | Pytest, Ruff, Jupyter, NumPy | Yes (default group) |
+| `pdf` | `pymupdf` (with PyMuPDF4LLM), for PDF extraction and the ingestion CLI | Yes (default group) |
+| `embeddings` | sentence-transformers, CPU-only torch, NumPy | No: add `--group embeddings` |
+
+`uv sync` and `uv run` therefore behave as before for development. An
+environment for the embedding runtime leaves the `pdf` group out; see
+[Embedding Service](#embedding-service).
 
 Commit both `pyproject.toml` and `uv.lock` whenever dependencies change.
 
@@ -2000,9 +2017,11 @@ queries, not a formal evaluation (AFT-015).
 
 ### Setup
 
-The model libraries live in a separate `embeddings` dependency group, so
-production dependencies are unchanged. PyTorch comes from the CPU-only wheel
-index (no CUDA libraries).
+The model libraries live in the separate `embeddings` dependency group, shared
+with the [Embedding Service](#embedding-service) (AFT-011). PyTorch comes from
+the CPU-only wheel index (no CUDA libraries). The model specs, normalization,
+token counting, vector validation and model loading the runner uses are
+defined once in `backend.embeddings` and re-exported by the experiment modules.
 
 ```bash
 # From backend/
@@ -2311,8 +2330,225 @@ is set and both pinned models are cached.
 - Timings are single runs on one machine.
 - Output files are each atomic, but not as a set (see Usage); concurrent runs
   on the same output are not supported.
-- Importing the runner still loads PyMuPDF through `backend.ingestion`
-  (see the licensing review); separating them is AFT-011.
+- Since AFT-011, importing the runner no longer loads PyMuPDF, and it runs
+  in an environment without the `pdf` group (see
+  [Embedding Service](#embedding-service)).
+
+## Embedding Service
+
+`backend.embeddings` (AFT-011) is the production embedding service that the
+vector-storage and retrieval stories build on. It loads one pinned model,
+validates every input and output, and identifies its **embedding space** with
+a fingerprint to store with every vector. It has no database, retrieval or API
+code; those are AFT-012 to AFT-014.
+
+### Configuration
+
+| Setting | Default | Notes |
+| --- | --- | --- |
+| Model | `bge-small`: `BAAI/bge-small-en-v1.5` @ `5c38ec7c405ec4b44b94cc5a9bb96e735b38267a` | Provisional AFT-010 choice until AFT-015. Alternative: `minilm` (`sentence-transformers/all-MiniLM-L6-v2` @ `1110a243fdf4706b3f48f1d95db1a4f5529b4d41`) |
+| Sequence limit | 512 tokens | Checked against the model's 512 positions; MiniLM above its default 256 logs a warning |
+| Batch size | 16 | 1 to 256 |
+| Device | CPU | |
+| Output | 384-dimensional, unit-normalized float32 | Cosine similarity = dot product |
+| Query instruction | BGE: `Represent this sentence for searching relevant passages: ` | MiniLM: none. Documents never get one |
+| Loading | offline by default | Pinned revision, `trust_remote_code=False`, safetensors only |
+
+### Setup and offline operation
+
+```bash
+# From backend/
+uv sync --group embeddings
+
+# One time, with network access: download the pinned revision into the
+# Hugging Face cache, through the same safe loader.
+uv run --group embeddings python -c \
+  "from backend.embeddings import EmbeddingService; EmbeddingService.load(offline=False)"
+```
+
+After that, `EmbeddingService.load()` runs offline: it sets `HF_HUB_OFFLINE`
+and `TRANSFORMERS_OFFLINE` before any Hugging Face library is imported and
+loads with `local_files_only`, so it never downloads. A missing model raises
+`ModelLoadError` with these instructions. Errors name only the exception type,
+never library messages, which can contain cache paths or tokens. If a Hugging
+Face library was already imported in online mode, offline mode cannot take
+effect and `load()` raises `EmbeddingConfigError` instead of silently going
+online. Offline mode is process-wide and cannot be turned off again, so
+`load(offline=False)` after it is enabled also raises `EmbeddingConfigError`:
+download in a separate process, as above.
+
+These measures narrow what a model download can do; they do not by
+themselves make a model trustworthy. The integrity of the cache and of the
+pinned upstream files still matters.
+
+### Usage
+
+```python
+from backend.embedding_experiments.runner import load_checkpoint
+from backend.embeddings import EmbeddingService
+
+service = EmbeddingService.load()              # load once, reuse for every call
+
+checkpoint = load_checkpoint("../data/processed/atp-7-22-02.recursive-1000.contextual.json")
+vectors = service.embed_chunks(checkpoint.document.chunks)   # (667, 384) float32
+query = service.embed_query("How do I perform the turn and lunge exercise?")
+scores = vectors @ query                       # cosine similarity
+
+service.fingerprint                            # store with every vector
+service.space.to_dict()                        # the settings it identifies
+```
+
+| Method | Purpose |
+| --- | --- |
+| `embed_chunks(chunks)` | **The canonical path for contextual chunks** (AFT-013 must use it). Verifies each `ContextualChunk` (text and `embedding_text` hashes; the template v1 structure: `context_chars`, at most three context lines, the blank-line separator, the chapter line, and the chunk text at the end), applies normalization version 1, then encodes all in one batch call. Row `i` belongs to `chunks[i]`. |
+| `embed_documents(texts)`, `embed_document(text)` | Low-level: encode text the caller has **already prepared**, for ad-hoc encoding, tests and experiments. The service cannot check how the text was prepared, so these vectors may be stored under the fingerprint only if every text came from `document_input()`, which is what `embed_chunks` guarantees; never fill an index with them. An empty list returns a `(0, 384)` array without calling the model. |
+| `embed_query(text)` | One query. Pass the bare query; the instruction is added exactly once. |
+| `count_tokens(text, kind=...)` | The tokens the model will see, with special tokens and the prompt. |
+
+### Validation
+
+Before the model runs, every input in the call is checked:
+
+- It must be a `str`. A single string passed to `embed_documents` is a `TypeError`; otherwise it would be split into characters.
+- It must not be empty or whitespace only.
+- It must be at most 20,000 characters, a cheap guard before tokenizing.
+- Its tokens, counted with the real tokenizer (special tokens and the prompt included, truncation off), must not exceed the sequence limit. Too long is an error (`InputTooLongError`, naming the input's index and counts), never a silent truncation.
+- A query must not already start with the query instruction.
+
+The model output must be a float32 array of the expected shape, finite and of
+unit length, so zero vectors fail; nothing is cast or repaired. Errors and logs
+name inputs by index or chunk id and never contain their text.
+
+**Configuration integrity.**
+
+- **At construction:** the service describes the live model itself (module
+  stack, pooling, tokenizer class, size, sides and definition hash,
+  lower-casing, dimensions, positions), never trusting the description
+  recorded in the `LoadedModel`: a recorded description that differs is an
+  error. It checks the dimensions, positions and cosine similarity against
+  the pinned spec, then probes the encoder's own tokenization. The token
+  counter must agree with the encoder (prompt counted once), and an input of
+  exactly the limit must reach the model uncut. So the token check and
+  inference agree. The sequence limit is set only if construction succeeds.
+- **Before every encode:** the service re-describes the model (except the
+  tokenizer hash, the one costly step) and refuses to run if the sequence
+  limit or any recorded setting has changed. The service owns its model: do
+  not share one `LoadedModel` between services.
+- **Prompts:** always passed explicitly, so a model's built-in default prompts
+  can never be added.
+
+### Embedding space and fingerprint
+
+`service.fingerprint` is the SHA-256 of the canonical JSON of
+`service.space` (schema `aft-011-embedding-space/1`), which records:
+
+- model id and pinned revision
+- module stack and pooling configuration (CLS for BGE, mean for MiniLM)
+- dimensions, dtype, normalization and similarity
+- sequence limit, with truncation forbidden
+- tokenizer: class, vocabulary size, lower-casing, truncation and padding side, and a SHA-256 of its full serialized definition
+- query and document prompts
+- the document input contract (`contextual-embedding-text`, normalization version 1)
+
+Two models with the same dimension (BGE and MiniLM are both 384) have different
+fingerprints: the dimension alone never makes vectors compatible.
+
+**Space versus corpus provenance.** The space answers "can this query vector be
+compared with these document vectors?". Which source produced the vectors (the
+checkpoint SHA-256, ordered chunk ids, text hashes) is corpus provenance, kept
+separately: AFT-010's `CollectionFingerprint` and, in AFT-013, per-vector
+metadata.
+
+**How later stories use it.**
+
+- **AFT-012:** stores each space once, keyed by its fingerprint, and the vectors in a `vector(384)` column that references it.
+- **AFT-013:** stores each vector with the space fingerprint and its corpus provenance. It never mixes fingerprints in one index.
+- **AFT-014:** embeds queries with the same service and searches only vectors whose fingerprint equals `service.fingerprint`. A mismatch means re-embedding, never a silent fallback.
+
+**Dependency upgrades.** Library versions (`library_versions()`) are recorded
+as provenance, not hashed: hashing them would force a full re-embed on every
+patch release. Upgrades can still change vectors, so after upgrading
+sentence-transformers, transformers, tokenizers or torch, run the real-model
+regression tests before reusing stored vectors. If they fail, or cannot be
+run, re-embed:
+
+```bash
+AFT_EMBEDDING_MODELS=1 uv run --group embeddings pytest -m integration \
+  tests/test_embedding_service_integration.py
+```
+
+They compare production document and query vectors with the AFT-010 r07
+reference (max absolute difference 1e-5, cosine at least 0.99999) and check
+the golden fingerprint.
+
+### Dependency boundary (no PyMuPDF at runtime)
+
+`backend.embeddings`, checkpoint loading (`backend.ingestion.contextual`,
+`schema`) and the experiment runner import no PDF library. PyMuPDF is imported
+only inside the two functions that open a PDF; without the `pdf` group they
+raise `PDFDependencyError` (an `ImportError`) that names the group, and the
+ingestion CLI reports it and exits with status 1. The page-count check
+imports PyMuPDF alone, extraction both libraries. To build and check a PDF-free
+environment without touching the project's `.venv`:
+
+```bash
+# From backend/
+UV_PROJECT_ENVIRONMENT=/tmp/pdf-free-venv uv sync --frozen --no-group pdf --group embeddings
+AFT_PDF_FREE_ENV=1 AFT_EMBEDDING_MODELS=1 /tmp/pdf-free-venv/bin/python -m pytest \
+  tests/test_pdf_free_runtime.py tests/test_embedding_service.py \
+  tests/test_embedding_service_integration.py
+```
+
+Use that environment's `python` directly: a later `uv run` against the
+project would sync the default groups and install the `pdf` group again.
+`tests/test_pdf_free_runtime.py` also runs in the normal suite and fails if
+any runtime module starts importing PyMuPDF at import time. This separation is
+technical only. It does not resolve the AGPL or publication-rights questions
+(see [Licensing](#licensing)).
+
+### Design decisions
+
+- **One concrete class, no Protocol.** There is one implementation, and tests
+  inject a fake encoder through the loader, so the real validation code is
+  what gets tested. An interface becomes worthwhile when a second backend
+  appears.
+- **Load once, reuse.** Loading takes seconds; encoding a query takes
+  milliseconds. In notebook 09, model reuse was about 4x faster than
+  re-initializing for five queries (a single local run).
+- **One native batch call.** sentence-transformers sorts inputs by length,
+  batches and pads them, and restores the input order. Looping per document
+  would lose that.
+- **Reject rather than truncate.** A truncated vector looks valid but
+  represents less text than its citation claims. AFT-010 found that
+  normalization makes every chunk fit 512 tokens, so rejecting costs nothing
+  on the current corpus.
+- **Prompts passed explicitly.** `encode_query` falls back to a model's
+  configured `query` prompt only when no prompt is given. Passing the prompt
+  every time, and never prefixing the text, means exactly one instruction.
+- **Shared code, one direction.** The AFT-010 model specs, normalization, token
+  counting, vector validation and loader moved into `backend.embeddings`. The
+  experiment modules re-export them, so production code never depends on
+  experiment code, and both share one definition.
+
+### Tests
+
+| File | What | Runs |
+| --- | --- | --- |
+| `tests/test_embedding_service.py` | Validation, batching, prompts, configuration integrity, fingerprint, input contract, log safety (fakes) | Always |
+| `tests/test_pdf_free_runtime.py` | No PDF library imported; with `AFT_PDF_FREE_ENV=1`, the PDF-free environment loads and embeds | Always / opt-in |
+| `tests/test_embedding_service_integration.py` | Real BGE: vectors, instruction once, token boundary, AFT-010 r07 document and query regression, offline load from an empty cache | `AFT_EMBEDDING_MODELS=1` |
+
+### Limitations
+
+- BGE Small is provisional until AFT-015 evaluates retrieval on more queries.
+- CPU only, one process. Concurrent calls on one instance are not guaranteed
+  safe; AFT-014 decides how to share it.
+- MiniLM at 512 tokens is beyond its configured default of 256.
+- The `pdf` and `embeddings` groups are uv dependency groups, not package
+  extras; separate distributions or images are not built yet.
+- The import guard runs in the test suite; there is no CI workflow yet.
+- Configuration checks detect changes to the model's settings, not changes to
+  its weights in memory; the weights are covered by the pinned revision.
 
 ## Frontend
 
@@ -2360,11 +2596,15 @@ What this means:
   distribution is unlimited". Publications and generated data are still kept out
   of Git.
 
-**Future architectural consideration (not implemented):** ingestion runs offline.
-Separating it from the public API runtime, with PyMuPDF only in an ingestion
-dependency group or container, would keep AGPL code out of the deployed web
-service. Today `pymupdf` is a runtime dependency of the same `backend` package
-that will serve the API.
+**Dependency boundary (AFT-011, partly implemented):** ingestion runs offline.
+`pymupdf` is now only in the `pdf` dependency group, PyMuPDF is imported only
+when a PDF is opened, and a test checks that the embedding runtime imports no
+PDF library. An environment built with `uv sync --no-default-groups --group
+embeddings` has no PyMuPDF and was verified to load checkpoints and embed.
+Still open: separate distributions or container images for ingestion and the
+API, and a CI guard. This technical separation does **not** resolve the AGPL
+obligations or the publication-rights questions; both remain open in the
+[licensing review](docs/governance/preliminary-licensing-review.md).
 
 ## Linting and Formatting
 

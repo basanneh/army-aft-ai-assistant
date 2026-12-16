@@ -6,52 +6,36 @@ own tokenizer, with special tokens and without truncation, so an input that
 the model would silently cut is always visible.
 """
 
-import re
 from collections import Counter
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from typing import Any
 
 import numpy as np
 
 from backend.embedding_experiments.config import InputMode
+from backend.embeddings.inputs import (
+    NORMALIZATION_RULE,
+    NORMALIZATION_VERSION,
+    Tokenizer,
+    count_tokens,
+    map_normalized_offset,
+    normalize_embedding_text,
+)
 from backend.ingestion.contextual import ContextualChunk
 
-NORMALIZATION_VERSION = "1"
-NORMALIZATION_RULE = (
-    "contents-class chunks only: each run of 3 or more '.' (a dot leader) "
-    "is replaced by one space; all other chunks are unchanged"
-)
-_DOT_LEADER = re.compile(r"\.{3,}")
-
-
-def normalize_embedding_text(text: str, content_class: str) -> str:
-    """Apply normalization version 1 to one contextual embedding text."""
-    if content_class != "contents":
-        return text
-    return _DOT_LEADER.sub(" ", text)
-
-
-def map_normalized_offset(text: str, content_class: str, offset: int) -> int:
-    """Map an end offset in ``text`` to the same point after normalization.
-
-    Uses the normalization's own pattern. Each dot leader (``m.start`` to
-    ``m.end``) becomes one space, so later offsets shift left by
-    ``len - 1``. An offset strictly inside a leader maps to the end of its
-    replacement space: the whole replaced leader must be visible, which is
-    the conservative choice.
-    """
-    if not 0 <= offset <= len(text):
-        raise ValueError(f"offset {offset} outside text of length {len(text)}")
-    if content_class != "contents":
-        return offset
-    shift = 0
-    for m in _DOT_LEADER.finditer(text):
-        if offset <= m.start():
-            break
-        if offset < m.end():
-            return m.start() - shift + 1
-        shift += m.end() - m.start() - 1
-    return offset - shift
+# Normalization and token counting are shared with the production service
+# (AFT-011): defined in backend.embeddings.inputs and re-exported here.
+__all__ = [
+    "NORMALIZATION_RULE",
+    "NORMALIZATION_VERSION",
+    "Tokenizer",
+    "count_tokens",
+    "map_normalized_offset",
+    "normalize_embedding_text",
+    "oversized",
+    "prepare_inputs",
+    "token_stats",
+]
 
 
 def prepare_inputs(chunks: Sequence[ContextualChunk], mode: InputMode) -> list[str]:
@@ -65,18 +49,6 @@ def prepare_inputs(chunks: Sequence[ContextualChunk], mode: InputMode) -> list[s
             normalize_embedding_text(c.embedding_text, c.content_class) for c in chunks
         ]
     raise ValueError(f"unknown input mode {mode!r}")
-
-
-# A tokenizer is any callable with the Hugging Face signature used below.
-Tokenizer = Callable[..., Any]
-
-
-def count_tokens(tokenizer: Tokenizer, texts: Sequence[str]) -> list[int]:
-    """Token count of each text, including special tokens, never truncated."""
-    if not texts:
-        return []
-    encoded = tokenizer(list(texts), add_special_tokens=True, truncation=False)
-    return [len(ids) for ids in encoded["input_ids"]]
 
 
 def token_stats(

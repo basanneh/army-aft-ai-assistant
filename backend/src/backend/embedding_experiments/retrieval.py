@@ -16,14 +16,39 @@ from typing import Any
 
 import numpy as np
 
+from backend.embeddings.vectors import (
+    NORM_TOLERANCE,
+    EmbeddingValidationError,
+    ModelSignature,
+    validate_vectors,
+)
 from backend.ingestion.cleaning import read_bounded_bytes
 
-NORM_TOLERANCE = 1e-5
+# Vector validation and the model signature are shared with the production
+# service (AFT-011): defined in backend.embeddings.vectors, re-exported here.
+__all__ = [
+    "NORM_TOLERANCE",
+    "TOP_K",
+    "Collection",
+    "CollectionFingerprint",
+    "EmbeddingValidationError",
+    "EvalQuery",
+    "IncompatibleEmbeddingsError",
+    "ModelSignature",
+    "QuerySetError",
+    "QueryVector",
+    "check_labels",
+    "evidence_coverage",
+    "first_rank",
+    "ids_fingerprint",
+    "is_identity_hit",
+    "load_query_set",
+    "metrics",
+    "search",
+    "validate_vectors",
+]
+
 TOP_K = 5
-
-
-class EmbeddingValidationError(ValueError):
-    """Vectors have the wrong shape, dtype, values or norm."""
 
 
 class IncompatibleEmbeddingsError(ValueError):
@@ -40,22 +65,6 @@ def ids_fingerprint(chunk_ids: Sequence[str]) -> str:
 
 
 @dataclass(frozen=True, slots=True)
-class ModelSignature:
-    """What must match between a query vector and a document collection."""
-
-    model_id: str
-    revision: str
-    seq_len: int
-    tokenizer: str
-    do_lower_case: bool
-    query_prompt: str
-    document_prompt: str
-    normalize_embeddings: bool
-    dimensions: int
-    dtype: str
-
-
-@dataclass(frozen=True, slots=True)
 class CollectionFingerprint:
     """Everything that defines a document embedding collection."""
 
@@ -68,27 +77,6 @@ class CollectionFingerprint:
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
-
-
-def validate_vectors(vectors: Any, rows: int, dimensions: int) -> np.ndarray:
-    """Check a document embedding matrix: shape, dtype, finite, unit norm.
-
-    Raises:
-        EmbeddingValidationError: Naming the failed check, never any text.
-    """
-    if not isinstance(vectors, np.ndarray) or vectors.dtype != np.float32:
-        raise EmbeddingValidationError("embeddings must be a float32 NumPy array")
-    if vectors.shape != (rows, dimensions):
-        raise EmbeddingValidationError(
-            f"embedding shape {vectors.shape} != expected ({rows}, {dimensions})"
-        )
-    if not np.isfinite(vectors).all():
-        raise EmbeddingValidationError("embeddings contain NaN or infinite values")
-    norms = np.linalg.norm(vectors, axis=1)
-    if not np.allclose(norms, 1.0, atol=NORM_TOLERANCE):
-        bad = int((np.abs(norms - 1.0) > NORM_TOLERANCE).sum())
-        raise EmbeddingValidationError(f"{bad} embeddings are not unit length")
-    return vectors
 
 
 @dataclass(frozen=True, slots=True)

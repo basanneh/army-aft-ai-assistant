@@ -18,6 +18,13 @@ levels relative to the pages it processes together, so extracting pages
 individually would not produce equivalent Markdown.
 
 The command-line interface lives in ``backend.ingestion.__main__``.
+
+PyMuPDF and PyMuPDF4LLM (AGPL-3.0 or commercial, see
+``docs/governance/preliminary-licensing-review.md``) are imported only when a
+PDF is actually opened (:func:`pdf_libraries`, :func:`pymupdf_library`), not when this module is
+imported: the JSON checkpoint helpers here are used by stages and runtime code
+that must work without the ``pdf`` dependency group (AFT-011). This is a
+technical separation only; it does not settle any licensing question.
 """
 
 import contextlib
@@ -30,9 +37,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Self
-
-import pymupdf
-import pymupdf4llm
 
 from backend.ingestion.schema import (
     ENRICHED_SCHEMA_VERSION as ENRICHED_SCHEMA_VERSION,  # re-exported
@@ -269,6 +273,45 @@ def _page_to_dict(page: PageText) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
+class PDFDependencyError(ImportError):
+    """PyMuPDF or PyMuPDF4LLM is not installed."""
+
+
+def pdf_libraries() -> tuple[Any, Any]:
+    """Import and return ``(pymupdf, pymupdf4llm)`` on first use.
+
+    Raises:
+        PDFDependencyError: The ``pdf`` dependency group is not installed.
+    """
+    try:
+        import pymupdf
+        import pymupdf4llm
+    except ImportError as exc:
+        raise PDFDependencyError(
+            "PDF processing needs PyMuPDF and PyMuPDF4LLM, which are in the "
+            "'pdf' dependency group: run `uv sync --group pdf` (a default "
+            "group, so plain `uv sync` installs it)"
+        ) from exc
+    return pymupdf, pymupdf4llm
+
+
+def pymupdf_library() -> Any:
+    """Import and return ``pymupdf`` alone (no PyMuPDF4LLM) on first use.
+
+    Raises:
+        PDFDependencyError: The ``pdf`` dependency group is not installed.
+    """
+    try:
+        import pymupdf
+    except ImportError as exc:
+        raise PDFDependencyError(
+            "Opening a PDF needs PyMuPDF, which is in the 'pdf' dependency "
+            "group: run `uv sync --group pdf` (a default group, so plain "
+            "`uv sync` installs it)"
+        ) from exc
+    return pymupdf
+
+
 class PDFExtractionError(Exception):
     """Base class for all PDF extraction failures.
 
@@ -305,8 +348,11 @@ def extract_pdf(pdf_path: str | Path) -> ExtractionResult:
         InvalidPDFError: The file is not a valid PDF or is password-protected.
         PDFExtractionError: The file cannot be read, the extraction engine
             failed, or it returned unexpected output.
+        PDFDependencyError: PyMuPDF or PyMuPDF4LLM is not installed (the
+            ``pdf`` dependency group).
     """
     path = Path(pdf_path)
+    pymupdf, pymupdf4llm = pdf_libraries()
     logger.info("Starting PDF extraction: %s", path)
     started = time.perf_counter()
 

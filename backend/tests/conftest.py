@@ -9,7 +9,6 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from types import MappingProxyType
 
-import pymupdf
 import pytest
 
 from backend.ingestion import ExtractionResult, extract_pdf
@@ -43,6 +42,8 @@ def write_pdf(
     because it embeds a font with full Unicode coverage. The base-14 fonts used
     by ``insert_text`` cannot represent characters such as curly quotes.
     """
+    import pymupdf  # only here: the suite's PDF-free tests must collect without it
+
     with pymupdf.open() as doc:
         for html in pages:
             page = doc.new_page()
