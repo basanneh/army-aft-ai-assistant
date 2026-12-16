@@ -10,14 +10,13 @@ text, embedding inputs or vectors.
 
 import contextlib
 import hashlib
-import importlib.metadata
 import logging
 import os
 import platform
 import resource
 import sys
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -31,10 +30,8 @@ from backend.embedding_experiments.config import (
     MODELS,
     NORMALIZE_EMBEDDINGS,
     ExperimentConfigError,
-    ModelSpec,
     RunSpec,
     validate_run,
-    validate_spec,
 )
 from backend.embedding_experiments.inputs import (
     NORMALIZATION_RULE,
@@ -50,7 +47,6 @@ from backend.embedding_experiments.retrieval import (
     Collection,
     CollectionFingerprint,
     EvalQuery,
-    ModelSignature,
     QuerySetError,
     QueryVector,
     check_labels,
@@ -61,6 +57,24 @@ from backend.embedding_experiments.retrieval import (
     load_query_set,
     metrics,
     search,
+)
+from backend.embeddings.models import (
+    LoadedModel as LoadedModel,
+)
+from backend.embeddings.models import (
+    ModelLoader as ModelLoader,
+)
+from backend.embeddings.models import (
+    apply_offline_mode as apply_offline_mode,
+)
+from backend.embeddings.models import (
+    check_architecture as check_architecture,
+)
+from backend.embeddings.models import (
+    library_versions,
+)
+from backend.embeddings.models import (
+    load_model as load_model,
 )
 from backend.ingestion.chunking_strategies import config_id
 from backend.ingestion.cleaning import read_bounded_bytes
@@ -116,99 +130,9 @@ def load_checkpoint(path: str | Path) -> Checkpoint:
 # --- models --------------------------------------------------------------------
 
 
-@dataclass(slots=True)
-class LoadedModel:
-    """A loaded encoder and what was verified about it."""
-
-    spec: ModelSpec
-    model: Any  # encode_document / encode_query / max_seq_length / tokenizer
-    tokenizer_name: str
-    vocab_size: int
-    do_lower_case: bool
-    max_position_embeddings: int
-    dimensions: int
-    load_seconds: float
-
-    def signature(self, seq_len: int) -> ModelSignature:
-        return ModelSignature(
-            model_id=self.spec.model_id,
-            revision=self.spec.revision,
-            seq_len=seq_len,
-            tokenizer=self.tokenizer_name,
-            do_lower_case=self.do_lower_case,
-            query_prompt=self.spec.query_prompt,
-            document_prompt=self.spec.document_prompt,
-            normalize_embeddings=NORMALIZE_EMBEDDINGS,
-            dimensions=self.dimensions,
-            dtype="float32",
-        )
-
-
-def apply_offline_mode() -> None:
-    """Forbid Hub network access; must run before any Hugging Face import.
-
-    Raises:
-        RuntimeError: huggingface_hub was already imported in online mode,
-            so setting the variables now would have no effect.
-    """
-    os.environ["HF_HUB_OFFLINE"] = "1"
-    os.environ["TRANSFORMERS_OFFLINE"] = "1"
-    if "huggingface_hub" in sys.modules:
-        from huggingface_hub import constants
-
-        if not constants.HF_HUB_OFFLINE:
-            raise RuntimeError(
-                "offline mode requested after huggingface_hub was imported online"
-            )
-
-
-def check_architecture(spec: ModelSpec, max_positions: int, dimensions: int) -> None:
-    """The loaded model must match its pinned spec.
-
-    Raises:
-        ExperimentConfigError: Dimension or position limit differs.
-    """
-    if dimensions != spec.dimensions or max_positions != spec.max_position_embeddings:
-        raise ExperimentConfigError(
-            f"{spec.model_id}@{spec.revision[:12]}: loaded model has "
-            f"{dimensions} dimensions and {max_positions} positions; expected "
-            f"{spec.dimensions} and {spec.max_position_embeddings}"
-        )
-
-
-def load_model(spec: ModelSpec, *, offline: bool) -> LoadedModel:
-    """Load a pinned model on CPU: no remote code, safetensors weights only."""
-    validate_spec(spec)
-    start = time.perf_counter()
-    from sentence_transformers import SentenceTransformer  # lazy: heavy import
-
-    model = SentenceTransformer(
-        spec.model_id,
-        revision=spec.revision,
-        device=DEFAULT_DEVICE,
-        trust_remote_code=False,
-        local_files_only=offline,
-        model_kwargs={"use_safetensors": True},
-    )
-    seconds = time.perf_counter() - start
-    transformer = model[0]
-    max_positions = int(transformer.auto_model.config.max_position_embeddings)
-    dimensions = int(model.get_embedding_dimension())
-    check_architecture(spec, max_positions, dimensions)
-    tokenizer = model.tokenizer
-    return LoadedModel(
-        spec=spec,
-        model=model,
-        tokenizer_name=type(tokenizer).__name__,
-        vocab_size=len(tokenizer),
-        do_lower_case=bool(getattr(transformer, "do_lower_case", False)),
-        max_position_embeddings=max_positions,
-        dimensions=dimensions,
-        load_seconds=seconds,
-    )
-
-
-ModelLoader = Callable[..., LoadedModel]
+# LoadedModel, load_model, apply_offline_mode and check_architecture are
+# shared with the production service (AFT-011): defined in
+# backend.embeddings.models and re-exported here unchanged.
 
 
 # --- measurements --------------------------------------------------------------
@@ -422,7 +346,7 @@ def _execute(
     vectors = model.encode_document(texts, **encode_kwargs)
     encode_seconds = time.perf_counter() - start
 
-    signature = loaded.signature(run.seq_len)
+    signature = loaded.signature(run.seq_len, normalize_embeddings=NORMALIZE_EMBEDDINGS)
     fingerprint = CollectionFingerprint(
         model=signature,
         input_mode=run.input_mode,
@@ -710,20 +634,7 @@ def run_experiments(
 
 def environment() -> dict[str, Any]:
     """Software and hardware the run used (varies between machines)."""
-    versions = {}
-    for name in (
-        "sentence-transformers",
-        "torch",
-        "transformers",
-        "tokenizers",
-        "huggingface-hub",
-        "safetensors",
-        "numpy",
-    ):
-        try:
-            versions[name] = importlib.metadata.version(name)
-        except importlib.metadata.PackageNotFoundError:
-            versions[name] = None
+    versions = library_versions()
     cpu = platform.processor() or None
     with contextlib.suppress(OSError):
         for line in Path("/proc/cpuinfo").read_text().splitlines():

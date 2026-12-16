@@ -296,6 +296,13 @@ def _leading_heading_title(text: str) -> str | None:
     return heading.title if heading is not None else None
 
 
+def chapter_line(chapter: ChapterRef) -> str:
+    """The template-v1 chapter context line: ``Chapter N: title`` or ``Chapter N``."""
+    if chapter.title:
+        return f"Chapter {chapter.number}: {chapter.title}"
+    return f"Chapter {chapter.number}"
+
+
 def build_embedding_text(
     *,
     publication_number: str | None,
@@ -330,11 +337,7 @@ def build_embedding_text(
     if document_line:
         lines.append(document_line)
     if chapter is not None:
-        lines.append(
-            f"Chapter {chapter.number}: {chapter.title}"
-            if chapter.title
-            else f"Chapter {chapter.number}"
-        )
+        lines.append(chapter_line(chapter))
     skip = {_normalized(title), _normalized(chapter.title if chapter else None)}
     headings: list[str] = []
     for heading in heading_path:

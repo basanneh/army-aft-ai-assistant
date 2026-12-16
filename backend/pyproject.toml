@@ -7,10 +7,11 @@ authors = [
     { name = "Baboucarr Sanneh", email = "basanneh@gmail.com" }
 ]
 requires-python = ">=3.12"
+# Runtime dependencies only: no PDF library (AFT-011). PDF extraction needs
+# the "pdf" group below.
 dependencies = [
     "fastapi>=0.165.0",
     "pydantic>=2.14.4",
-    "pymupdf>=2.2,<2.3",
     "uvicorn>=0.55.0",
 ]
 
@@ -30,13 +31,24 @@ dev = [
     "pytest-cov>=7.1.0",
     "ruff>=0.17.6",
 ]
-# Embedding experiments (AFT-010) only: not a production runtime dependency.
-# Install with `uv sync --group embeddings`; run with `uv run --group embeddings`.
+# Offline PDF ingestion only (AFT-011): PyMuPDF and PyMuPDF4LLM (AGPL-3.0 or
+# commercial; see docs/governance/preliminary-licensing-review.md). A default
+# group, so `uv sync` and the ingestion CLI work as before. A PDF-free runtime
+# environment: `uv sync --no-default-groups --group embeddings`.
+pdf = [
+    "pymupdf>=2.2,<2.3",
+]
+# Embedding service (AFT-011) and experiments (AFT-010): sentence-transformers
+# and CPU-only PyTorch. Install with `uv sync --group embeddings`; run with
+# `uv run --group embeddings`.
 embeddings = [
     "numpy>=2.5,<3",
     "sentence-transformers>=6.3,<7",
     "torch>=2.15,<2.16",
 ]
+
+[tool.uv]
+default-groups = ["dev", "pdf"]
 
 # CPU-only PyTorch wheels (no CUDA libraries), used only for the embeddings group.
 [[tool.uv.index]]

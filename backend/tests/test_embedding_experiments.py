@@ -16,6 +16,7 @@ from typing import Any
 
 import numpy as np
 import pytest
+from embedding_fakes import FakeEncoder, FakeTokenizer
 from test_chunking import FIXED
 from test_contextual import contextual
 from test_segmentation import one_chapter
@@ -73,53 +74,8 @@ JUMPER = "chapter-1/2-high-jumper"
 # --- fakes --------------------------------------------------------------------
 
 
-class FakeTokenizer:
-    """Whitespace words plus [CLS] and [SEP]; a fast tokenizer with offsets."""
-
-    is_fast = True
-
-    def words(self, text: str) -> list[tuple[int, int]]:
-        return [m.span() for m in re.finditer(r"\S+", text)]
-
-    def __call__(
-        self,
-        texts,
-        *,
-        add_special_tokens,
-        truncation,
-        max_length=None,
-        return_offsets_mapping=False,
-    ):
-        assert add_special_tokens is True  # special tokens are always counted
-        if not return_offsets_mapping:  # token counts: never truncated
-            assert truncation is False
-            return {"input_ids": [[0] * (len(self.words(t)) + 2) for t in texts]}
-        spans = self.words(texts)
-        if truncation:
-            spans = spans[: max_length - 2]  # right side, like BERT
-        return {"offset_mapping": [(0, 0), *spans, (0, 0)]}
-
-
-def _bag_of_words(text: str) -> np.ndarray:
-    vector = np.zeros(DIM, dtype=np.float32)
-    for word in text.lower().replace(".", " ").split():
-        vector[int(hashlib.sha256(word.encode()).hexdigest(), 16) % DIM] += 1.0
-    vector[0] += 1e-3  # never all-zero
-    return vector / np.linalg.norm(vector)
-
-
-class FakeEncoder:
-    def __init__(self) -> None:
-        self.tokenizer = FakeTokenizer()
-        self.max_seq_length = 256
-        self.encoded: list[str] = []
-
-    def encode_document(self, texts, *, prompt, **_: Any) -> np.ndarray:
-        self.encoded.extend(texts)
-        return np.stack([_bag_of_words(prompt + t) for t in texts])
-
-    def encode_query(self, query, *, prompt, **_: Any) -> np.ndarray:
-        return _bag_of_words(prompt + query)
+# FakeTokenizer and FakeEncoder live in embedding_fakes (shared with the
+# AFT-011 service tests).
 
 
 def fake_loader(spec, *, offline):
@@ -301,7 +257,8 @@ def test_offline_mode_is_refused_once_the_hub_is_imported_online(monkeypatch):
     monkeypatch.setitem(__import__("sys").modules, "huggingface_hub", online)
     with pytest.raises(RuntimeError, match="after huggingface_hub was imported"):
         runner.apply_offline_mode()
-    assert __import__("os").environ["HF_HUB_OFFLINE"] == "1"
+    # A refused request changes nothing (AFT-011 C9): the variable stays unset.
+    assert "HF_HUB_OFFLINE" not in __import__("os").environ
 
 
 # --- vectors and compatibility ------------------------------------------------------

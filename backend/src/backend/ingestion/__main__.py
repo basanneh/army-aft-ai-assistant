@@ -78,6 +78,7 @@ from backend.ingestion.metadata import (
     validate_overrides,
 )
 from backend.ingestion.pdf_extractor import (
+    PDFDependencyError,
     PDFExtractionError,
     extract_pdf,
     load_extraction_json,
@@ -96,7 +97,14 @@ logger = logging.getLogger(__name__)
 
 def main(argv: Sequence[str] | None = None) -> int:
     """Run the CLI. Returns a process exit code."""
-    args = list(sys.argv[1:] if argv is None else argv)
+    try:
+        return _dispatch(list(sys.argv[1:] if argv is None else argv))
+    except PDFDependencyError as exc:  # the "pdf" dependency group is missing
+        logger.error("%s", exc)
+        return 1
+
+
+def _dispatch(args: list[str]) -> int:
     if args and args[0] == "enrich":
         return _enrich_command(args[1:])
     if args and args[0] == "clean":
