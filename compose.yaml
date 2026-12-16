@@ -1,0 +1,42 @@
+# Local development database for the Army AFT AI Assistant (AFT-012):
+# PostgreSQL 17 with pgvector. Development only; see README "Database".
+#
+# Values come from the git-ignored .env next to this file (copy .env.example).
+# The application uses the PG* variables only and never needs the
+# administrator password.
+name: army-aft
+
+services:
+  db:
+    # Tag for readers, digest for immutability: the digest is what is pulled.
+    # PostgreSQL 17.12 (Debian trixie) with pgvector 1.0.0.
+    image: pgvector/pgvector:1.0.0-pg17-trixie@sha256:5b07d56d9dff59b4dcfa6bb385f1870c9c4a2f30389bab4444e8d361e0739061
+    environment:
+      POSTGRES_DB: ${PGDATABASE:-aft}
+      # Bootstrap superuser: initialization and administration only.
+      POSTGRES_USER: ${AFT_DB_ADMIN_USER:-aft_admin}
+      POSTGRES_PASSWORD: ${AFT_DB_ADMIN_PASSWORD:?set AFT_DB_ADMIN_PASSWORD in .env}
+      # Runtime role created by docker/postgres/initdb (no superuser rights).
+      AFT_DB_APP_USER: ${PGUSER:-aft_app}
+      AFT_DB_APP_PASSWORD: ${PGPASSWORD:?set PGPASSWORD in .env}
+    ports:
+      # Localhost only. 55433 avoids a host PostgreSQL (5432) and the AFT-012
+      # practice container (55432).
+      - "127.0.0.1:${PGPORT:-55433}:5432"
+    volumes:
+      - aft_pgdata:/var/lib/postgresql/data
+      # Runs only when the data volume is empty (first start).
+      - ./docker/postgres/initdb:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      # TCP readiness only. During initialization the server listens on its
+      # Unix socket alone, so a TCP check cannot report "healthy" before the
+      # init script has finished. It does not prove authentication or that
+      # pgvector is installed: `python -m backend.database` checks those.
+      test: ["CMD-SHELL", "pg_isready -q -h 127.0.0.1 -p 5432 -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+
+volumes:
+  aft_pgdata:

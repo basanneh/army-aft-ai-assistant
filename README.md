@@ -12,8 +12,9 @@ and Holistic Health and Fitness (H2F) assistant.
 Early development. The repository contains the project skeleton, a configured
 Python backend environment, a PDF extraction service, metadata enrichment,
 Markdown cleaning, section segmentation and section-aware chunking (the first
-stages of document ingestion), and an embedding service (AFT-011). Vector
-storage and retrieval are not implemented yet.
+stages of document ingestion), an embedding service (AFT-011) and a local
+PostgreSQL 17 + pgvector development database (AFT-012). Vector storage and
+retrieval are not implemented yet.
 It also has an initialized React
 frontend that shows a landing page. Other application features are not yet
 implemented.
@@ -53,6 +54,8 @@ implemented.
   manages Python for you, so you don't need a separate Python install.
 - Python 3.12 (pinned in [backend/.python-version](backend/.python-version); uv
   fetches it automatically if missing)
+- For the database: Docker Engine with the Compose v2 plugin
+  (`docker compose`); see [Database](#database-postgresql--pgvector).
 - For the frontend: Node.js 24.23.0 (pinned in
   [frontend/.nvmrc](frontend/.nvmrc)). Install it per user with
   [nvm](https://github.com/nvm-sh/nvm), without sudo; see
@@ -64,11 +67,15 @@ implemented.
 .
 ├── backend/                # Python backend (uv project)
 │   ├── src/backend/        # Application package
-│   │   └── ingestion/      # Document ingestion (extraction, enrichment, cleaning, segmentation, chunking, chunk context)
+│   │   ├── ingestion/      # Document ingestion (extraction, enrichment, cleaning, segmentation, chunking, chunk context)
+│   │   └── database.py     # PostgreSQL connectivity check (AFT-012)
 │   ├── tests/              # Pytest suite (synthetic PDF fixtures in conftest.py)
 │   ├── pyproject.toml      # Dependencies and tool configuration (Ruff, Pytest, Coverage)
 │   ├── uv.lock             # Locked dependency versions
 │   └── .python-version     # Python version pin (3.12)
+├── docker/postgres/initdb/ # Database initialization (pgvector, runtime role)
+├── compose.yaml            # Local PostgreSQL 17 + pgvector (development only)
+├── .env.example            # Database settings template (copy to .env, never commit .env)
 ├── data/                   # Local data, git-ignored except .gitkeep files
 │   ├── raw/                # Source PDFs (place publications here)
 │   └── processed/          # Generated outputs (extraction, enriched, cleaned, segmented and chunked JSON)
@@ -2612,6 +2619,161 @@ technical only. It does not resolve the AGPL or publication-rights questions
 - Configuration checks detect changes to the model's settings, not changes to
   its weights in memory; the weights are covered by the pinned revision.
 
+## Database (PostgreSQL + pgvector)
+
+A local development database for the vector storage stories (AFT-013 onward):
+PostgreSQL 17 with the pgvector extension, run by Docker Compose from
+[compose.yaml](compose.yaml). It contains no application tables yet; AFT-013
+adds the schema for chunks and vectors.
+
+| Setting | Value |
+| --- | --- |
+| Image | `pgvector/pgvector:1.0.0-pg17-trixie`, pinned by digest `sha256:5b07d56d…` |
+| Versions | PostgreSQL 17.12, pgvector 1.0.0 |
+| Port | `127.0.0.1:55433` (localhost only; avoids 5432 and the 55432 practice container) |
+| Database | `aft` |
+| Volume | `army-aft_aft_pgdata` (named, persistent) |
+
+### Roles and schemas
+
+| Role or schema | Purpose |
+| --- | --- |
+| `aft_admin` | Bootstrap **superuser** created by the image. Initialization and administration only; never the application's account. |
+| `aft_app` | Runtime login role: no superuser, create-database, create-role, replication or row-security bypass rights, and no role memberships. |
+| schema `extensions` | Owned by `aft_admin`; holds the `vector` extension. `aft_app` may use it but not create objects in it. |
+| schema `aft` | Owned by `aft_app`; later stories create their tables here. |
+| schema `public` | No `CREATE` for anyone except its owner. |
+
+`aft_app`'s `search_path` is `aft, extensions`, so the `vector` type and its
+operators (`<->`, `<=>`, `<#>`) work without qualification. Separate
+migration and runtime roles are deferred to a later story.
+
+### Setup
+
+```bash
+# From the repository root
+cp .env.example .env            # then replace both "change-me" passwords, e.g.
+openssl rand -base64 24 | tr -d '/+='
+docker compose config --quiet   # validates the file; fails if a password is missing
+docker compose up -d --wait     # starts and waits for the health check
+docker compose ps               # STATUS shows "(healthy)", PORTS 127.0.0.1:55433->5432/tcp
+```
+
+Compose reads `.env` for variable substitution. Variables already exported in
+your shell take precedence over `.env`, so an unrelated `PGPASSWORD` in your
+shell would be used instead; unset it first.
+
+### Initialization
+
+On the **first start with an empty volume**, the image runs
+[docker/postgres/initdb/01-init-aft.sh](docker/postgres/initdb/01-init-aft.sh)
+as the superuser. It creates the `extensions` schema and the `vector`
+extension, the `aft_app` role, its `aft` schema and its privileges, and stops
+at the first error.
+
+On **an existing volume the image skips initialization entirely.** This
+includes a volume whose first initialization failed part-way. To initialize
+or repair an existing volume, run the script yourself (it is idempotent):
+
+```bash
+docker compose exec -u postgres db /docker-entrypoint-initdb.d/01-init-aft.sh
+```
+
+If `aft_app` already exists, the script verifies it and never alters it. It
+refuses, with an error, a role that has extra attributes (such as
+`CREATEDB`), belongs to other roles, owns a database, or has `CREATE` outside
+schema `aft`. Fix the role as the administrator, then run the script again.
+
+### Passwords are not rotated by `.env`
+
+PostgreSQL keeps the passwords it was created with. **Changing `.env` later
+does not change them**, and the application then fails with "authentication
+failed". To change the runtime password, set it in the database and then in
+`.env`:
+
+```bash
+docker compose exec -u postgres db psql -U aft_admin -d aft -c '\password aft_app'
+```
+
+`\password` prompts for the new value and sends only its SCRAM hash, so the
+password appears in no command line, SQL text or log. The administrator
+password works the same way (`\password aft_admin`).
+
+### Connecting and verifying
+
+The application uses the standard libpq variables from `.env` (`PGHOST`,
+`PGPORT`, `PGDATABASE`, `PGUSER`, `PGPASSWORD`) and never needs the
+administrator password, so load only the `PG` lines:
+
+```bash
+# From backend/
+set -a; . <(grep '^PG' ../.env); set +a
+
+uv run python -m backend.database        # connectivity check, exit code 0 or 1
+psql                                     # optional, if psql is installed locally
+
+# The integration checks (TEMP tables and rolled-back transactions only)
+AFT_DB_TESTS=1 uv run pytest -m integration tests/test_database_integration.py
+```
+
+Each check proves something different:
+
+| Check | Proves |
+| --- | --- |
+| Health check (`docker compose ps`) | The server accepts **TCP** connections. Initialization listens only on the Unix socket, so the check cannot pass before the init script finishes. It does not log in. |
+| `python -m backend.database` | Authentication as `PGUSER`, that the role is not a superuser, the `search_path`, and the pgvector version and schema. |
+| Integration tests | The above, plus a 384-dimension vector round trip with cosine distance, rejection of 383 and 385 dimensions, and that `aft_app` cannot create objects outside schema `aft`, create extensions or roles, or drop `vector`. |
+
+Connection errors are sanitized: a category (authentication failed, server
+not reachable, timeout and so on), the target `user@host:port/database` and
+the next step, never the password or libpq's raw message.
+
+### Stopping and persistence
+
+```bash
+docker compose stop      # stop, keep the container and data
+docker compose down      # remove the container and network; the data volume stays
+docker compose up -d --wait   # data and roles are still there
+```
+
+The data lives in the named volume `army-aft_aft_pgdata`, which survives
+`down` and container recreation. **Nothing in this project deletes it.**
+Removing it (`docker compose down -v` or `docker volume rm
+army-aft_aft_pgdata`) permanently destroys the database and is a manual
+decision; the next start then initializes a new, empty database.
+
+### Security limitations (local development only)
+
+- **Passwords are plain text in `.env`** (git-ignored; keep it mode `600`).
+  The container's environment holds them too, so anyone who can run `docker
+  inspect` or `docker exec` can read them. Docker access is effectively root
+  access to this database.
+- **Inside the container, connections are trusted** without a password (the
+  image's default for the Unix socket and the container's own `127.0.0.1`).
+  Connections through the published port use `scram-sha-256` passwords.
+- **The runtime password passes through SQL once**, when the role is created.
+  It is read with psql `\getenv`, never on a command line, and shell tracing
+  and SQL echo are off. But a failing `CREATE ROLE`, or server statement
+  logging if someone enables it, can record that statement in the server log.
+- **No TLS.** It is acceptable only because the port is bound to localhost.
+  Binding to `0.0.0.0` or exposing the port remotely is not supported.
+- **The superuser exists** and holds the extension schema. Use it only for
+  administration.
+- Production needs, at minimum: a secrets manager, TLS, separate migration and
+  runtime roles, backups and a hardened or managed server.
+
+### Limitations
+
+- No application schema, migrations, connection pool or FastAPI integration
+  yet (AFT-013 and AFT-014).
+- Updating the image means changing the digest by hand and checking the
+  versions again. A newer pgvector needs `ALTER EXTENSION vector UPDATE` on
+  an existing volume.
+- psycopg is in the `db` dependency group, not the runtime dependencies yet.
+- No CI database service yet.
+- The health check runs as the bootstrap user name; `pg_isready` does not log
+  in, so it proves no credentials.
+
 ## Frontend
 
 The browser client lives in [`frontend/`](frontend/). Setup, commands,
@@ -2707,7 +2869,12 @@ interpreter directly.
 
 ## Environment Variables
 
-The backend doesn't read any environment variables yet.
+The backend reads only libpq's standard database variables (`PGHOST`,
+`PGPORT`, `PGDATABASE`, `PGUSER`, `PGPASSWORD`), and only in
+`backend.database`. Docker Compose also reads `AFT_DB_ADMIN_USER` and
+`AFT_DB_ADMIN_PASSWORD`, which the application never needs. All of them are
+documented in [.env.example](.env.example); see
+[Database](#database-postgresql--pgvector).
 
 The frontend documents its variables in
 [frontend/.env.example](frontend/.env.example). There is currently one,
