@@ -13,8 +13,8 @@ Early development. The repository contains the project skeleton, a configured
 Python backend environment, a PDF extraction service, metadata enrichment,
 Markdown cleaning, section segmentation and section-aware chunking (the first
 stages of document ingestion), an embedding service (AFT-011) and a local
-PostgreSQL 17 + pgvector development database (AFT-012). Vector storage and
-retrieval are not implemented yet.
+PostgreSQL 17 + pgvector development database (AFT-012) and persistent,
+incremental vector ingestion (AFT-013). Retrieval is not implemented yet.
 It also has an initialized React
 frontend that shows a landing page. Other application features are not yet
 implemented.
@@ -68,6 +68,7 @@ implemented.
 ├── backend/                # Python backend (uv project)
 │   ├── src/backend/        # Application package
 │   │   ├── ingestion/      # Document ingestion (extraction, enrichment, cleaning, segmentation, chunking, chunk context)
+│   │   ├── vector_store/   # Schema migrations and vector ingestion (AFT-013)
 │   │   └── database.py     # PostgreSQL connectivity check (AFT-012)
 │   ├── tests/              # Pytest suite (synthetic PDF fixtures in conftest.py)
 │   ├── pyproject.toml      # Dependencies and tool configuration (Ruff, Pytest, Coverage)
@@ -2623,8 +2624,8 @@ technical only. It does not resolve the AGPL or publication-rights questions
 
 A local development database for the vector storage stories (AFT-013 onward):
 PostgreSQL 17 with the pgvector extension, run by Docker Compose from
-[compose.yaml](compose.yaml). It contains no application tables yet; AFT-013
-adds the schema for chunks and vectors.
+[compose.yaml](compose.yaml). AFT-013's tables (see
+[Vector Ingestion](#vector-ingestion)) are created by its migrations.
 
 | Setting | Value |
 | --- | --- |
@@ -2764,8 +2765,8 @@ decision; the next start then initializes a new, empty database.
 
 ### Limitations
 
-- No application schema, migrations, connection pool or FastAPI integration
-  yet (AFT-013 and AFT-014).
+- No connection pool or FastAPI integration yet (AFT-014). The AFT-013
+  tables come from `python -m backend.vector_store migrate`.
 - Updating the image means changing the digest by hand and checking the
   versions again. A newer pgvector needs `ALTER EXTENSION vector UPDATE` on
   an existing volume.
@@ -2773,6 +2774,171 @@ decision; the next start then initializes a new, empty database.
 - No CI database service yet.
 - The health check runs as the bootstrap user name; `pg_isready` does not log
   in, so it proves no credentials.
+
+## Vector Ingestion
+
+`backend.vector_store` (AFT-013) stores contextual checkpoints (schema 2.5) and
+their embeddings in the [local database](#database-postgresql--pgvector). It
+reuses the AFT-009 checkpoint validators, the AFT-011 `EmbeddingService`
+(BGE Small, 512 tokens) and the AFT-012 database and role. Retrieval is
+AFT-014.
+
+### Usage
+
+```bash
+# From backend/, with the database running and only the PG* variables loaded
+set -a; . <(grep '^PG' ../.env); set +a
+
+uv run python -m backend.vector_store migrate     # create or update the tables (idempotent)
+
+# Ingest with trusted verification against the chunked checkpoint it came from
+HF_HUB_OFFLINE=1 uv run --group embeddings python -m backend.vector_store ingest \
+    ../data/processed/atp-7-22-02.recursive-1000.contextual.json \
+    --chunked ../data/processed/atp-7-22-02.recursive-1000.chunked.json
+# Without the chunked file you must say so: --unverified (recorded as "standalone")
+# Options: --model bge-small, --seq-len 512, --batch-size 16, --json
+```
+
+The report lists the edition, checkpoint hash, verification level, chunk set,
+embedding-space fingerprint, counts (total, eligible, excluded with reasons,
+existing, embedded, inserted) and timings. It contains no document text.
+Exit codes: 0 success; 1 invalid input, conflict, database or model error; 2
+bad arguments.
+
+### Tables (schema `aft`, migration 1)
+
+| Table | Holds | Key |
+| --- | --- | --- |
+| `embedding_spaces` | The AFT-011 embedding space (JSON) and its fingerprint | fingerprint |
+| `document_editions` | Document and edition identity, the original **PDF** fingerprint (`source_pdf_sha256`, `pdf_fingerprint_verified`, `pdf_fingerprint_basis`) and all document metadata | `edition_id`; the PDF hash is unique |
+| `chunk_sets` | One chunking and contextual configuration of an edition, bound to one checkpoint: `checkpoint_sha256`, `chunked_source_sha256`, `verification`, `verified_chunked_sha256` | identity; edition + config id + rules versions + template is unique |
+| `chunks` | Original chunk text, text and embedding-text hashes, prepared-input hash, pages, printed page labels, source spans, chapter, heading paths, content class, flags, eligibility and exclusion reason | chunk set + `chunk_id` |
+| `chunk_embeddings` | One validated, unit-norm `vector(384)` per eligible chunk and embedding space | chunk set + `chunk_id` + space |
+
+Chunk identifiers contain the chunking configuration but not the document, so
+every key includes the chunk set (and so the edition). Different chunking
+configurations and different embedding spaces never collide: each vector row
+names its space, and retrieval must filter by it. The embeddings foreign key
+covers `(chunk_set_id, chunk_id, prepared_input_sha256, eligible)`, so the
+database itself refuses a vector for any other prepared input or for an
+excluded chunk.
+
+`python -m backend.vector_store migrate` applies migrations in one
+transaction and records the SHA-256 of each; it refuses to run if an applied
+migration's SQL changed. Ingestion checks the schema is current and never
+migrates by itself.
+
+### Hashes and verification
+
+| Check | What it identifies or proves |
+| --- | --- |
+| Content hash (`text_sha256`) | The original chunk text. |
+| Prepared-input hash (`prepared_input_sha256`) | The exact text given to the model: `document_input` (contextual embedding text, normalization v1). |
+| Embedding-space fingerprint | The model, revision, tokenizer, pooling, limits, prompts and input contract (AFT-011). Vectors are comparable only within one fingerprint. |
+| Checkpoint hash (`checkpoint_sha256`) | The bytes of the contextual checkpoint that was ingested. |
+| Standalone validation | The checkpoint is internally consistent: valid 2.5 structure, and every embedding text, class and statistic rebuilds exactly from its own fields. |
+| Trusted verification (`chunked-source`) | Also: the chunked checkpoint's SHA-256 matches the one recorded, and contextualizing it again gives an identical document. One level up only; it does **not** verify the PDF. |
+| PDF fingerprint (`pdf_fingerprint_verified`) | As recorded by AFT-004 for the original PDF. Never set by ingestion. |
+
+A trusted run on a chunk set stored as `standalone` (same checkpoint bytes)
+upgrades it to `chunked-source`; that is the only update ingestion makes. An
+unverified rerun never downgrades it.
+
+### What a run does
+
+1. **Validate** the checkpoint (and verify it, unless `--unverified`), and
+   refuse an unresolved edition (`@unknown`) or one without a PDF fingerprint.
+2. **Prepare** every chunk with AFT-011's `document_input`, which re-checks
+   both hashes and the template; a mismatch stops the run (nothing is
+   repaired). A chunk whose prepared input is empty or whitespace-only is
+   stored as excluded (`empty_prepared_input`) and reported; no other chunk is
+   excluded (contents, index and glossary chunks stay eligible; filtering is
+   AFT-015). Every eligible chunk is counted with the service's tokenizer
+   (prompt and special tokens included); any over the limit stops the run
+   before inference, listing their ids. The model must produce 384
+   dimensions and use the one input contract the schema stores.
+   Text or metadata containing a NUL character (which PostgreSQL cannot
+   store) stops the run before inference, naming only its location; nothing
+   is removed or repaired.
+3. **Compare** with the database. Rows that exist must match field by field
+   (text, hashes, metadata, pages, spans and so on; insertion times are not
+   compared). These are conflicts, reported before inference: a different
+   checkpoint for the same edition and configuration; stored chunks that are
+   not in the checkpoint; the same PDF fingerprint stored under another
+   edition; the same checkpoint bytes stored under another chunk-set
+   identity (for example after a rules-version change). Conflicts name ids
+   and fields, never values. The write transaction checks them again, so a
+   concurrent run cannot slip past them.
+4. **Embed** only eligible chunks without a vector in this space, outside any
+   transaction, then validate the vectors again (shape, float32, finite,
+   unit norm, one per chunk).
+5. **Write** everything in one transaction with `INSERT ... ON CONFLICT DO
+   NOTHING`, then re-read and compare every row of the chunk set, both the
+   rows this run relied on to skip work and the rows it inserted. A
+   concurrent run that stored different data makes this one fail and roll
+   back; committed rows are never updated or deleted.
+
+So an identical second run performs **no inference and no inserts** (it still
+loads the model, to know the embedding-space fingerprint). A run on a
+partially stored checkpoint, or with a new embedding space, embeds only what
+is missing. On ATP 7-22.02 (recursive, 667 chunks): the first run embedded and
+stored 667 chunks in about 72 s of CPU inference; the repeat took under a
+second after the model load; the stored vectors are bit-identical to AFT-010
+run r07's.
+
+### Security
+
+- All stored document content is untrusted data. Ingestion stores it; it does
+  not sanitize or interpret it, and it is **not** a prompt-injection defense.
+- SQL is parameterized; table and column names are constants.
+- Errors are sanitized, for `ingest` and `migrate` alike: database errors
+  keep only their class, SQLSTATE and constraint name. Logs and reports
+  contain counts, ids, hashes and timings.
+- `ingest_prepared(conn, ...)` (the database half, for callers that manage
+  connections) requires an **idle connection in autocommit mode**; it runs
+  its own transactions and refuses any other connection without touching it.
+  `ingest_checkpoint` opens and configures its own connection.
+- `aft_app` runs migrations and ingestion. It **owns** schema `aft` and its
+  tables, so it is not yet a runtime-only role: the code never updates (except
+  the verification upgrade) or deletes, but the role could. No privilege was
+  added for AFT-013.
+- Publication text and embeddings are stored only in the local database
+  volume, never in Git.
+
+### Tests
+
+```bash
+# From backend/
+uv run --group embeddings pytest tests/test_vector_ingestion.py      # no database
+AFT_DB_TESTS=1 uv run --group embeddings pytest -m integration \
+    tests/test_vector_store_integration.py                            # synthetic editions, cleaned up
+AFT_DB_TESTS=1 AFT_EMBEDDING_MODELS=1 HF_HUB_OFFLINE=1 uv run --group embeddings \
+    pytest -m integration tests/test_vector_ingestion_real_model.py  # needs the ingested ATP corpus
+```
+
+The real-model tests never ingest or delete the real corpus. They compare it
+with AFT-010's r07 vectors only if that local file matches its recorded
+SHA-256, and skip with "historical compatibility NOT verified" otherwise.
+
+### Limitations
+
+- One vector width (384) and one input contract; anything else needs a new
+  migration.
+- An identical rerun still loads the model (seconds) to establish the
+  fingerprint.
+- Trusted verification goes one level up (contextual against chunked).
+- No deletion or re-ingestion command: resolving a conflict is an
+  administrator task.
+- **Edition metadata is compared strictly.** Several chunking configurations
+  of one edition are supported when their document metadata is identical.
+  Re-extracting or renaming the same PDF can change that metadata (file name,
+  warnings, provenance, fingerprint verification) and is then refused as an
+  edition conflict rather than silently overwritten or discarded.
+  Re-extraction and metadata versioning are deferred to AFT-053.
+- Only NUL characters are checked as unstorable; other text is stored as
+  given.
+- No vector index, retrieval or filtering yet (AFT-014, AFT-015).
+- Runtime least privilege (separate migration and runtime roles) is deferred.
 
 ## Frontend
 
