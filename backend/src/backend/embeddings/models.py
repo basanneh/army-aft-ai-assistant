@@ -15,6 +15,7 @@ local cache and of the pinned upstream files still matters.
 
 import hashlib
 import importlib.metadata
+import json
 import os
 import re
 import sys
@@ -136,6 +137,40 @@ class ModelDescription:
         ]
 
 
+# Top-level keys of a serialized tokenizer that hold runtime state, not the
+# definition: sentence-transformers' encode path (through transformers'
+# set_truncation_and_padding) overwrites them on every call.
+_TRANSIENT_TOKENIZER_STATE = ("truncation", "padding")
+
+
+def tokenizer_definition_sha256(serialized: str) -> str:
+    """SHA-256 of a tokenizer's canonical definition.
+
+    ``serialized`` is the backend tokenizer's JSON (``to_str()``). It is parsed
+    into a copy (the live tokenizer is never changed), its top-level runtime
+    ``truncation`` and ``padding`` state is removed, and it is re-serialized
+    with sorted keys and compact separators. Everything else is hashed: the
+    model and vocabulary, normalizer, pre-tokenizer, post-processor (special
+    tokens), added tokens and decoder. So the hash is the same before and
+    after the tokenizer is used, and changes when the tokenization does.
+
+    Raises:
+        EmbeddingConfigError: ``serialized`` is not a JSON object.
+    """
+    try:
+        definition = json.loads(serialized)
+    except ValueError:
+        definition = None
+    if not isinstance(definition, dict):
+        raise EmbeddingConfigError("the tokenizer definition is not a JSON object")
+    for key in _TRANSIENT_TOKENIZER_STATE:
+        definition.pop(key, None)
+    canonical = json.dumps(
+        definition, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
 def _qualified(obj: Any) -> str:
     return f"{type(obj).__module__}.{type(obj).__qualname__}"
 
@@ -154,7 +189,7 @@ def describe_model(model: Any, *, hash_tokenizer: bool = True) -> ModelDescripti
     )
     backend = getattr(tokenizer, "backend_tokenizer", None)
     tokenizer_sha256 = (
-        hashlib.sha256(backend.to_str().encode("utf-8")).hexdigest()
+        tokenizer_definition_sha256(backend.to_str())
         if hash_tokenizer and backend is not None
         else ""
     )

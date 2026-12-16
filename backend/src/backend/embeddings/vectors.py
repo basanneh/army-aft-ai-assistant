@@ -23,7 +23,11 @@ from typing import Any
 import numpy as np
 
 NORM_TOLERANCE = 1e-5
-SPACE_SCHEMA_VERSION = "aft-011-embedding-space/1"
+SPACE_SCHEMA_VERSION = "aft-011-embedding-space/2"
+"""Version 2 (AFT-011 C15): ``tokenizer_sha256`` hashes the canonical tokenizer
+definition, without the runtime truncation and padding state that encoding
+overwrites. Version 1 hashed the raw serialization, which changed after the
+tokenizer was used; no vectors were ever stored under version 1."""
 
 
 class EmbeddingValidationError(ValueError):
@@ -78,11 +82,22 @@ class EmbeddingSpace:
     """Everything that makes two embedding vectors comparable.
 
     ``pooling`` is the pooling module's configuration as sorted key/value
-    pairs (hashable). ``tokenizer_sha256`` hashes the tokenizer's full
-    serialized definition (normalizer, pre-tokenizer, vocabulary,
-    post-processor), so a different tokenization changes the space even if
-    the class and vocabulary size are equal. Library versions are deliberately
-    not included: see the README on dependency upgrades.
+    pairs (hashable). ``tokenizer_sha256`` hashes the tokenizer's canonical
+    definition (normalizer, pre-tokenizer, vocabulary, added and special
+    tokens, post-processor, decoder; see
+    :func:`~backend.embeddings.models.tokenizer_definition_sha256`), so a
+    different tokenization changes the space even if the class and vocabulary
+    size are equal. The runtime truncation and padding state is excluded from
+    that hash; the effective limit and sides are recorded explicitly
+    (``seq_len``, ``truncation``, ``truncation_side``, ``padding_side``).
+
+    Library version numbers are recorded as provenance, not hashed. A library
+    upgrade can still change the fingerprint through what *is* hashed, such
+    as the fully qualified module class paths in ``modules`` or the
+    tokenizer serialization. A fingerprint mismatch must be investigated:
+    stored vectors are never relabelled as compatible without verification
+    (the real-model regression tests), and are re-embedded when
+    compatibility cannot be established.
     """
 
     model_id: str

@@ -104,25 +104,51 @@ def document_input(chunk: ContextualChunk) -> str:
 def _follows_template(chunk: ContextualChunk) -> bool:
     """Structural check of template v1 (AFT-009 ``build_embedding_text``).
 
-    The context is ``context_chars`` long: either empty, or 1 to 3 non-empty
-    lines (document, chapter, headings) followed by one blank line. A chunk
-    with a chapter has exactly the line AFT-009's ``chapter_line`` builds for
-    it (``Chapter 1`` never matches ``Chapter 10``). The document title is
-    not on the chunk, so the other lines' wording is not rebuilt here; the
-    hashes above already tie the text to the checkpoint that AFT-009 validated.
+    Template v1 is ``"\\n".join(lines) + "\\n\\n" + text``, where ``lines`` are
+    the document line (publication number and title), the chapter line and
+    the heading line, each present only if it has content. The check:
+
+    * the context is ``context_chars`` long: empty only for a chunk without a
+      chapter, otherwise non-empty lines ending in one blank line;
+    * a chunk with a chapter ends its context with exactly the line AFT-009's
+      ``chapter_line`` builds for it (``Chapter 1`` never matches
+      ``Chapter 10``), optionally followed by one single-line heading line,
+      and preceded only by a non-empty document line.
+
+    **Verification boundary.** The publication number and title are document
+    metadata, not on the chunk, so the document line is not rebuilt: it may
+    hold any text, including several lines or only whitespace (both are
+    legitimate AFT-009 output). Nor is the heading line's wording rebuilt
+    (it depends on the title). For a chunk without a chapter only the
+    structure is checked. This is structural validation, not proof that the
+    context is authentic; the text hashes tie it to the checkpoint that
+    AFT-009 wrote and validated.
     """
     context_chars = len(chunk.embedding_text) - len(chunk.text)
     if chunk.context_chars != context_chars:
         return False
     if context_chars == 0:
-        return True
+        return chunk.chapter is None  # a chapter always produces a context line
     context = chunk.embedding_text[:context_chars]
-    if not context.endswith("\n\n"):
+    if not context.endswith("\n\n") or context_chars == 2:
         return False
-    lines = context[:-2].split("\n")
-    if not 1 <= len(lines) <= 3 or not all(line.strip() for line in lines):
-        return False
-    return chunk.chapter is None or chapter_line(chunk.chapter) in lines
+    if chunk.chapter is None:
+        return True
+    body, line = context[:-2], chapter_line(chunk.chapter)
+    candidates = [body]  # ... chapter line last
+    head, newline, heading = body.rpartition("\n")
+    if newline and heading.strip():
+        candidates.append(head)  # ... chapter line, then one heading line
+    return any(
+        candidate.endswith(line)
+        and _is_document_prefix(candidate[: len(candidate) - len(line)])
+        for candidate in candidates
+    )
+
+
+def _is_document_prefix(prefix: str) -> bool:
+    """Nothing, or a non-empty document line (any text) and its line break."""
+    return prefix == "" or (len(prefix) > 1 and prefix.endswith("\n"))
 
 
 # A tokenizer is any callable with the Hugging Face signature used below.

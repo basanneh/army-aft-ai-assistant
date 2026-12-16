@@ -76,22 +76,27 @@ VISIBILITY = (
 )
 MAX_ABS = 1e-5
 MIN_COSINE = 0.99999
-# The real embedding spaces at the pinned revisions (recorded 2026-12-15 with
-# sentence-transformers 6.3.0, transformers 5.27.1, tokenizers 0.23.3). A
-# change here means the space changed: re-run the AFT-010 comparison below and
-# re-embed stored vectors.
-# Keyed by (model, sequence limit); each model's default limit is the first.
+# The real embedding spaces at the pinned revisions, schema
+# aft-011-embedding-space/2 (recorded 2026-12-16 with sentence-transformers
+# 6.3.0, transformers 5.27.1, tokenizers 0.23.3). A change here means the
+# space changed: re-run the AFT-010 comparisons below and re-embed stored
+# vectors. Schema 1 values (raw tokenizer serialization, which changed after
+# the tokenizer was used; AFT-011 C15) were BGE 512 0221144..., MiniLM 512
+# 6e0f8d3... and MiniLM 256 1471836...: a representation change only, the
+# vectors are unchanged (see the historical comparisons below).
 GOLDEN = {
     (
         "bge-small",
         512,
-    ): "022114462fd67bc9fbb6b61d2cf2f08235c25c04f04f269daf9732024c947912",
-    ("minilm", 256): "14718362fe3f140eae2469eb6c5fa567c55252a03d2bc303e1f2390482bfd595",
-    ("minilm", 512): "6e0f8d38fb4914078da94ed4205275a63d97578ac83b8162b33fc2fa06a6bf35",
+    ): "d68cd1289ee824165dd5656b94b6583fc34d98c33fd9164b35dd549d081bc972",
+    ("minilm", 256): "054a03a83b704bfcc7fb0e77e127f2856f2e04393b53404848ffc001aee4abc9",
+    ("minilm", 512): "c52fa6e2574b3d9b64d4cbefc8b191cf58678802304ee5e1ebd9abff56cedc4a",
 }
-BGE_TOKENIZER_SHA256 = (
-    "0d1764e0999486aeb7852c49ce3bacbd28b16b3297394bd98ceb9afbe4202208"
-)
+# Canonical tokenizer definition hashes (runtime truncation/padding excluded).
+TOKENIZER_SHA256 = {
+    "bge-small": "68266fae8d45ed181d5831ceb85b149e223854731506cf0aff27422934feec4d",
+    "minilm": "be31104b6f24999221b2d3c998f415a4ed94b29fdf35ac7d72fba1fc7aacd4ce",
+}
 
 
 def _require_models() -> None:
@@ -146,8 +151,35 @@ def test_real_vectors_are_valid_and_the_space_is_the_recorded_one(service):
         "include_prompt": True,
         "pooling_mode": "cls",
     }
-    assert space["tokenizer_sha256"] == BGE_TOKENIZER_SHA256
+    assert space["tokenizer_sha256"] == TOKENIZER_SHA256["bge-small"]
     assert space["modules"][-1].endswith(".Normalize")
+
+
+@pytest.mark.parametrize("key", ["bge-small", "minilm"])
+def test_real_tokenizer_fingerprint_is_stable_across_tokenizer_use(key):
+    """AFT-011 C15: encoding overwrites the tokenizer's runtime truncation and
+    padding state; neither the tokenizer hash nor the fingerprint may follow."""
+    _require_models()
+    from backend.embeddings import EmbeddingService
+    from backend.embeddings.models import MODELS, describe_model, load_model
+
+    spec = MODELS[key]
+    loaded = load_model(spec, offline=True)
+    model, tokenizer = loaded.model, loaded.model.tokenizer
+    fresh = describe_model(model)
+    assert fresh.tokenizer_sha256 == loaded.tokenizer_sha256 == TOKENIZER_SHA256[key]
+    tokenizer(["count"], add_special_tokens=True, truncation=False)
+    model.encode_document(["a document"], prompt="", convert_to_numpy=True)
+    model.encode_query("a query", prompt=spec.query_prompt, convert_to_numpy=True)
+    model.preprocess(["probe"], prompt="")
+    tokenizer(["x"], padding="max_length", max_length=16, truncation=True)
+    assert '"max_length":16' in tokenizer.backend_tokenizer.to_str().replace(" ", "")
+    assert describe_model(model) == fresh  # runtime state is not the definition
+    service = EmbeddingService(loaded)  # a used LoadedModel is accepted
+    assert service.fingerprint == GOLDEN[(key, spec.default_seq_len)]
+    service.embed_documents(["The rower."])
+    service.embed_query("What is the rower?")
+    assert EmbeddingService(loaded).fingerprint == service.fingerprint
 
 
 def test_real_query_instruction_is_applied_exactly_once(service, reference):

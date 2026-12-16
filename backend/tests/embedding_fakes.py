@@ -11,6 +11,7 @@ concatenation), ``preprocess`` (the encoder's own, truncating tokenization),
 """
 
 import hashlib
+import json
 import re
 import types
 from typing import Any
@@ -28,15 +29,36 @@ class FakeTokenizer:
     is_fast = True
     truncation_side = "right"
     padding_side = "right"
-    definition = "fake whitespace tokenizer v1"
+    # The serialized definition (like tokenizers' JSON). ``runtime`` stands in
+    # for the truncation and padding state that real encode calls overwrite.
+    definition: dict[str, Any] = {
+        "version": "1.0",
+        "normalizer": {"type": "BertNormalizer", "lowercase": True},
+        "pre_tokenizer": {"type": "Whitespace"},
+        "post_processor": {"type": "TemplateProcessing", "single": "[CLS] $A [SEP]"},
+        "model": {"type": "WordLevel", "vocab": "fake-30522"},
+    }
+
+    def __init__(self) -> None:
+        self.runtime: dict[str, Any] = {"truncation": None, "padding": None}
 
     def __len__(self) -> int:
         return 30522
 
     @property
     def backend_tokenizer(self) -> Any:
-        """Stands in for the serialized tokenizer definition that is hashed."""
-        return types.SimpleNamespace(to_str=lambda: self.definition)
+        """Serializes the definition with the current runtime state, as
+        ``tokenizers.Tokenizer.to_str()`` does."""
+        return types.SimpleNamespace(
+            to_str=lambda: json.dumps({**self.definition, **self.runtime})
+        )
+
+    def use(self, max_length: int) -> None:
+        """What transformers' set_truncation_and_padding does on encode."""
+        self.runtime = {
+            "truncation": {"max_length": max_length, "strategy": "LongestFirst"},
+            "padding": {"strategy": "BatchLongest"},
+        }
 
     def words(self, text: str) -> list[tuple[int, int]]:
         return [m.span() for m in re.finditer(r"\S+", text)]
@@ -118,10 +140,12 @@ class FakeEncoder:
         return self.modules[index]
 
     def encode_document(self, texts, *, prompt, **_: Any) -> np.ndarray:
+        self.tokenizer.use(self.max_seq_length)
         self.encoded.extend(texts)
         return np.stack([_bag_of_words(prompt + t) for t in texts])
 
     def encode_query(self, query, *, prompt, **_: Any) -> np.ndarray:
+        self.tokenizer.use(self.max_seq_length)
         return _bag_of_words(prompt + query)
 
     # Used by the AFT-011 service; unused by the AFT-010 runner.
@@ -133,6 +157,7 @@ class FakeEncoder:
 
     def preprocess(self, texts, prompt=None, **_: Any) -> dict[str, np.ndarray]:
         """The encoder's own tokenization: prompt prepended, truncated."""
+        self.tokenizer.use(self.max_seq_length)
         lengths = [
             min(len(self.tokenizer.words((prompt or "") + t)) + 2, self.max_seq_length)
             for t in texts

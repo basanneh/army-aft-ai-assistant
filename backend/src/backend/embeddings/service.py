@@ -114,16 +114,25 @@ def _check_string(index: int, text: Any) -> None:
         raise InputTooLongError(index, len(text), MAX_INPUT_CHARS, "characters")
 
 
+_TOKENIZER_SIDES = frozenset({"left", "right"})
+
+
 def _check_description(spec_id: str, live: ModelDescription) -> None:
     missing = [
         name
-        for name in ("modules", "pooling", "tokenizer_sha256", "truncation_side")
+        for name in ("modules", "pooling", "tokenizer_sha256")
         if not getattr(live, name)
+    ]
+    missing += [
+        name
+        for name in ("truncation_side", "padding_side")
+        if getattr(live, name) not in _TOKENIZER_SIDES
     ]
     if missing:
         raise EmbeddingConfigError(
-            f"{spec_id}: the model does not describe its {', '.join(missing)}; "
-            "its embedding space cannot be identified"
+            f"{spec_id}: the model does not describe a valid {', '.join(missing)} "
+            "(sides must be 'left' or 'right'); its embedding space cannot be "
+            "identified"
         )
 
 
@@ -392,12 +401,15 @@ class EmbeddingService:
         accepts, must reach the encoder whole: so an accepted input is never
         truncated.
         """
-        for prompt in {self._spec.document_prompt, self._spec.query_prompt}:
+        for kind in ("document", "query"):
+            prompt = self._prompt(kind)
             counted = count_tokens(self._tokenizer, [prompt + _PROBE_WORD])[0]
             if counted > self.seq_len:
+                with_prompt = "the query prompt, " if prompt else "no prompt, "
                 raise EmbeddingConfigError(
-                    f"the prompt alone needs {counted} tokens; seq_len is "
-                    f"{self.seq_len}"
+                    f"seq_len {self.seq_len} is too small: the smallest {kind} "
+                    f"input (special tokens, {with_prompt}and one word of "
+                    f"content) needs {counted} tokens"
                 )
             if self._inference_tokens(_PROBE_WORD, prompt) != counted:
                 raise EmbeddingConfigError(
@@ -407,7 +419,7 @@ class EmbeddingService:
         one, two = count_tokens(
             self._tokenizer, [_PROBE_WORD, f"{_PROBE_WORD} {_PROBE_WORD}"]
         )
-        if two != one + 1 or one >= self.seq_len:
+        if two != one + 1:
             raise EmbeddingConfigError(
                 "cannot build a token-budget probe for this tokenizer"
             )
@@ -491,10 +503,27 @@ class EmbeddingService:
         :func:`~backend.embeddings.inputs.document_input` (contextual
         embedding text, normalization version 1), then all are encoded in
         one batch call. Row ``i`` belongs to ``chunks[i]``.
+
+        Chunks are never skipped. A chunk whose prepared input is empty or
+        whitespace only (a ``whitespace_only`` chunk without context) is
+        rejected, naming its index and id, and nothing is encoded: callers
+        must remove ineligible chunks first. Which chunks are eligible for
+        the corpus is decided in AFT-013 and AFT-015.
         """
         if isinstance(chunks, str | bytes) or not isinstance(chunks, Sequence):
             raise TypeError("chunks must be a sequence of ContextualChunk")
-        return self.embed_documents([document_input(c) for c in chunks])
+        prepared = []
+        for index, chunk in enumerate(chunks):
+            text = document_input(chunk)
+            if not text.strip():
+                raise EmbeddingInputError(
+                    f"chunk {index} ({chunk.chunk_id}) has an empty or "
+                    "whitespace-only embedding input; remove ineligible chunks "
+                    "(such as whitespace_only ones without context) before "
+                    "embed_chunks"
+                )
+            prepared.append(text)
+        return self.embed_documents(prepared)
 
     def embed_query(self, text: str) -> np.ndarray:
         """Encode one search query; returns ``(dimensions,)``.

@@ -277,16 +277,33 @@ class PDFDependencyError(ImportError):
     """PyMuPDF or PyMuPDF4LLM is not installed."""
 
 
+_PDF_PACKAGES = frozenset({"pymupdf", "pymupdf4llm"})
+
+
+def _not_installed(exc: ModuleNotFoundError) -> bool:
+    """Whether the PDF package itself is missing, not something it imports.
+
+    Any other import failure of an installed package (a missing dependency of
+    its own, a native library that will not load, an ABI mismatch) is left
+    to propagate unchanged: installing the group would not fix it.
+    """
+    return exc.name in _PDF_PACKAGES
+
+
 def pdf_libraries() -> tuple[Any, Any]:
     """Import and return ``(pymupdf, pymupdf4llm)`` on first use.
 
     Raises:
-        PDFDependencyError: The ``pdf`` dependency group is not installed.
+        PDFDependencyError: PyMuPDF or PyMuPDF4LLM is not installed (the
+            ``pdf`` dependency group is missing).
+        ImportError: Installed, but failed to load; the original error.
     """
     try:
         import pymupdf
         import pymupdf4llm
-    except ImportError as exc:
+    except ModuleNotFoundError as exc:
+        if not _not_installed(exc):
+            raise
         raise PDFDependencyError(
             "PDF processing needs PyMuPDF and PyMuPDF4LLM, which are in the "
             "'pdf' dependency group: run `uv sync --group pdf` (a default "
@@ -299,11 +316,15 @@ def pymupdf_library() -> Any:
     """Import and return ``pymupdf`` alone (no PyMuPDF4LLM) on first use.
 
     Raises:
-        PDFDependencyError: The ``pdf`` dependency group is not installed.
+        PDFDependencyError: PyMuPDF is not installed (the ``pdf`` dependency
+            group is missing).
+        ImportError: Installed, but failed to load; the original error.
     """
     try:
         import pymupdf
-    except ImportError as exc:
+    except ModuleNotFoundError as exc:
+        if not _not_installed(exc):
+            raise
         raise PDFDependencyError(
             "Opening a PDF needs PyMuPDF, which is in the 'pdf' dependency "
             "group: run `uv sync --group pdf` (a default group, so plain "

@@ -13,6 +13,7 @@ A technical separation only: it does not settle any licensing question (see
 docs/governance/preliminary-licensing-review.md).
 """
 
+import builtins
 import importlib.util
 import os
 import subprocess
@@ -111,3 +112,53 @@ def test_pdf_free_environment_loads_checkpoints_and_embeds(tmp_path):
         assert vectors.shape == (len(checkpoint.document.chunks), 384)
         assert "sentence_transformers" in sys.modules
     assert not any(m.split(".")[0] in PDF_MODULES for m in sys.modules)
+
+
+def _failing_import(monkeypatch, name: str, error: ImportError) -> None:
+    real = builtins.__import__
+
+    def fake(module, *args, **kwargs):
+        if module == name:
+            raise error
+        return real(module, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", fake)
+
+
+@pytest.mark.parametrize(
+    ("helper", "package"),
+    [
+        ("pdf_libraries", "pymupdf"),
+        ("pdf_libraries", "pymupdf4llm"),
+        ("pymupdf_library", "pymupdf"),
+    ],
+)
+def test_missing_pdf_package_is_reported_as_the_missing_group(
+    monkeypatch, helper, package
+):
+    from backend.ingestion import pdf_extractor
+
+    missing = ModuleNotFoundError(f"No module named '{package}'", name=package)
+    _failing_import(monkeypatch, package, missing)
+    with pytest.raises(pdf_extractor.PDFDependencyError, match="uv sync --group pdf"):
+        getattr(pdf_extractor, helper)()
+
+
+@pytest.mark.parametrize("helper", ["pdf_libraries", "pymupdf_library"])
+@pytest.mark.parametrize(
+    "error",
+    [
+        ModuleNotFoundError("No module named 'mupdf_helper'", name="mupdf_helper"),
+        ImportError("libmupdf.so.26: undefined symbol: fz_open_document"),
+    ],
+)
+def test_installed_but_broken_pdf_package_keeps_its_own_error(
+    monkeypatch, helper, error
+):
+    from backend.ingestion import pdf_extractor
+
+    _failing_import(monkeypatch, "pymupdf", error)
+    with pytest.raises(ImportError) as info:
+        getattr(pdf_extractor, helper)()
+    assert info.value is error  # not turned into installation instructions
+    assert not isinstance(info.value, pdf_extractor.PDFDependencyError)

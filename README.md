@@ -2413,7 +2413,7 @@ service.space.to_dict()                        # the settings it identifies
 
 | Method | Purpose |
 | --- | --- |
-| `embed_chunks(chunks)` | **The canonical path for contextual chunks** (AFT-013 must use it). Verifies each `ContextualChunk` (text and `embedding_text` hashes; the template v1 structure: `context_chars`, at most three context lines, the blank-line separator, exactly the chapter line AFT-009 builds for the chunk's chapter (`Chapter 1` never matches `Chapter 10`), and the chunk text at the end), applies normalization version 1, then encodes all in one batch call. Row `i` belongs to `chunks[i]`. |
+| `embed_chunks(chunks)` | **The canonical path for contextual chunks** (AFT-013 must use it). Verifies each `ContextualChunk` (text and `embedding_text` hashes; the template v1 structure: `context_chars`, the blank-line separator, the chunk text at the end, and for a chunk with a chapter exactly the chapter line AFT-009 builds for it (`Chapter 1` never matches `Chapter 10`), followed by at most one heading line), applies normalization version 1, then encodes all in one batch call. Row `i` belongs to `chunks[i]`; chunks are never skipped. A chunk whose prepared input is empty or whitespace only is rejected by index and chunk id, and nothing is encoded: callers must remove ineligible chunks first (the corpus eligibility policy is AFT-013 and AFT-015). The document line (publication number and title) is document metadata, not on the chunk, so it is not rebuilt: it may span several lines or be only whitespace. This is structural validation, not proof that the context is authentic; the hashes tie it to the AFT-009 checkpoint. |
 | `embed_documents(texts)`, `embed_document(text)` | Low-level: encode text the caller has **already prepared**, for ad-hoc encoding, tests and experiments. The service cannot check how the text was prepared, so these vectors may be stored under the fingerprint only if every text came from `document_input()`, which is what `embed_chunks` guarantees; never fill an index with them. An empty list returns a `(0, 384)` array without calling the model. |
 | `embed_query(text)` | One query. Pass the bare query; the instruction is added exactly once. |
 | `count_tokens(text, kind=...)` | The tokens the model will see, with special tokens and the prompt. The count may exceed the sequence limit (that is how callers find out), but text over 20,000 characters is rejected (`InputTooLongError`) before the tokenizer runs. |
@@ -2435,7 +2435,8 @@ name inputs by index or chunk id and never contain their text.
 **Configuration integrity.**
 
 - **At construction:** the service describes the live model itself (module
-  stack, pooling, tokenizer class, size, sides and definition hash,
+  stack, pooling, tokenizer class, size, sides (each `left` or `right`) and
+  definition hash,
   lower-casing, dimensions, positions), never trusting the description
   recorded in the `LoadedModel`: a recorded description that differs is an
   error. It checks the dimensions, positions and cosine similarity against
@@ -2457,13 +2458,13 @@ name inputs by index or chunk id and never contain their text.
 ### Embedding space and fingerprint
 
 `service.fingerprint` is the SHA-256 of the canonical JSON of
-`service.space` (schema `aft-011-embedding-space/1`), which records:
+`service.space` (schema `aft-011-embedding-space/2`), which records:
 
 - model id and pinned revision
 - module stack and pooling configuration (CLS for BGE, mean for MiniLM)
 - dimensions, dtype, normalization and similarity
 - sequence limit, with truncation forbidden
-- tokenizer: class, vocabulary size, lower-casing, truncation and padding side, and a SHA-256 of its full serialized definition
+- tokenizer: class, vocabulary size, lower-casing, truncation and padding side, and a SHA-256 of its canonical definition (see below)
 - query and document prompts
 - the document input contract (`contextual-embedding-text`, normalization version 1)
 
@@ -2482,12 +2483,30 @@ metadata.
 - **AFT-013:** stores each vector with the space fingerprint and its corpus provenance. It never mixes fingerprints in one index.
 - **AFT-014:** embeds queries with the same service and searches only vectors whose fingerprint equals `service.fingerprint`. A mismatch means re-embedding, never a silent fallback.
 
-**Dependency upgrades.** Library versions (`library_versions()`) are recorded
-as provenance, not hashed: hashing them would force a full re-embed on every
-patch release. Upgrades can still change vectors, so after upgrading
-sentence-transformers, transformers, tokenizers or torch, run the real-model
-regression tests before reusing stored vectors. If they fail, or cannot be
-run, re-embed:
+**Tokenizer hash.** The hash covers the tokenizer's serialized JSON (vocabulary
+and model, normalizer, pre-tokenizer, post-processor and special tokens, added
+tokens, decoder) after removing its top-level `truncation` and `padding`
+entries and sorting keys. Those two entries are runtime state that every
+encode call overwrites, so the raw serialization changed once a tokenizer was
+used (schema 1 hashed it raw; schema 2 fixes this, AFT-011 C15). The effective
+limit and sides are recorded explicitly instead (`seq_len`, `truncation`,
+`truncation_side`, `padding_side`). The live tokenizer is never changed to
+compute the hash. No vectors were stored under schema 1.
+
+**Dependency upgrades.** Library version numbers (`library_versions()`) are
+recorded as provenance, not hashed: hashing them would force a full re-embed
+on every patch release. An upgrade can nevertheless change the fingerprint
+through what is hashed, for example the fully qualified module class paths in
+the module stack or the tokenizer serialization, and it can change vectors
+without changing the fingerprint. So after upgrading sentence-transformers,
+transformers, tokenizers or torch:
+
+- a **fingerprint mismatch** is investigated, never resolved by relabelling
+  stored vectors as compatible;
+- compatibility is established only by the real-model regression tests below;
+- if they fail or cannot be run, the corpus is **re-embedded**.
+
+Run:
 
 ```bash
 AFT_EMBEDDING_MODELS=1 uv run --group embeddings pytest -m integration \
@@ -2520,9 +2539,12 @@ procedure are documented in
 `backend.embeddings`, checkpoint loading (`backend.ingestion.contextual`,
 `schema`) and the experiment runner import no PDF library. (`backend.embeddings`
 does import NumPy, from the `embeddings` group.) PyMuPDF is imported
-only inside the two functions that open a PDF; without the `pdf` group they
-raise `PDFDependencyError` (an `ImportError`) that names the group, and the
-ingestion CLI reports it and exits with status 1. The page-count check
+only inside the two functions that open a PDF; when PyMuPDF or PyMuPDF4LLM
+is not installed they raise `PDFDependencyError` (an `ImportError`) that names
+the group, and the ingestion CLI reports it and exits with status 1. An
+installed package that fails to load (a missing dependency of its own, a
+native library or ABI problem) raises its original error instead, since
+installing the group would not fix it. The page-count check
 imports PyMuPDF alone, extraction both libraries. To build and check a PDF-free
 environment without touching the project's `.venv`:
 

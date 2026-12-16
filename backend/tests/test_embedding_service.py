@@ -9,6 +9,7 @@ models.
 """
 
 import dataclasses
+import json
 import logging
 import os
 import re
@@ -42,7 +43,12 @@ from backend.embeddings import (
 )
 from backend.embeddings import models as models_module
 from backend.embeddings import service as service_module
-from backend.embeddings.models import LoadedModel, describe_model
+from backend.embeddings.models import (
+    LoadedModel,
+    describe_model,
+    tokenizer_definition_sha256,
+)
+from backend.ingestion.contextual import build_embedding_text
 from backend.ingestion.schema import text_sha256
 
 BGE = MODELS["bge-small"]
@@ -57,17 +63,17 @@ FAKE_CONFIG = {
     "bge-small": {"pooling_mode": "cls", "do_lower_case": True},
     "minilm": {"pooling_mode": "mean", "do_lower_case": False},
 }
-# Fingerprints of the fake-model spaces at each model's default sequence limit
-# (BGE 512, MiniLM 256). They differ from the real ones only through the
-# tokenizer hash (the fake tokenizer has its own definition); the real
-# fingerprints are checked in test_embedding_service_integration.py.
+# Fingerprints of the fake-model spaces (schema aft-011-embedding-space/2) at
+# each model's default sequence limit (BGE 512, MiniLM 256). They differ from
+# the real ones only through the tokenizer hash (the fake tokenizer has its
+# own definition); the real fingerprints are checked in
+# test_embedding_service_integration.py.
 FAKE_GOLDEN = {
-    "bge-small": "ee2d1b73e4db084e144f7a2f0e4b2a8c7c37f731ac1ddea6514f5d05112cac41",
-    "minilm": "7d5af66da09507ac79998552b1fb00c3aa76b6d9f9921c7f256c128d0986a6f2",
+    "bge-small": "b3a4c7b61f87ff81ee8ba23df4e2793ce9f20637304bde828b152f3f7a68b7a0",
+    "minilm": "5dd9be80179a6b5b16b91a2e7e5fb02ce0193f2b63e0cc7a8237d51f9412b3a5",
 }
-# MiniLM at an explicit 512 tokens (the AFT-010 r04 setting): unchanged from
-# before the per-model default.
-FAKE_MINILM_512 = "8f52598e3d668db734d53deb0c6c48d9cae2d5a3b1f052bc6537e586e5c3802f"
+# MiniLM at an explicit 512 tokens (the AFT-010 r04 setting).
+FAKE_MINILM_512 = "3ba14a04ec4c76314329c0c04b836f4465344aaf3d72ca8ac79c980c06a3139c"
 # fingerprint.model of AFT-010 run r07 (data/processed/experiments/aft-010.report.json).
 R07_MODEL_SIGNATURE = {
     "model_id": "BAAI/bge-small-en-v1.5",
@@ -387,6 +393,7 @@ def test_oversized_input_in_a_batch_is_named_by_index_and_nothing_is_encoded():
 
 class SpyTokenizer(FakeTokenizer):
     def __init__(self) -> None:
+        super().__init__()
         self.calls = 0
 
     def __call__(self, texts, **kwargs):
@@ -648,7 +655,7 @@ def test_fingerprint_is_stable_and_matches_the_recorded_space(key):
     first, second = make(key), make(key)
     assert first.fingerprint == second.fingerprint == FAKE_GOLDEN[key]
     assert first.space.to_dict()["document_input"] == DOCUMENT_INPUT
-    assert first.space.to_dict()["schema"] == "aft-011-embedding-space/1"
+    assert first.space.to_dict()["schema"] == "aft-011-embedding-space/2"
 
 
 @pytest.mark.parametrize(
@@ -680,7 +687,7 @@ def test_fingerprint_is_stable_and_matches_the_recorded_space(key):
         {"document_prompt": "passage: "},
         {"document_input": "raw-text"},
         {"normalization_version": "2"},
-        {"schema": "aft-011-embedding-space/2"},
+        {"schema": "aft-011-embedding-space/1"},  # the previous schema
     ],
 )
 def test_every_space_setting_changes_the_fingerprint(change):
@@ -783,3 +790,124 @@ def test_logs_and_errors_never_contain_input_text(caplog):
     assert caplog.records  # something was logged
     assert SECRET not in caplog.text
     assert not any(SECRET in e for e in errors)
+
+
+# --- AFT-011 C15-C21 ------------------------------------------------------------
+
+
+def test_tokenizer_hash_ignores_runtime_state_and_tracks_the_definition():
+    definition = FakeTokenizer.definition
+    base = tokenizer_definition_sha256(json.dumps(definition))
+    runtime = {"truncation": {"max_length": 16}, "padding": {"strategy": "Fixed"}}
+    reordered = json.dumps(dict(reversed(list(definition.items()))), indent=2)
+    assert tokenizer_definition_sha256(json.dumps({**definition, **runtime})) == base
+    assert tokenizer_definition_sha256(reordered) == base  # key order, whitespace
+    for change in (
+        {"normalizer": {"type": "BertNormalizer", "lowercase": False}},
+        {"model": {"type": "WordLevel", "vocab": "fake-30523"}},
+        {"post_processor": {"type": "TemplateProcessing", "single": "$A [SEP]"}},
+        {"added_tokens": [{"content": "[NEW]", "special": True}]},
+    ):
+        assert tokenizer_definition_sha256(json.dumps({**definition, **change})) != base
+    with pytest.raises(EmbeddingConfigError, match="not a JSON object"):
+        tokenizer_definition_sha256("fake whitespace tokenizer v1")
+
+
+def test_fingerprint_is_stable_after_the_tokenizer_has_been_used():
+    model = loaded()  # described fresh, as load_model does
+    encoder = model.model
+    fresh = describe_model(encoder)
+    encoder.encode_document(["warm-up"], prompt="")  # e.g. the AFT-010 runner
+    encoder.encode_query("warm-up", prompt="")
+    encoder.tokenizer.use(16)  # any other padding/truncation state
+    runtime = dict(encoder.tokenizer.runtime)
+    assert describe_model(encoder) == fresh
+    assert encoder.tokenizer.runtime == runtime  # hashing changed nothing
+    service = EmbeddingService(model)  # a used LoadedModel is still accepted
+    service.embed_documents(["The rower."])
+    assert service.fingerprint == make().fingerprint == FAKE_GOLDEN["bge-small"]
+    assert EmbeddingService(model).fingerprint == service.fingerprint
+
+
+@pytest.mark.parametrize(
+    ("publication", "title"),
+    [
+        ("ATP 9-99", "Holistic Health\nand Fitness"),  # multi-line title
+        (None, "  "),  # whitespace-only document line
+        ("ATP 9-99", " Fitness  Drills "),
+    ],
+)
+@pytest.mark.parametrize("chapter_title", [None, "Conditioning\nDrills"])
+def test_template_v1_output_with_unusual_metadata_is_accepted(
+    chunks, publication, title, chapter_title
+):
+    chunk = chunks[0]
+    chapter = dataclasses.replace(chunk.chapter, title=chapter_title)
+    for chunk_chapter in (chapter, None):
+        embedding_text = build_embedding_text(
+            publication_number=publication,
+            title=title,
+            chapter=chunk_chapter,
+            heading_path=chunk.heading_path,
+            text=chunk.text,
+        )
+        built = dataclasses.replace(
+            chunk,
+            chapter=chunk_chapter,
+            embedding_text=embedding_text,
+            embedding_text_sha256=text_sha256(embedding_text),
+            context_chars=len(embedding_text) - len(chunk.text),
+        )
+        assert document_input(built) == embedding_text  # not contents: unchanged
+        if chunk_chapter is not None:  # the chapter number is still enforced
+            wrong = dataclasses.replace(chunk_chapter, number=10)
+            other = build_embedding_text(
+                publication_number=publication,
+                title=title,
+                chapter=wrong,
+                heading_path=chunk.heading_path,
+                text=chunk.text,
+            )
+            with pytest.raises(EmbeddingInputError, match="template v1"):
+                document_input(_with_context(built, other[: -len(chunk.text)]))
+
+
+def test_whitespace_only_chunk_without_context_is_rejected_by_id(chunks):
+    blank = "  \n "
+    chunk = dataclasses.replace(
+        chunks[0],
+        text=blank,
+        text_sha256=text_sha256(blank),
+        chapter=None,
+        whitespace_only=True,
+        embedding_text=blank,
+        embedding_text_sha256=text_sha256(blank),
+        context_chars=0,
+    )
+    encoder = RecordingEncoder()
+    with pytest.raises(EmbeddingInputError) as info:
+        make(model=encoder).embed_chunks([chunks[1], chunk, chunks[1]])
+    message = str(info.value)
+    assert "chunk 1" in message and chunk.chunk_id in message
+    assert "before embed_chunks" in message
+    assert encoder.calls == []  # nothing skipped, nothing encoded
+
+
+@pytest.mark.parametrize("side", ["truncation_side", "padding_side"])
+@pytest.mark.parametrize("value", ["", None, "center"])
+def test_missing_or_invalid_tokenizer_sides_are_rejected(side, value):
+    encoder = RecordingEncoder()
+    setattr(encoder.tokenizer, side, value)
+    with pytest.raises(EmbeddingConfigError, match=side):
+        EmbeddingService(loaded(model=encoder))
+
+
+def test_too_small_sequence_limit_explains_the_minimum_input():
+    with pytest.raises(EmbeddingConfigError) as info:
+        make("minilm", seq_len=2)
+    message = str(info.value)
+    assert "special tokens, no prompt, and one word of content" in message
+    assert "needs 3 tokens" in message and "prompt alone" not in message
+    with pytest.raises(EmbeddingConfigError, match="smallest query input"):
+        make("bge-small", seq_len=8)  # the instruction does not fit
+    assert make("minilm", seq_len=3).embed_document("word").shape == (DIM,)
