@@ -4,7 +4,7 @@
 | --- | --- |
 | **Status** | Preliminary review complete; **AFT-047 remains open** |
 | **Date** | 2026-12-12 |
-| **Updated** | 2026-12-15: AFT-011 dependency boundary (sections 2, 3, 8a and 10). 2026-12-16: AFT-012 database dependencies (section 8b). No licensing conclusion changed |
+| **Updated** | 2026-12-15: AFT-011 dependency boundary (sections 2, 3, 8a and 10). 2026-12-16: AFT-012 database dependencies (section 8b); AFT-013 local storage of publication text and embeddings (section 6). No licensing conclusion changed |
 | **Scope** | Repository, Python and frontend dependencies, PyMuPDF usage, ATP 7-22.02 rights notices |
 | **Decision** | The repository license (MIT) and PyMuPDF are **unchanged**. No public deployment until the blockers below are resolved |
 
@@ -106,6 +106,7 @@ Both are to be confirmed with Artifex.
 - Distribution A is not a copyright waiver for third-party material. The permission was granted to the Army, not necessarily to downstream redistributors.
 - Before any **public** retrieval, quotation or image distribution, decide whether the chapter 7 Pose Method content, and any other third-party content (section 7), may be stored, embedded, quoted or shown. If not, how should it be excluded or attributed?
 - Images and figures are not served today. Serving them needs the same decision.
+- Since AFT-013, the full chunk text and embeddings of ingested publications (including chapter 7) are stored in the **local development database** volume. They are not in Git and are not served. Storing them locally does not settle whether they may be stored, embedded or retrieved in a deployed or public system; no chapter or content class is excluded at ingestion.
 
 **Requirement:** resolve these before public retrieval or image distribution (AFT-047).
 

@@ -23,7 +23,9 @@ from embedding_fakes import (
     FakeBertTokenizer,
     FakeEncoder,
     FakeTokenizer,
+    RecordingEncoder,
     _bag_of_words,
+    loaded,
 )
 from test_contextual import contextual
 from test_segmentation import one_chapter
@@ -44,7 +46,6 @@ from backend.embeddings import (
 from backend.embeddings import models as models_module
 from backend.embeddings import service as service_module
 from backend.embeddings.models import (
-    LoadedModel,
     describe_model,
     tokenizer_definition_sha256,
 )
@@ -59,10 +60,6 @@ _MODULES = (
     "sentence_transformers.base.modules.normalize.Normalize",
 )
 # How the fake encoder imitates each pinned model (pooling, lower-casing).
-FAKE_CONFIG = {
-    "bge-small": {"pooling_mode": "cls", "do_lower_case": True},
-    "minilm": {"pooling_mode": "mean", "do_lower_case": False},
-}
 # Fingerprints of the fake-model spaces (schema aft-011-embedding-space/2) at
 # each model's default sequence limit (BGE 512, MiniLM 256). They differ from
 # the real ones only through the tokenizer hash (the fake tokenizer has its
@@ -98,45 +95,6 @@ MARKDOWN = (
 
 
 # --- helpers ------------------------------------------------------------------
-
-
-class RecordingEncoder(FakeEncoder):
-    """Records every encode call: method, inputs and keyword arguments."""
-
-    def __init__(self, **config) -> None:
-        super().__init__(**config)
-        self.calls: list[tuple[str, object, dict]] = []
-
-    def encode_document(self, texts, **kwargs):
-        self.calls.append(("document", list(texts), kwargs))
-        return super().encode_document(texts, **kwargs)
-
-    def encode_query(self, query, **kwargs):
-        self.calls.append(("query", query, kwargs))
-        return super().encode_query(query, **kwargs)
-
-
-def loaded(key: str = "bge-small", model=None, **changes) -> LoadedModel:
-    """A ``LoadedModel`` described from its live (fake) model, as load_model does."""
-    spec = MODELS[key]
-    model = model or RecordingEncoder(**FAKE_CONFIG[key])
-    live = describe_model(model)
-    base = LoadedModel(
-        spec=spec,
-        model=model,
-        tokenizer_name=live.tokenizer_name,
-        vocab_size=live.vocab_size,
-        do_lower_case=live.do_lower_case,
-        max_position_embeddings=live.max_position_embeddings,
-        dimensions=live.dimensions,
-        load_seconds=0.01,
-        modules=live.modules,
-        pooling=dict(live.pooling),
-        tokenizer_sha256=live.tokenizer_sha256,
-        truncation_side=live.truncation_side,
-        padding_side=live.padding_side,
-    )
-    return dataclasses.replace(base, **changes)
 
 
 def make(key: str = "bge-small", model=None, **kwargs) -> EmbeddingService:
