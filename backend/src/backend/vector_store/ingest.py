@@ -484,15 +484,21 @@ def _vector_literal(vector: np.ndarray) -> str:
 
 
 @contextmanager
-def _sanitized() -> Iterator[None]:
-    """Database errors without DETAIL, parameters or row contents."""
+def _sanitized(
+    error_type: type[Exception] = IngestionDatabaseError,
+) -> Iterator[None]:
+    """Database errors without DETAIL, parameters or row contents.
+
+    Raises ``error_type`` (retrieval passes its own) with only the error
+    class, SQLSTATE and constraint name.
+    """
     try:
         yield
     except psycopg.Error as error:
         diag = getattr(error, "diag", None)
         constraint = getattr(diag, "constraint_name", None)
         where = f", constraint {constraint}" if constraint else ""
-        raise IngestionDatabaseError(
+        raise error_type(
             f"database error {type(error).__name__} "
             f"(SQLSTATE {getattr(error, 'sqlstate', None)}{where})"
         ) from None
