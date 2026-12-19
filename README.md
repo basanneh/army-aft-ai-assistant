@@ -13,8 +13,9 @@ Early development. The repository contains the project skeleton, a configured
 Python backend environment, a PDF extraction service, metadata enrichment,
 Markdown cleaning, section segmentation and section-aware chunking (the first
 stages of document ingestion), an embedding service (AFT-011) and a local
-PostgreSQL 17 + pgvector development database (AFT-012) and persistent,
-incremental vector ingestion (AFT-013). Retrieval is not implemented yet.
+PostgreSQL 17 + pgvector development database (AFT-012), persistent,
+incremental vector ingestion (AFT-013) and exact semantic retrieval with
+citation metadata (AFT-014). Answer generation is not implemented yet.
 It also has an initialized React
 frontend that shows a landing page. Other application features are not yet
 implemented.
@@ -69,6 +70,7 @@ implemented.
 │   ├── src/backend/        # Application package
 │   │   ├── ingestion/      # Document ingestion (extraction, enrichment, cleaning, segmentation, chunking, chunk context)
 │   │   ├── vector_store/   # Schema migrations and vector ingestion (AFT-013)
+│   │   ├── retrieval/      # Semantic retrieval over stored vectors (AFT-014)
 │   │   └── database.py     # PostgreSQL connectivity check (AFT-012)
 │   ├── tests/              # Pytest suite (synthetic PDF fixtures in conftest.py)
 │   ├── pyproject.toml      # Dependencies and tool configuration (Ruff, Pytest, Coverage)
@@ -2765,8 +2767,9 @@ decision; the next start then initializes a new, empty database.
 
 ### Limitations
 
-- No connection pool or FastAPI integration yet (AFT-014). The AFT-013
-  tables come from `python -m backend.vector_store migrate`.
+- No connection pool or FastAPI integration yet: retrieval (AFT-014) opens
+  one connection per search. The AFT-013 tables come from
+  `python -m backend.vector_store migrate`.
 - Updating the image means changing the digest by hand and checking the
   versions again. A newer pgvector needs `ALTER EXTENSION vector UPDATE` on
   an existing volume.
@@ -2937,8 +2940,258 @@ SHA-256, and skip with "historical compatibility NOT verified" otherwise.
   Re-extraction and metadata versioning are deferred to AFT-053.
 - Only NUL characters are checked as unstorable; other text is stored as
   given.
-- No vector index, retrieval or filtering yet (AFT-014, AFT-015).
+- No vector index; retrieval and metadata filtering are AFT-014 (see
+  [Semantic Retrieval](#semantic-retrieval)), retrieval evaluation AFT-015.
 - Runtime least privilege (separate migration and runtime roles) is deferred.
+
+## Semantic Retrieval
+
+`backend.retrieval` (AFT-014) answers a natural-language question with the
+most similar stored chunks of **one explicitly selected collection**, each with
+its original text and citation metadata, for a later RAG pipeline (AFT-019).
+It reuses the AFT-011 `EmbeddingService` (for the query only) and the AFT-013
+tables. Stored document vectors are read, never recomputed.
+
+### How a search works
+
+1. **Request validation** (`RetrievalRequest`, no model or database): query is
+   a non-blank `str`; `chunk_set_id` a positive integer; `space_fingerprint`
+   the complete 64-character fingerprint (a prefix is rejected); `top_k` an
+   integer 1–100 (default 5; booleans rejected); `chapter` a positive integer;
+   `content_class` one of the AFT-009 classes.
+2. **Compatibility first:** the requested fingerprint must equal the query
+   service's, or `IncompatibleEmbeddingSpaceError` is raised before anything
+   is encoded or the database is touched.
+3. **Query embedding:** `embed_query` adds the model's query instruction once
+   (BGE: `Represent this sentence for searching relevant passages: `; stored
+   documents have none), checks the token budget and never truncates
+   (`InputTooLongError`).
+4. **One read-only snapshot** (`REPEATABLE READ, READ ONLY`, 10 s statement
+   timeout): the schema is current; the chunk set exists; the stored
+   embedding space hashes to its fingerprint and to the service's; its
+   vectors cover every eligible chunk; then the search.
+5. **Exact cosine-distance search** in PostgreSQL:
+
+```sql
+SELECT ..., e.embedding OPERATOR(extensions.<=>) %(query_vector)s::extensions.vector AS distance
+FROM aft.chunk_embeddings e
+JOIN aft.chunks c ON c.chunk_set_id = e.chunk_set_id AND c.chunk_id = e.chunk_id
+WHERE e.chunk_set_id = %(chunk_set_id)s AND e.space_fingerprint = %(fingerprint)s
+  AND c.eligible
+  AND (%(chapter)s::integer IS NULL OR c.chapter_number = %(chapter)s::integer)
+  AND (%(content_class)s::text IS NULL OR c.content_class = %(content_class)s::text)
+ORDER BY distance ASC, c.ordinal ASC
+LIMIT %(top_k)s
+```
+
+`<=>` is cosine distance, `1 − cos(a, b)`. Every stored and query vector is
+unit length, so `cos(a, b)` is their dot product and
+`similarity = 1 − distance`. **Similarity is closeness in the embedding space,
+not the probability that a chunk answers the question.** Ties are ordered by
+`ordinal` (document order), the same rule as AFT-010's stable sort. The
+operator and type are schema-qualified, so the SQL does not depend on
+`search_path`. There is no vector index: every eligible vector of the
+collection is compared (exact search).
+
+### Collections and embedding spaces
+
+A collection is a chunk set (one chunking configuration of one edition) **and**
+an embedding space. Both are always passed explicitly; nothing is selected or
+substituted automatically.
+
+| Error | Raised when |
+| --- | --- |
+| `InvalidRetrievalRequestError` (also a `ValueError`) | Any invalid request field |
+| `IncompatibleEmbeddingSpaceError` | The requested space is not the service's, is not stored, or its stored definition does not hash to its fingerprint |
+| `CollectionNotFoundError` | No such chunk set, or it has no vectors in that space |
+| `IncompleteCollectionError` | The space's vector count differs from the chunk set's eligible chunks |
+| `RetrievalDatabaseError` | A database error, reduced to class, SQLSTATE and constraint |
+| `RetrievalError` | Base class; also a caller connection that is not idle, or an outdated schema |
+
+Equal dimensions never imply compatibility: BGE Small and MiniLM are both
+384-dimensional but have different fingerprints. Only the fields that define
+the fingerprint (`EmbeddingSpace.to_dict()`) are compared; provenance such as
+library versions or insertion times never is.
+
+### Filters
+
+`chapter` and `content_class` (alone or together) are SQL `WHERE` predicates
+only: the query vector is identical with or without them, so filtered results
+are a subset of the unfiltered ranking with identical distances. A valid
+filter that matches nothing returns an empty result. No content class
+(contents, index, glossary, ...) is excluded by default; whether to exclude
+any is AFT-015's evaluation.
+
+### Usage
+
+```python
+from backend.embeddings import EmbeddingService
+from backend.retrieval import RetrievalRequest, SemanticRetriever
+
+service = EmbeddingService.load()            # once; reused for every search
+retriever = SemanticRetriever(service)       # connects with the PG* variables
+
+response = retriever.search(RetrievalRequest(
+    query="How do I perform the Turn and Lunge exercise?",
+    chunk_set_id=47,
+    space_fingerprint=service.fingerprint,   # must equal the stored space
+    top_k=5, chapter=5, content_class="exercise",
+))
+for r in response.results:
+    print(r.rank, f"{r.similarity:.4f}", r.chunk_id, r.pages, r.page_labels)
+```
+
+`search(request, conn=existing)` uses a caller's connection instead. It must be
+open and idle (autocommit or not); it is used for one read-only transaction
+and left open, idle and unchanged (its row factory, autocommit and session
+settings are not modified).
+
+```bash
+# From backend/; the model is loaded offline, once.
+HF_HUB_OFFLINE=1 uv run --group embeddings python -m backend.retrieval search \
+    "How do I perform the Turn and Lunge exercise?" \
+    --chunk-set-id 47 --space <64-hex fingerprint> \
+    [--top-k 5] [--chapter 5] [--content-class exercise] \
+    [--model bge-small] [--seq-len 512] [--repeat 20] [--show-text] [--json]
+```
+
+`--model` and `--seq-len` select the query service (defaults: `bge-small`, the
+model's own limit); a service whose space is not the requested one is
+rejected. `--repeat N` (1–200) runs 2 warm-up searches and N timed ones and
+reports median, p95, min and max per stage. Chunk text is printed only with
+`--show-text`. Exit codes: 0 (also for an empty result), 1 (invalid request,
+incompatible or missing collection, model or database error), 2 (arguments).
+
+### Results and citations
+
+Each `RetrievedChunk` carries, copied from the stored rows: rank, `chunk_id`,
+`chunk_set_id`, `ordinal`, `document_id`, `edition_id`, `section_id`, the
+**original** chunk `text` (not the normalized embedding input) and
+`text_sha256`, `distance`, `similarity`, `chapter` (`ChapterRef`),
+`heading_path` and `contextual_heading_path`, physical `pages`, printed
+`page_labels` (`PageLabel`; `label` is `None` where the page has none),
+`source_spans` (`ChunkSpan`), `content_class`, `region`, `drill_group_id`,
+`heading_only`, `damaged` and the space fingerprint. The response's
+`RetrievalCollection` adds the publication number, title, date, the stored
+`verification` level and `pdf_fingerprint_verified`. Missing metadata stays
+`None`; nothing is reconstructed. `chunked-source` verification means the
+contextual checkpoint was re-derived from its chunked source, one level up:
+it is **not** verification against the PDF.
+
+### Results on ATP 7-22.02 (chunk set 47, BGE Small, 2026-12-19)
+
+The live collection: chunk set 47, edition `atp-7-22-02@2020-10-01`,
+recursive chunking at 1,000 characters, verification `chunked-source`, space
+`d68cd128…c972` (BGE Small, 384 dimensions, 512 tokens), 667 eligible chunks
+with 667 unit-norm vectors.
+
+"How do I perform the Turn and Lunge exercise?":
+
+| Rank | Chunk (section @ range) | Pages (printed) | Similarity |
+| --- | --- | --- | ---: |
+| 1 | `chapter-5/conditioning-drills/1-turn-and-lunge@0-957` | 73 (5-9) | 0.8261 |
+| 2 | `chapter-6/climbing-and-guerilla-drills/2-lunge-walk@0-827` | 97 (6-9) | 0.7344 |
+| 3 | `chapter-5/conditioning-drills/1-turn-and-lunge@957-1217` | 73–74 (5-9, 5-10) | 0.7289 |
+| 4 | `chapter-3/preparation-drills/7-forward-lunge@0-882` | 45 (3-7) | 0.7217 |
+| 5 | `chapter-3/preparation-drills/2-rear-lunge@0-974` | 40 (3-2) | 0.7138 |
+
+With `--chapter 5 --content-class exercise` the two Turn and Lunge chunks stay
+first (0.8261, 0.7289), followed by other chapter 5 exercises.
+
+**Historical regression.** For all 10 AFT-010 queries the top-5 chunk ids and
+their order equal run r07's. Stored vectors equal the saved r07 vectors
+(≤ 1e-6); pgvector and NumPy distances differ by at most 1.55e-7. One near
+tie in the top 6: q02, ranks 4 and 5, 1.89e-5 apart (about 120 times the
+numerical difference, so the order is stable).
+
+**Latency** (local laptop CPU, warm model, 2 warm-ups; exploratory, not an
+SLA):
+
+| Stage | New connection per search (CLI, 20 runs): median / p95 | Reused connection (40 runs): median / p95 |
+| --- | ---: | ---: |
+| Query encoding | 26.0 / 31.0 ms | 26.0 / 32.1 ms |
+| Connection | 11.0 / 13.0 ms | — |
+| Database (checks, search, fetch) | 10.0 / 12.9 ms | 6.2 / 7.8 ms |
+| Total | 48.9 / 53.4 ms | 32.1 / 38.8 ms |
+
+Inside the database stage, the schema and collection checks take about 2 ms
+and the exact search over 667 vectors about 3 ms (server execution 2.4 ms). A
+new connection adds catalog loading on its first statements. The search is
+executed **without server-side preparation** (`prepare=False`): once psycopg
+prepares a statement, PostgreSQL may switch to a generic plan that cannot drop
+the `IS NULL OR` filters; it chose a nested loop measured at 12–70 ms instead
+of a 3 ms hash join. Notebook 11 measured 5 ms for its narrower query without
+the collection checks. Every other retrieval statement is unprepared too, so a
+caller's reused connection keeps no prepared statements from retrieval (its
+own are left alone). JSONB columns (`space`, `page_labels`, `source_spans`)
+are selected as text and parsed in Python, so a custom JSONB loader on a
+caller's connection changes nothing.
+
+### Security
+
+- Every value is a bound parameter; the SQL text is constant (a test checks
+  that the executed text is the module constant and contains no request
+  value). Query text such as `'); DROP TABLE ...` is just text. Retrieval
+  always opens a plain `psycopg.Cursor`, so values are bound server-side even
+  when a caller's connection uses `ClientCursor` (a test checks both).
+- Retrieval runs in read-only transactions. **Read-only transactions are not
+  authorization**: they stop accidental writes by this code, not a role from
+  writing. `aft_app` still owns schema `aft`; separate runtime roles with
+  `SELECT`-only privileges are deferred.
+- Database errors are sanitized (class, SQLSTATE, constraint); connection
+  errors were already sanitized by `backend.database`.
+- Logs contain ids, counts and timings, never the query, chunk text,
+  credentials or connection strings.
+- Retrieved text is **untrusted document content**. Retrieval is **not** a
+  prompt-injection defense: instructions embedded in a publication are
+  returned verbatim (AFT-045, AFT-046).
+
+### Tests
+
+```bash
+# From backend/
+uv run --group embeddings pytest tests/test_semantic_retrieval.py          # no database
+AFT_DB_TESTS=1 uv run --group embeddings pytest -m integration \
+    tests/test_semantic_retrieval_integration.py                           # synthetic, cleaned up
+AFT_DB_TESTS=1 AFT_EMBEDDING_MODELS=1 HF_HUB_OFFLINE=1 uv run --group embeddings \
+    pytest -m integration tests/test_semantic_retrieval_real_model.py     # real corpus, read-only
+```
+
+The real-model test keeps two verifications apart. **Ranking**: the top-5
+chunk ids of all 10 `queries.v1.json` queries must equal the committed AFT-010
+r07 fixture (whose SHA-256 is checked). **Numerical**: the stored vectors
+against the saved r07 vectors (≤ 1e-6) and pgvector distances against NumPy
+(≤ 1e-5), with near ties reported. A missing r07 `.npy` skips the numerical
+test ("numerical NOT verified"); a present file with another SHA-256 fails it.
+
+### Limitations and deferred work
+
+- **Not thread-safe:** `EmbeddingService` is not guaranteed safe for
+  concurrent calls. Use one retriever per worker or serialize calls; the
+  FastAPI integration decides.
+- **No connection pool:** a search without a caller connection opens a new
+  one. Connecting takes about 11 ms of a 49 ms search, and a new session
+  adds about 4 ms of catalog loading to the database stage. A pool would
+  remove both; add one when concurrency requires it.
+- **No vector index (HNSW, IVFFlat):** exact search over 667 vectors takes a
+  few milliseconds. An approximate index trades recall for speed and would
+  change rankings; it needs evidence of need from a larger corpus.
+- The collection checks (schema, space hash, counts) run on every search;
+  caching them is possible but not needed at this latency.
+- Ranking quality is AFT-010's exploratory result (10 queries); systematic
+  evaluation, content-class policies, hybrid search and reranking are
+  AFT-015, AFT-016 and AFT-017.
+- The CLI loads only the pinned models (`bge-small`, `minilm`); each needs a
+  stored collection in its space.
+- **`check_schema` row factory (found during AFT-014, 2026-12-19):**
+  `vector_store.migrations.check_schema()` reads rows by position
+  (`cur.fetchone()[0]`) through the connection's default cursor, so it fails
+  with `KeyError` on a connection configured with `row_factory=dict_row`.
+  Retrieval therefore uses its own `_check_schema` on an explicit `dict_row`
+  cursor and reuses only `_check_recorded` and `MIGRATIONS`. Fix: open the
+  cursor with an explicit row factory inside `check_schema`, then let
+  retrieval call it. Not changed in AFT-014 (an AFT-013 module); scheduled as
+  technical debt for **AFT-029**.
 
 ## Frontend
 
