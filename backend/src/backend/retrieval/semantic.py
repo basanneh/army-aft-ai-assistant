@@ -79,7 +79,8 @@ COLLECTION_SQL = """
 SELECT cs.chunk_set_id, cs.edition_id, cs.verification,
        d.document_id, d.publication_number, d.title, d.publication_date,
        d.pdf_fingerprint_verified,
-       es.fingerprint AS stored_fingerprint, es.space, es.model_id,
+       es.fingerprint AS stored_fingerprint, es.space::text AS space_json,
+       es.model_id,
        (SELECT count(*) FROM aft.chunks c
          WHERE c.chunk_set_id = cs.chunk_set_id AND c.eligible) AS eligible_chunks,
        (SELECT count(*) FROM aft.chunk_embeddings e
@@ -93,7 +94,8 @@ WHERE cs.chunk_set_id = %(chunk_set_id)s
 
 SEARCH_SQL = """
 SELECT c.chunk_id, c.ordinal, c.section_id, c.text, c.text_sha256,
-       c.pages, c.page_labels, c.source_spans,
+       c.pages, c.page_labels::text AS page_labels_json,
+       c.source_spans::text AS source_spans_json,
        c.chapter_number, c.chapter_title,
        c.heading_path, c.contextual_heading_path,
        c.content_class, c.region, c.drill_group_id, c.heading_only, c.damaged,
@@ -112,7 +114,9 @@ LIMIT %(top_k)s
 """
 """Exact (sequential) cosine-distance search. Ties keep document order
 (``ordinal``), as AFT-010's stable sort did. Filters are SQL predicates only:
-the query vector is the same with or without them."""
+the query vector is the same with or without them. JSONB columns are read as
+text and parsed here, so a connection's custom JSONB loader cannot change
+them."""
 
 
 def space_sha256(space: Mapping[str, Any]) -> str:
@@ -128,23 +132,28 @@ def read_only_transaction(conn: psycopg.Connection) -> Iterator[psycopg.Cursor]:
     """A ``REPEATABLE READ, READ ONLY`` transaction with a statement timeout.
 
     Both settings are transaction-scoped, so the connection is unchanged
-    afterwards. Yields a plain ``psycopg.Cursor`` with ``dict_row``: the
+    afterwards. Retrieval runs every statement with ``prepare=False``: psycopg
+    would otherwise prepare a statement after ``prepare_threshold`` uses and
+    leave it in the caller's session. Yields a plain ``psycopg.Cursor`` with ``dict_row``: the
     connection's own ``row_factory`` and ``cursor_factory`` are not used or
     changed, so a caller's ``ClientCursor`` cannot turn server-side parameter
     binding into client-side quoting.
     """
     with conn.transaction(), psycopg.Cursor(conn, row_factory=dict_row) as cur:
-        cur.execute(_BEGIN)
-        cur.execute(_TIMEOUT)
+        cur.execute(_BEGIN, prepare=False)
+        cur.execute(_TIMEOUT, prepare=False)
         yield cur
 
 
 def _check_schema(cur: psycopg.Cursor) -> None:
     """Every known migration applied, unchanged (as ``check_schema`` checks)."""
-    cur.execute("SELECT to_regclass('aft.schema_migrations') IS NOT NULL AS present")
+    cur.execute(
+        "SELECT to_regclass('aft.schema_migrations') IS NOT NULL AS present",
+        prepare=False,
+    )
     if not cur.fetchone()["present"]:
         raise RetrievalError("the vector store schema is not installed")
-    cur.execute(_SCHEMA_SQL)
+    cur.execute(_SCHEMA_SQL, prepare=False)
     applied = {row["version"]: row["sha256"] for row in cur.fetchall()}
     try:
         _check_recorded(applied)
@@ -164,12 +173,12 @@ def _check_collection(
         raise CollectionNotFoundError(
             f"chunk set {request.chunk_set_id} does not exist"
         )
-    if row["space"] is None:
+    if row["space_json"] is None:
         raise IncompatibleEmbeddingSpaceError(
             f"embedding space {fingerprint} is not stored in the database"
         )
     stored = row["stored_fingerprint"].strip()
-    if not (space_sha256(row["space"]) == stored == fingerprint):
+    if not (space_sha256(json.loads(row["space_json"])) == stored == fingerprint):
         raise IncompatibleEmbeddingSpaceError(
             f"the stored embedding space {stored} does not hash to its fingerprint "
             "or does not match the query embedding service"
@@ -226,11 +235,11 @@ def _result(
         pages=tuple(row["pages"]),
         page_labels=tuple(
             PageLabel(page_number=p["page_number"], label=p["label"])
-            for p in row["page_labels"]
+            for p in json.loads(row["page_labels_json"])
         ),
         source_spans=tuple(
             ChunkSpan(page_number=s["page_number"], start=s["start"], end=s["end"])
-            for s in row["source_spans"]
+            for s in json.loads(row["source_spans_json"])
         ),
         content_class=row["content_class"],
         region=row["region"],
@@ -322,11 +331,16 @@ class SemanticRetriever:
 
         connection_ms: float | None = None
         if conn is None:
-            t = time.perf_counter()
-            owned = self._connect()
-            connection_ms = _ms(time.perf_counter() - t)
-            with owned:
-                collection, rows, database_ms = self._run(owned, request, query_vector)
+            # The whole lifetime of an owned connection is inside the boundary:
+            # opening it, the transaction, and the commit and close on exit.
+            with _sanitized(RetrievalDatabaseError):
+                t = time.perf_counter()
+                owned = self._connect()
+                connection_ms = _ms(time.perf_counter() - t)
+                with owned:
+                    collection, rows, database_ms = self._run(
+                        owned, request, query_vector
+                    )
         else:
             collection, rows, database_ms = self._run(conn, request, query_vector)
 
@@ -369,14 +383,16 @@ class SemanticRetriever:
                     "chunk_set_id": request.chunk_set_id,
                     "fingerprint": request.space_fingerprint,
                 },
+                prepare=False,
             )
             collection = _check_collection(
                 cur.fetchone(), request, self._service.fingerprint
             )
-            # Never server-side prepared: a prepared statement can switch to a
-            # generic plan, which cannot drop the "IS NULL OR" filters and was
-            # measured at 12-70 ms (nested loop) instead of about 3 ms (hash
-            # join) on a reused connection. Values stay bound parameters.
+            # Never server-side prepared (as every statement here): a prepared
+            # search can switch to a generic plan, which cannot drop the
+            # "IS NULL OR" filters and was measured at 12-70 ms (nested loop)
+            # instead of about 3 ms (hash join) on a reused connection.
+            # Values stay bound parameters.
             cur.execute(
                 SEARCH_SQL, search_parameters(request, query_vector), prepare=False
             )

@@ -3121,7 +3121,11 @@ executed **without server-side preparation** (`prepare=False`): once psycopg
 prepares a statement, PostgreSQL may switch to a generic plan that cannot drop
 the `IS NULL OR` filters; it chose a nested loop measured at 12–70 ms instead
 of a 3 ms hash join. Notebook 11 measured 5 ms for its narrower query without
-the collection checks.
+the collection checks. Every other retrieval statement is unprepared too, so a
+caller's reused connection keeps no prepared statements from retrieval (its
+own are left alone). JSONB columns (`space`, `page_labels`, `source_spans`)
+are selected as text and parsed in Python, so a custom JSONB loader on a
+caller's connection changes nothing.
 
 ### Security
 

@@ -17,7 +17,7 @@ import pytest
 from embedding_fakes import FAKE_CONFIG, RecordingEncoder
 from test_vector_ingestion import never_connect, service
 
-from backend.embeddings import InputTooLongError
+from backend.embeddings import EmbeddingService, InputTooLongError
 from backend.retrieval import (
     IncompatibleEmbeddingSpaceError,
     InvalidRetrievalRequestError,
@@ -135,6 +135,80 @@ def test_database_errors_are_sanitized():
     message = str(raised.value)
     assert SECRET not in message and "UndefinedTable" in message
     assert raised.value.__cause__ is None and raised.value.__suppress_context__
+
+
+LEAK = f"{SECRET} password=hunter2 /home/someone/.cache/huggingface"
+
+
+class FailingOwnedConnection:
+    """An owned connection whose commit and close on exit fail."""
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        raise psycopg.OperationalError(f"server closed the connection: {LEAK}")
+
+
+@pytest.mark.parametrize("stage", ["acquisition", "commit and close"])
+def test_owned_connection_errors_are_sanitized(stage, monkeypatch):
+    def failing_connect():
+        if stage == "acquisition":
+            raise psycopg.OperationalError(f"connection failed: {LEAK}")
+        return FailingOwnedConnection()
+
+    retriever, svc, _ = recording_retriever(connect=failing_connect)
+    # The transaction itself succeeds; only the owned connection fails.
+    monkeypatch.setattr(retriever, "_run", lambda *_: (None, [], 0.0))
+    with pytest.raises(RetrievalDatabaseError) as raised:
+        retriever.search(request(space_fingerprint=svc.fingerprint))
+    assert "OperationalError" in str(raised.value)
+    assert LEAK not in str(raised.value) and raised.value.__cause__ is None
+
+
+def test_cli_reports_a_database_failure_without_its_message(
+    monkeypatch, caplog, capsys
+):
+    _, svc, _ = recording_retriever()
+
+    def failing_connect():
+        raise psycopg.OperationalError(f"server said: {LEAK}")
+
+    monkeypatch.setattr(
+        "backend.retrieval.__main__.EmbeddingService.load", lambda *a, **k: svc
+    )
+    monkeypatch.setattr(
+        "backend.retrieval.__main__.SemanticRetriever",
+        lambda service: SemanticRetriever(service, connect=failing_connect),
+    )
+    argv = ["search", "q", "--chunk-set-id", "1", "--space", svc.fingerprint]
+    assert main(argv) == 1
+    out = capsys.readouterr()
+    shown = caplog.text + out.out + out.err
+    assert "RetrievalDatabaseError" in caplog.text
+    assert SECRET not in shown and "hunter2" not in shown and "Traceback" not in shown
+
+
+def test_cli_reports_a_model_cache_failure_without_paths(monkeypatch, caplog, capsys):
+    called = []
+
+    def missing_cache(*_args, **_kwargs):
+        called.append(True)
+        raise OSError(f"No such file: {LEAK}")
+
+    real_load = EmbeddingService.load
+    # Offline mode is process-wide; this test only needs the loader to fail.
+    monkeypatch.setattr("backend.embeddings.service.apply_offline_mode", lambda: None)
+    monkeypatch.setattr(
+        "backend.retrieval.__main__.EmbeddingService.load",
+        lambda *a, **k: real_load(*a, loader=missing_cache, **k),
+    )
+    assert main(["search", "q", "--chunk-set-id", "1", "--space", FP]) == 1
+    out = capsys.readouterr()
+    shown = caplog.text + out.out + out.err
+    assert called and "ModelLoadError" in caplog.text
+    assert "/home/someone" not in shown and SECRET not in shown
+    assert "Traceback" not in shown
 
 
 @pytest.mark.parametrize("repeat", ["0", "201", "x"])

@@ -333,6 +333,43 @@ def test_a_caller_connection_is_left_unchanged(collection, autocommit):
             assert cur.fetchone()["statement_timeout"] != "10s"
 
 
+def test_repeated_searches_leave_no_prepared_statements(collection):
+    """Past psycopg's auto-prepare threshold, the caller's session gains no
+    prepared statements and keeps its own."""
+    _, report, svc, _ = collection
+
+    def prepared(conn) -> set[str]:
+        with psycopg.Cursor(conn) as cur:
+            cur.execute("SELECT name FROM pg_prepared_statements", prepare=False)
+            return {name for (name,) in cur.fetchall()}
+
+    with connect() as conn:
+        conn.autocommit = True
+        threshold = conn.prepare_threshold
+        with conn.cursor() as cur:
+            cur.execute("SELECT 1", prepare=True)  # the caller's own statement
+        before = prepared(conn)
+        assert before and threshold is not None
+        for _ in range(threshold + 3):
+            search(svc, report.chunk_set_id, conn=conn)
+        assert prepared(conn) == before
+        assert conn.prepare_threshold == threshold
+
+
+def test_a_custom_jsonb_loader_on_a_caller_connection_changes_nothing(collection):
+    _, report, svc, _ = collection
+    expected = search(svc, report.chunk_set_id, chapter=1)
+    with connect() as conn:
+        conn.adapters.register_loader("jsonb", psycopg.types.string.TextLoader)
+        got = search(svc, report.chunk_set_id, conn=conn, chapter=1)
+        with conn.cursor() as cur:  # the caller's loader is still in place
+            cur.execute("""SELECT '{"a": 1}'::jsonb""")
+            assert cur.fetchone()[0] == '{"a": 1}'
+    assert got.results and got.results == expected.results
+    assert got.collection == expected.collection
+    assert all(r.page_labels and r.source_spans for r in got.results)
+
+
 # --- model reuse and log safety ------------------------------------------------
 
 
