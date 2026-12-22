@@ -3841,6 +3841,158 @@ flat. Context grows linearly with K, about 190 BGE tokens per chunk.
 - One collection and chunking only.
 - The holdout split has not been evaluated.
 
+#### Semantic chunking pilot (AFT-015 step 5)
+
+This is an **experimental pilot, not a production chunking change.** It asks
+whether structure-aware semantic chunking retrieves better than the
+recursive baseline. Two modules hold it:
+- `backend.evaluation.semantic_chunking`: the chunker;
+- `backend.evaluation.chunking_pilot`: the offline comparison.
+
+Production ingestion and the PostgreSQL collection are unchanged.
+
+```bash
+HF_HUB_OFFLINE=1 uv run --group embeddings python -m backend.evaluation.chunking_pilot \
+    --baseline ../reports/evaluation/<step-3 report>.json
+```
+
+It writes `reports/evaluation/chunking-pilot-<dataset>-<time>.{json,md}`
+(git-ignored). It needs `data/processed`, and takes about 11.5 minutes on CPU
+with peak memory (RSS) of about 0.9 GB.
+
+**Algorithm** (deterministic; configuration version
+`aft-015-semantic-pilot/1`):
+1. **Sections.** Chunks stay inside AFT-007 sections and tile them exactly.
+   No text is dropped, nothing is truncated, and sections are never merged.
+2. **Units.** Paragraph units at `"\n\n"`. A unit over `max_chars`, or over
+   the token budget, is split with the existing `recursive_ranges`.
+3. **Boundary signal.** Each unit's bare text is embedded with the pinned
+   BGE Small model. These *boundary embeddings* are separate from the final
+   contextual document embeddings and are never stored. The cosine distance
+   between consecutive units in a section is the boundary score.
+4. **Threshold.** One per document: the 80th percentile of all
+   consecutive-unit distances.
+5. **Merge.** Units are merged greedily. A new chunk starts at a distance at
+   or above the threshold once the current chunk has `min_chars` (200), or
+   when adding a unit would exceed `max_chars` or the token budget.
+6. **Token budget.** It is checked against the real model limit of 512
+   tokens, including the contextual lines and the special tokens, with a
+   24-token margin while merging. After contextual enrichment, every chunk's
+   exact normalized input is counted, and any excess raises an error rather
+   than truncating. There were no violations.
+
+Spans, ids, contextual enrichment and embedding preparation reuse the existing
+code. The only production change is an optional `ranges`/`identifier` hook on
+`chunk_document`.
+- **Defaults unchanged:** without the hook, `chunk_document` behaves exactly
+  as before; a test compares the outputs.
+- **Range validation:** custom ranges must be non-empty and tile each section
+  exactly, so no text can be omitted or repeated.
+- **Identifier uniqueness:** custom ranges require a 32-hex identifier that
+  differs from the configuration's id. Experimental chunk ids never collide
+  with production ids, and they are unique because the ranges tile.
+- **Source and provenance:** existing resource limits, source spans and
+  provenance still apply. Hook output records its base configuration, so it
+  cannot be saved as a chunked checkpoint (the schema rejects ids and lengths
+  that disagree with the configuration), reloaded, or pass
+  `verify_chunked_against_source`.
+
+Tests cover each of these.
+
+**Method.**
+- **Isolation:** every collection is embedded in memory and searched with
+  exact cosine similarity (NumPy, ties in chunk order). Nothing is written to
+  PostgreSQL.
+- **Evaluation:** the step 3 harness and evidence mapping, on 30 development
+  questions at K = 5 and 10, with no filters.
+- **Parity check:** before comparing, the offline recursive collection
+  reproduced the PostgreSQL baseline exactly (30/30 identical top-5
+  rankings and identical aggregates).
+
+| Collection | Chunks | Chars median / P95 / max | Input tokens median / P95 / max | Overlap | Embed s | Boundary s (units) |
+|---|---|---|---|---|---|---|
+| recursive-1000 (baseline) | 667 | 695 / 987 / 1000 | 141 / 254 / 406 | 0 | 73 | - |
+| fixed-1000 | 643 | 743 / 1000 / 1000 | 151 / 262 / 401 | 0 | 69 | - |
+| sliding-1000-150 | 658 | 802 / 1000 / 1000 | 158 / 262 / 419 | 150 chars | 78 | - |
+| semantic-1000-p80 | 943 | 399 / 947 / 1000 | 93 / 242 / 406 | 0 | 84 | 137 (2,754) |
+| semantic-1500-p80 | 898 | 391 / 1113 / 1495 | 92 / 280 / 444 | 0 | 74 | 151 (2,841) |
+
+Not perfectly controlled. Chunk counts, sizes and overlap differ: sliding
+repeats 150 characters, and the semantic collections have about 40% more,
+smaller chunks. Fixed and sliding come from their AFT-009 checkpoints. All
+collections share the same cleaned text, contextual template, normalization
+and model.
+
+| Collection | Complete K=5 | Hard K=5 | Complete K=10 | Hard K=10 | MRR@10 | Context tokens median, K=10 |
+|---|---|---|---|---|---|---|
+| recursive-1000 | 0.700 | 0.286 | 0.833 | 0.857 | 0.817 | 1818 |
+| fixed-1000 | 0.700 | 0.286 | 0.900 | 0.857 | 0.817 | 1942 |
+| sliding-1000-150 | 0.733 | 0.429 | 0.833 | 0.857 | 0.823 | 1908 |
+| semantic-1000-p80 | 0.733 | 0.571 | 0.767 | 0.571 | 0.855 | 1466 |
+| semantic-1500-p80 | 0.767 | 0.429 | 0.800 | 0.571 | 0.826 | 1593 |
+
+Context tokens here are BGE tokens of the full embedding input (context lines
+plus chunk), so they are higher than step 4's chunk-text counts. The report
+has every metric, plus breakdowns by category and difficulty.
+
+**Changes against recursive** (complete versus not):
+
+| Collection | K=5 | K=10 |
+|---|---|---|
+| semantic-1000 | +d016, +d028, **−d001** | +d017, **−d001, −d020, −d027** |
+| semantic-1500 | +d016, +d017, +d028, **−d024** | +d017, **−d020, −d027** |
+| sliding | +d016 | none |
+| fixed | none | +d015, +d017 |
+
+**Findings:**
+- **Helps at K = 5.** Smaller, topic-aligned chunks rank some multi-hop
+  evidence higher: d016 (Guerilla Drill order) and d028 (CL2 vs CL1). MRR
+  also rises (0.850 vs 0.811).
+- **Hurts at K = 10.** Semantic chunks split procedures and related
+  statements across more chunks. More chunks must be retrieved for complete
+  evidence: d001 (the Turn and Lunge procedure) regresses. Same-name
+  distractors also multiply: d027 (Pose) and d020 regress.
+- **Hard-question completeness at K = 10 falls** from 0.857 to 0.571.
+- **No configuration fixes d004** (paraphrase, a lexical mismatch) **or
+  d010** (a cross-reference outside the retrieved set). Chunking does not
+  resolve vocabulary or cross-reference problems.
+- **d025** (navigation-page interference) is unchanged by chunking.
+- **Cost:** boundary encoding adds about 140 s on CPU per configuration.
+  The semantic collections need about 40% more vectors and chunk rows, and
+  the code is more complex. Tiny chunks exist in every collection (minimum
+  4 characters for semantic, 1 for recursive); they were not analysed further.
+- **Fixed-1000 is better at K = 10** (+d015, +d017; completeness 0.900
+  against 0.833). This is a measured difference on two development
+  questions. Whether it generalizes is uncertain: it comes from a single run
+  on 30 questions and has not been confirmed on other questions or
+  documents. Fixed and sliding chunking remain alternatives for future
+  evaluation.
+
+**Decision (2026-12-22):**
+- Retain recursive chunking.
+- Semantic chunking stays experimental and offline only.
+- Fixed-size and sliding-window chunking remain alternatives for future
+  evaluation.
+- No production configuration changes.
+
+**Recommendation (the basis for the decision): retain recursive chunking.** Semantic chunking may be
+explored again later, for example with a larger `min_chars` or by merging
+very small chunks. It is not proposed for adoption: at the accepted K = 10
+it reduces completeness and hard-question completeness, and adds encoding
+cost and complexity. The production chunking, collection and default
+K = 10 candidate are unchanged.
+
+**Limitations:**
+- 30 development questions, single runs, no confidence intervals.
+- Two semantic configurations only; no parameter search.
+- Offline NumPy search latency is not comparable with PostgreSQL latency.
+- Timings are local CPU measurements.
+- `tracemalloc` measures Python allocations only, not the model's native
+  memory.
+- Chunk-level fragmentation of individual evidence spans was not measured
+  directly for the semantic collections.
+- The holdout split has not been evaluated.
+
 ## Frontend
 
 The browser client lives in [`frontend/`](frontend/). Setup, commands,
