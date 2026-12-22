@@ -1,4 +1,4 @@
-"""Development retrieval evaluation (AFT-015, step 3).
+"""Retrieval evaluation CLI (AFT-015): development by default, final holdout when authorized.
 
 Usage (from ``backend/``, with the database's PG* variables available)::
 
@@ -7,11 +7,21 @@ Usage (from ``backend/``, with the database's PG* variables available)::
         [--model bge-small] [--seq-len 512] [--checkpoint-dir ../data/processed] \\
         [--out ../reports/evaluation]
 
-Evaluates the **development** golden dataset by default. The holdout split is
-for the separately approved final evaluation only: it needs both
-``--split holdout`` and ``--final-holdout`` (otherwise exit 2, before any model
-or database work) and must never be used for tuning or configuration
-selection.
+Evaluates the **development** golden dataset by default; it is the only split
+for routine evaluation and tuning. The holdout split is for the approved final
+evaluation only and must never be used for iterative tuning or configuration
+selection. It requires:
+
+- both ``--split holdout`` and ``--final-holdout`` (otherwise exit 2);
+- the locked configuration (``LOCKED_HOLDOUT``: recursive 1000, bge-small at
+  512 tokens, top K 10, depth 20; no filters exist in this CLI), checked
+  before anything is loaded (exit 2), and the locked embedding space, checked
+  after the model loads and before any database work (exit 1);
+- split separation (``check_split_separation``) between the development and
+  holdout files, checked before the model loads.
+
+``--final-holdout`` is an authorization flag only: it does not enforce a
+globally one-time evaluation; that is a process rule.
 
 The collection is resolved from the dataset's edition, the chunking
 configuration and the embedding space (never a hard-coded chunk set). With
@@ -20,20 +30,29 @@ verified against the dataset's text basis.
 
 Writes ``<out>/<name>.json`` (full results) and ``<name>.md`` (summary).
 
+The output directory is checked for writability before any work. Reports are
+written Markdown first, then JSON atomically; the JSON file marks a complete
+report, and the Markdown file is removed if the JSON cannot be written.
+
 Exit codes: 0 every query scored; 1 a query failed or its evidence is missing,
-or the collection is incompatible, or a database or model error; 2 invalid
-arguments.
+the collection is incompatible, the splits are not separated, the output
+cannot be written, or a database or model error (database errors are logged as
+class and SQLSTATE only); 2 invalid arguments or an unlocked holdout
+configuration.
 """
 
 from __future__ import annotations
 
 import argparse
-import json
+import contextlib
 import logging
+import os
 import sys
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
+
+import psycopg
 
 from backend.database import DatabaseConfigError, DatabaseConnectionError, connect
 from backend.embeddings import (
@@ -61,8 +80,13 @@ from backend.evaluation.mapping import (
     verify_provenance_chain,
 )
 from backend.evaluation.metrics import EvaluationInputError
-from backend.evaluation.splits import load_development, load_holdout
+from backend.evaluation.splits import (
+    check_split_separation,
+    load_development,
+    load_holdout,
+)
 from backend.ingestion.chunking_strategies import ChunkingConfig, ChunkingConfigError
+from backend.ingestion.pdf_extractor import write_json_atomic
 from backend.ingestion.schema import InvalidExtractionFileError, bounded_text
 from backend.retrieval import RetrievalError, SemanticRetriever
 
@@ -71,6 +95,23 @@ logger = logging.getLogger("backend.evaluation")
 REPO = Path(__file__).resolve().parents[4]
 DEFAULT_OUT = REPO / "reports" / "evaluation"
 MAX_DEPTH = 100
+
+# The approved final holdout configuration (AFT-015 step 6), as recorded in the
+# git-ignored lock file reports/evaluation/final-holdout-lock-20261222T145248Z.json.
+# The space fingerprint covers the model revision, sequence length, contextual
+# document input and normalization version.
+LOCKED_HOLDOUT = {
+    "strategy": "recursive",
+    "chunk_size": 1000,
+    "overlap": 0,
+    "model": "bge-small",
+    "seq_len": 512,
+    "top_k": 10,
+    "depth": 20,
+}
+LOCKED_SPACE_FINGERPRINT = (
+    "d68cd1289ee824165dd5656b94b6583fc34d98c33fd9164b35dd549d081bc972"
+)
 
 _EXPECTED = (
     GoldenDatasetError,
@@ -84,6 +125,7 @@ _EXPECTED = (
     DatabaseConnectionError,
     InvalidExtractionFileError,
     OSError,
+    psycopg.Error,
 )
 
 
@@ -97,10 +139,69 @@ def _positive(text: str) -> int:
     return value
 
 
+def _describe(error: BaseException) -> str:
+    """A log-safe description: database errors are reduced to class and
+    SQLSTATE (no server message, parameters, connection details or text)."""
+    if isinstance(error, psycopg.Error):
+        return (
+            f"database error {type(error).__name__} "
+            f"(SQLSTATE {getattr(error, 'sqlstate', None)})"
+        )
+    return bounded_text(str(error), 1000)
+
+
+def _locked_mismatches(args: argparse.Namespace) -> list[str]:
+    actual = {
+        "strategy": args.strategy,
+        "chunk_size": args.chunk_size,
+        "overlap": args.overlap,
+        "model": args.model,
+        "seq_len": 512 if args.seq_len is None else args.seq_len,
+        "top_k": args.top_k,
+        "depth": args.depth,
+    }
+    return [
+        f"{name}={actual[name]!r} (locked: {value!r})"
+        for name, value in LOCKED_HOLDOUT.items()
+        if actual[name] != value
+    ]
+
+
+def _check_output(directory: Path) -> None:
+    """Fail before any evaluation work if reports cannot be written."""
+    directory.mkdir(parents=True, exist_ok=True)
+    probe = directory / f".write-probe-{os.getpid()}"
+    probe.write_bytes(b"")
+    probe.unlink()
+
+
+def _write_reports(directory: Path, name: str, report: dict) -> None:
+    """Markdown first, then the JSON report atomically. The JSON file marks a
+    complete report: if it cannot be written, the Markdown file is removed."""
+    markdown = directory / f"{name}.md"
+    temporary = directory / f".{name}.md.tmp"
+    try:
+        temporary.write_text(render_markdown(report), encoding="utf-8")
+        temporary.replace(markdown)
+        write_json_atomic(report, directory / f"{name}.json")
+    except BaseException:
+        with contextlib.suppress(OSError):
+            temporary.unlink(missing_ok=True)
+            markdown.unlink(missing_ok=True)
+        raise
+
+
 def _run(argv: Sequence[str]) -> int:
     parser = argparse.ArgumentParser(
         prog="python -m backend.evaluation run",
-        description="Evaluate retrieval on the development golden dataset.",
+        description=(
+            "Evaluate retrieval against the golden dataset. The development split "
+            "is the default and the only split for routine evaluation and tuning. "
+            "The holdout split is for the approved final evaluation only: it "
+            "needs both --split holdout and --final-holdout, the locked "
+            "configuration (recursive 1000, bge-small at 512 tokens, top K 10, "
+            "depth 20, no filters), and must never be used for iterative tuning."
+        ),
     )
     parser.add_argument("--top-k", type=_positive, default=DEFAULT_K)
     parser.add_argument("--depth", type=_positive, default=DEFAULT_DEPTH)
@@ -118,12 +219,18 @@ def _run(argv: Sequence[str]) -> int:
     )
     parser.add_argument("--out", type=Path, default=DEFAULT_OUT)
     parser.add_argument(
-        "--split", choices=("development", "holdout"), default="development"
+        "--split",
+        choices=("development", "holdout"),
+        default="development",
+        help="development (default) for routine evaluation; holdout only "
+        "together with --final-holdout and the locked configuration.",
     )
     parser.add_argument(
         "--final-holdout",
         action="store_true",
-        help="Confirm the approved final holdout evaluation (with --split holdout).",
+        help="Confirm the approved final holdout evaluation (requires --split "
+        "holdout). This is an authorization flag only: it does not enforce a "
+        "globally one-time evaluation.",
     )
     args = parser.parse_args(argv)
     if args.top_k > args.depth:
@@ -131,13 +238,30 @@ def _run(argv: Sequence[str]) -> int:
     holdout = args.split == "holdout"
     if holdout != args.final_holdout:
         parser.error("--split holdout and --final-holdout must be given together")
+    if holdout and (mismatches := _locked_mismatches(args)):
+        parser.error(
+            "the final holdout evaluation requires the locked configuration: "
+            + "; ".join(mismatches)
+        )
 
     try:
+        _check_output(args.out)
         chunking = ChunkingConfig(
             strategy=args.strategy, chunk_size=args.chunk_size, overlap=args.overlap
         )
-        dataset, dataset_sha = load_holdout() if holdout else load_development()
+        if holdout:
+            # Structural and separation validation only; nothing is scored yet.
+            development, _ = load_development()
+            dataset, dataset_sha = load_holdout()
+            check_split_separation(development, dataset)
+        else:
+            dataset, dataset_sha = load_development()
         service = EmbeddingService.load(args.model, seq_len=args.seq_len, offline=True)
+        if holdout and service.fingerprint != LOCKED_SPACE_FINGERPRINT:
+            raise EvaluationInputError(
+                f"embedding space {service.fingerprint[:12]} is not the locked "
+                f"space {LOCKED_SPACE_FINGERPRINT[:12]}"
+            )
         retriever = SemanticRetriever(service)
         edition = dataset.sources[0].edition_id
         with connect() as conn:
@@ -187,20 +311,16 @@ def _run(argv: Sequence[str]) -> int:
                 "space_fingerprint": service.fingerprint,
             },
         )
+        stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+        name = (
+            f"{dataset.dataset_id}-{collection.chunking_config_id[:8]}-"
+            f"{service.fingerprint[:8]}-k{args.top_k}-{stamp}"
+        )
+        _write_reports(args.out, name, report)
     except _EXPECTED as error:
-        logger.error("%s: %s", type(error).__name__, bounded_text(str(error), 1000))
+        logger.error("%s: %s", type(error).__name__, _describe(error))
         return 1
 
-    args.out.mkdir(parents=True, exist_ok=True)
-    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
-    name = (
-        f"{dataset.dataset_id}-{collection.chunking_config_id[:8]}-"
-        f"{service.fingerprint[:8]}-k{args.top_k}-{stamp}"
-    )
-    (args.out / f"{name}.json").write_text(
-        json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
-    )
-    (args.out / f"{name}.md").write_text(render_markdown(report), encoding="utf-8")
     failed = (
         report["classes"]["retrieval_error"]["count"]
         + report["classes"]["evidence_missing_from_collection"]["count"]

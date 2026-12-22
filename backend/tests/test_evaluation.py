@@ -26,6 +26,7 @@ from backend.evaluation.metrics import (
     evaluate_query,
     union,
 )
+from backend.evaluation.splits import check_split_separation
 from backend.retrieval import RetrievalError
 
 pytestmark = pytest.mark.unit
@@ -457,3 +458,221 @@ def test_cli_holdout_needs_both_flags_before_any_work(argv, monkeypatch):
     with pytest.raises(SystemExit) as raised:
         main(argv)
     assert raised.value.code == 2
+
+
+# --- report metadata (C1) -----------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("split", "story", "stage", "sample"),
+    [
+        (
+            "development",
+            "AFT-015 development evaluation",
+            "development",
+            "1 development",
+        ),
+        ("holdout", "AFT-015 final holdout evaluation", "final-holdout", "1 holdout"),
+    ],
+)
+def test_report_metadata_comes_from_the_dataset(split, story, stage, sample):
+    data = dataset(split=split)
+    mapped = map_evidence(data, collection(), list(CHUNKS.values()))
+    result = evaluate(
+        data, ranker(RANKINGS), mapped, k=2, depth=4, allow_holdout=split == "holdout"
+    )
+    report = build_report(result, dataset=data, dataset_sha256="0" * 64,
+                          evidence=mapped, provenance=None, model={})  # fmt: skip
+    assert (report["story"], report["evaluation_stage"]) == (story, stage)
+    assert any(item.startswith(sample) for item in report["limitations"])
+    assert not any("30 development" in item for item in report["limitations"])
+    assert story in render_markdown(report)
+
+
+# --- CLI execution paths (C2, C3, C5, C6, C7), all mocked -------------------------------
+
+import contextlib  # noqa: E402
+import types  # noqa: E402
+
+import psycopg  # noqa: E402
+
+from backend.evaluation import __main__ as cli  # noqa: E402
+
+SECRET = "password=hunter2 host=db.internal"
+
+
+@pytest.fixture
+def fake(monkeypatch, tmp_path):
+    """Replace every external step of ``_run`` and record the call order."""
+    events: list[str] = []
+    state = types.SimpleNamespace(events=events, fingerprint=cli.LOCKED_SPACE_FINGERPRINT,
+                                  connect_error=None, evaluate_kwargs=None, out=tmp_path / "out")  # fmt: skip
+    dev = dataset(split="development")
+    hold = dataset(split="holdout")
+
+    def record(name, value=None):
+        def call(*args, **kwargs):
+            events.append(name)
+            return value
+
+        return call
+
+    monkeypatch.setattr(
+        cli, "load_development", record("load_development", (dev, "d" * 64))
+    )
+    monkeypatch.setattr(cli, "load_holdout", record("load_holdout", (hold, "h" * 64)))
+    monkeypatch.setattr(cli, "check_split_separation", record("check_split_separation"))
+
+    def load_model(*args, **kwargs):
+        events.append("load_model")
+        space = types.SimpleNamespace(model_id="m", revision="r", dimensions=384, seq_len=512,
+                                      document_input="i", normalization_version="1")  # fmt: skip
+        return types.SimpleNamespace(fingerprint=state.fingerprint, space=space)
+
+    monkeypatch.setattr(cli.EmbeddingService, "load", load_model)
+    monkeypatch.setattr(cli, "SemanticRetriever", lambda service: object())
+
+    class Conn:
+        def __setattr__(self, name, value):
+            if state.connect_error is not None:
+                raise state.connect_error
+            object.__setattr__(self, name, value)
+
+    @contextlib.contextmanager
+    def connect():
+        events.append("connect")
+        yield Conn()
+
+    monkeypatch.setattr(cli, "connect", connect)
+    monkeypatch.setattr(cli, "resolve_collection", record("resolve", collection()))
+    monkeypatch.setattr(cli, "check_identity", lambda d, c: d.sources[0])
+    monkeypatch.setattr(cli, "load_chunks", lambda conn, cid: [])
+    monkeypatch.setattr(cli, "map_evidence", record("map_evidence", object()))
+    monkeypatch.setattr(cli, "semantic_ranker", lambda *a, **k: None)
+
+    def fake_evaluate(*args, **kwargs):
+        events.append("evaluate")
+        state.evaluate_kwargs = kwargs
+        return object()
+
+    monkeypatch.setattr(cli, "evaluate", fake_evaluate)
+    monkeypatch.setattr(
+        cli,
+        "build_report",
+        lambda *a, **k: {"classes": {"retrieval_error": {"count": 0},
+                                     "evidence_missing_from_collection": {"count": 0}}},
+    )  # fmt: skip
+    monkeypatch.setattr(cli, "render_markdown", lambda report: "# report\n")
+    return state
+
+
+LOCKED = ["--top-k", "10", "--depth", "20"]
+
+
+def test_cli_default_runs_development_without_holdout(fake):
+    assert cli.main(["run", "--out", str(fake.out)]) == 0
+    assert "load_holdout" not in fake.events and "load_development" in fake.events
+    assert fake.evaluate_kwargs["allow_holdout"] is False
+    assert (
+        len(list(fake.out.glob("*.json"))) == 1
+        and len(list(fake.out.glob("*.md"))) == 1
+    )
+
+
+def test_cli_authorized_holdout_checks_separation_before_the_model(fake):
+    argv = [
+        "run",
+        "--split",
+        "holdout",
+        "--final-holdout",
+        *LOCKED,
+        "--out",
+        str(fake.out),
+    ]
+    assert cli.main(argv) == 0
+    events = fake.events
+    assert events.index("load_development") < events.index("check_split_separation")
+    assert events.index("load_holdout") < events.index("check_split_separation")
+    assert events.index("check_split_separation") < events.index("load_model")
+    assert fake.evaluate_kwargs["allow_holdout"] is True
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [[], ["--top-k", "5", "--depth", "20"], [*LOCKED, "--chunk-size", "800"],
+     [*LOCKED, "--model", "minilm"], [*LOCKED, "--seq-len", "256"]],
+    ids=["default k", "k=5", "chunk size", "model", "seq len"],
+)  # fmt: skip
+def test_cli_holdout_rejects_unlocked_configuration_before_loading(fake, extra):
+    with pytest.raises(SystemExit) as raised:
+        cli.main(
+            [
+                "run",
+                "--split",
+                "holdout",
+                "--final-holdout",
+                *extra,
+                "--out",
+                str(fake.out),
+            ]
+        )
+    assert raised.value.code == 2 and fake.events == []
+
+
+def test_cli_holdout_rejects_another_embedding_space_before_the_database(fake):
+    fake.fingerprint = "0" * 64
+    argv = [
+        "run",
+        "--split",
+        "holdout",
+        "--final-holdout",
+        *LOCKED,
+        "--out",
+        str(fake.out),
+    ]
+    assert cli.main(argv) == 1
+    assert "connect" not in fake.events and "evaluate" not in fake.events
+
+
+def test_cli_split_overlap_prevents_model_loading_and_scoring(
+    fake, monkeypatch, caplog
+):
+    # The real check on overlapping splits (same ids, texts and evidence).
+    monkeypatch.setattr(cli, "check_split_separation", check_split_separation)
+    argv = [
+        "run",
+        "--split",
+        "holdout",
+        "--final-holdout",
+        *LOCKED,
+        "--out",
+        str(fake.out),
+    ]
+    assert cli.main(argv) == 1
+    assert "load_model" not in fake.events and "evaluate" not in fake.events
+    assert "not separated" in caplog.text
+
+
+def test_cli_database_errors_exit_1_without_details(fake, caplog):
+    fake.connect_error = psycopg.OperationalError(f"connection failed: {SECRET}")
+    assert cli.main(["run", "--out", str(fake.out)]) == 1
+    assert "OperationalError" in caplog.text and "SQLSTATE" in caplog.text
+    assert "hunter2" not in caplog.text and "db.internal" not in caplog.text
+    assert "evaluate" not in fake.events
+
+
+def test_cli_unwritable_output_fails_before_any_work(fake, tmp_path):
+    blocker = tmp_path / "file"
+    blocker.write_text("not a directory")
+    assert cli.main(["run", "--out", str(blocker / "reports")]) == 1
+    assert fake.events == []
+
+
+def test_cli_report_write_failure_leaves_no_partial_report(fake, monkeypatch):
+    def fail(*args, **kwargs):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(cli, "write_json_atomic", fail)
+    assert cli.main(["run", "--out", str(fake.out)]) == 1
+    assert fake.events.count("evaluate") == 1  # not rerun
+    assert list(fake.out.iterdir()) == []  # no Markdown without its JSON

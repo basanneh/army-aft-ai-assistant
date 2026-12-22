@@ -316,12 +316,19 @@ def build_report(
     Contains ids, hashes, configuration, metrics and failures; no chunk text.
     """
     collection = evidence.collection
+    splits = sorted({q.split for q in dataset.queries})
+    stage = "final-holdout" if splits == ["holdout"] else "development"
     classes = {
         c: [o.query_id for o in run.outcomes if o.classification == c] for c in CLASSES
     }
     return {
         "generated_at": datetime.now(UTC).isoformat(timespec="seconds"),
-        "story": "AFT-015 step 3",
+        "story": (
+            "AFT-015 final holdout evaluation"
+            if stage == "final-holdout"
+            else "AFT-015 development evaluation"
+        ),
+        "evaluation_stage": stage,
         "dataset": {
             "dataset_id": dataset.dataset_id,
             "schema_version": dataset.schema_version,
@@ -397,8 +404,9 @@ def build_report(
             "No F1 is reported: precision is chunk-level and requirement recall is "
             "requirement-level.",
             "Failure classes describe outcomes, not causes.",
-            "30 development questions on one publication: small-sample, "
-            "single-run measurements with no confidence intervals.",
+            f"{len(dataset.queries)} {' and '.join(splits)} questions on one "
+            "publication: small-sample, single-run measurements with no "
+            "confidence intervals.",
             "Latency is local and single-user; not a service-level measurement.",
         ],
     }

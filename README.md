@@ -4032,7 +4032,7 @@ None of this changes production retrieval or ingestion.
 
 ```bash
 uv run --group embeddings python -m backend.evaluation run --top-k 10 --checkpoint-dir ../data/processed
-uv run --group embeddings python -m backend.evaluation run --top-k 10 --checkpoint-dir ../data/processed \
+uv run --group embeddings python -m backend.evaluation run --top-k 10 --depth 20 --checkpoint-dir ../data/processed \
     --split holdout --final-holdout            # the approved final holdout evaluation only
 uv run --group embeddings python -m backend.evaluation.experiments --baseline <step-3 report>.json
 uv run --group embeddings python -m backend.evaluation.chunking_pilot --baseline <step-3 report>.json
@@ -4069,7 +4069,19 @@ agree with source-anchored completeness on all six comparable questions.
 **Locked configuration for the final evaluation.** It was recorded before
 the holdout file was parsed, in
 `reports/evaluation/final-holdout-lock-20261222T145248Z.json`:
-- **Code:** commit `ab193bb`.
+- **Code provenance:**
+  - *Configuration frozen at* commit `ab193bb` (the step 5 commit), recorded
+    in the lock file as `git_commit`.
+  - *Holdout evaluation executed* on 2026-12-22 at 14:53 UTC from the
+    working tree on top of `ab193bb`. The only code difference was the
+    uncommitted step 6 CLI change that added `--split holdout
+    --final-holdout`. At `ab193bb` itself, the CLI could not select the
+    holdout split.
+  - *That CLI change was recorded afterwards* in commit `6bac26f`. The
+    holdout run did not execute from `6bac26f`, which did not exist yet.
+  - *The review corrections C1–C8,* committed after `6bac26f`, add
+    safeguards and report metadata only. They do not change retrieval or
+    metrics, and the holdout was not run again.
 - **Publication:** ATP 7-22.02 (`atp-7-22-02@2020-10-01`, PDF `aed731b7…`).
 - **Collection:** chunk set 47 (667 chunks), recursive 1000 characters
   (`b233403c…`), contextual checkpoint `d951ebfe…`, chunked checkpoint
@@ -4116,6 +4128,28 @@ development question is 3.3.
   the right document and edition.
 - **Holdout status.** The holdout split was evaluated once, with the locked
   configuration. Nothing was tuned or selected on it.
+- **Holdout safeguards** (added by review corrections C1–C8). The holdout
+  path checks the following before any scoring:
+  - *Flags:* both `--split holdout` and `--final-holdout` are given.
+  - *Locked configuration:* recursive 1000 characters, `bge-small` at 512
+    tokens, K 10, D 20, no filters. Any other value exits 2 before anything
+    is loaded.
+  - *Embedding space:* it is the locked space `d68cd128…`, checked before any
+    database work.
+  - *Separation:* the two splits are separated (`check_split_separation`),
+    checked before the model loads.
+
+  `--final-holdout` is only an authorization flag: it does **not** enforce a
+  globally one-time evaluation. Keeping the holdout a single final run is a
+  process rule.
+- **Archived report metadata.** The original holdout report
+  (`reports/evaluation/atp-7-22-02-golden-holdout-v1-…-k10-20261222T145330Z`)
+  has two descriptive errors from before correction C1: `"story": "AFT-015
+  step 3"` and the limitation "30 development questions". Its scores,
+  configuration and per-query results are unaffected. The file is preserved
+  unchanged. A metadata-only correction file sits next to it
+  (`….metadata-correction.json`); retrieval was not run again. Reports
+  generated now take their stage and sample size from the dataset.
 
 **Remaining retrieval failures and their likely remedies.** These are
 observations, not proven causes:
