@@ -439,3 +439,21 @@ def test_report_has_metrics_and_classes_but_no_chunk_text():
     assert "charlie delta" not in text and "not verified" in text
     markdown = render_markdown(report)
     assert "| ranking_miss | 2 |" in markdown and "no generated answer" in markdown
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [["run", "--split", "holdout"], ["run", "--final-holdout"]],
+    ids=["holdout without confirmation", "confirmation without holdout"],
+)
+def test_cli_holdout_needs_both_flags_before_any_work(argv, monkeypatch):
+    def no_work(*_args, **_kwargs):
+        raise AssertionError("nothing may load before the flags are checked")
+
+    monkeypatch.setattr("backend.evaluation.__main__.load_holdout", no_work)
+    monkeypatch.setattr("backend.evaluation.__main__.load_development", no_work)
+    from backend.evaluation.__main__ import main
+
+    with pytest.raises(SystemExit) as raised:
+        main(argv)
+    assert raised.value.code == 2

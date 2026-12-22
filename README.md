@@ -1726,6 +1726,21 @@ and in the final full suite; the chunker was not changed. It is AFT-029
 technical debt (for example, take the minimum of several repeats, or measure
 CPU time instead of wall-clock time). AFT-011 did not change the test.
 
+**Timing tests under coverage (AFT-015 final verification, 2026-12-22).**
+In the full suite run with `--cov` (branch coverage) and every opt-in flag,
+three wall-clock assertions failed:
+- `test_chunking.py::test_pathological_documents_are_linear[many-sections]`:
+  ratio 10.05, limit `< 10`;
+- `test_markdown_normalization.py::test_pathological_input_is_processed_in_linear_time`:
+  `[fences]` 4.07 s and `[indented]` 3.55 s, limit `< 3.0`.
+
+All three passed in 3/3 standalone reruns (the markdown cases in about
+0.5–0.7 s). Coverage instrumentation and suite load slow pure-Python code
+enough to cross these limits. The code under test was not changed by AFT-015,
+and the assertions were not changed. The markdown-normalization timing test
+joins the chunking timing test as AFT-029 technical debt: measure CPU time or
+take the minimum of several repeats.
+
 ### Security
 
 - **Content is untrusted data.** It is sliced and copied, never executed,
@@ -3541,7 +3556,7 @@ dataset. It never uses chunk IDs as ground truth.
 | `metrics.py` | Pure metric functions over a ranking of `RankedChunk` (chunk id, document and edition, source spans). No database, model or retriever. |
 | `mapping.py` | Resolves the collection, checks that it is compatible with the dataset, and maps evidence to chunks. Read-only database access. |
 | `harness.py` | Ranks every query with a *ranker*, scores and classifies it, and builds the report. `semantic_ranker` adapts the AFT-014 `SemanticRetriever`; AFT-016 and AFT-017 only need another ranker. |
-| `__main__.py` | Command line. Development split only. |
+| `__main__.py` | Command line. Development split by default; the holdout split only with `--split holdout --final-holdout` (step 6). |
 
 **Run it** from `backend/`, with the `PG*` variables set:
 
@@ -3635,8 +3650,10 @@ failure.
   the contextual text, the question wording or the model.
 
 **Isolation.** `evaluate` refuses holdout queries unless
-`allow_holdout=True`, and the CLI cannot select the holdout split. Holdout
-evaluation is a separately approved final step.
+`allow_holdout=True`. The CLI selects the holdout split only with both
+`--split holdout` and `--final-holdout`; one without the other exits 2 before
+any model or database work. Holdout evaluation is a separately approved final
+step (AFT-015 step 6), never a tuning tool.
 
 #### Development baseline (2026-12-22)
 
@@ -3991,7 +4008,146 @@ K = 10 candidate are unchanged.
   memory.
 - Chunk-level fragmentation of individual evidence spans was not measured
   directly for the semantic collections.
-- The holdout split has not been evaluated.
+- The holdout split had not been evaluated at that point (see the final
+  holdout evaluation below).
+
+### AFT-015 summary: locked configuration and final holdout evaluation
+
+**Architecture.** AFT-015 adds `backend.evaluation`:
+
+| Module | Role |
+|---|---|
+| `golden.py` | Golden dataset schema, validation and source verification. |
+| `splits.py` | Development and holdout loaders, and the split-separation checks. |
+| `mapping.py` | Collection resolution, compatibility checks (identity, provenance chain, text agreement), and evidence-to-chunk mapping. |
+| `metrics.py` | Source-grounded metrics; no chunk ids as ground truth. |
+| `harness.py` | Ranker-agnostic evaluation, classification and reports. |
+| `experiments.py` | Step 4: retrieval depth and filters. |
+| `semantic_chunking.py`, `chunking_pilot.py` | Step 5: the offline chunking pilot. |
+
+None of this changes production retrieval or ingestion.
+
+**Reproducible commands** (from `backend/`, with `PG*` set and
+`HF_HUB_OFFLINE=1`). Reports go to the git-ignored `reports/evaluation/`.
+
+```bash
+uv run --group embeddings python -m backend.evaluation run --top-k 10 --checkpoint-dir ../data/processed
+uv run --group embeddings python -m backend.evaluation run --top-k 10 --checkpoint-dir ../data/processed \
+    --split holdout --final-holdout            # the approved final holdout evaluation only
+uv run --group embeddings python -m backend.evaluation.experiments --baseline <step-3 report>.json
+uv run --group embeddings python -m backend.evaluation.chunking_pilot --baseline <step-3 report>.json
+```
+
+**Dataset provenance.**
+- **Golden dataset v1:** 30 development and 10 holdout questions, frozen
+  2026-12-22. Development `b4f667ec…`, holdout `3a2d0de5…`.
+- **Evidence:** labeled by Claude and source-verified programmatically against
+  the cleaned checkpoint `de72e20e…`.
+- **Review:** relevance reviewed with ChatGPT assistance and approved by
+  `aft-reviewer-01` (see Golden dataset v1).
+- **Separation:** the holdout split was not used for tuning or selection in
+  steps 3–5.
+
+**Historical regression.** With unchanged wording, AFT-010's questions give the
+same top 5 as AFT-010 run r07 (integration-tested). AFT-010's chunk-id labels
+agree with source-anchored completeness on all six comparable questions.
+
+**Decisions (2026-12-22):**
+- **Production default:** recursive chunking (1000 characters) remains the
+  production default.
+- **Selected experimental configuration:** Top-K = 10, unfiltered. The
+  production retrieval default is unchanged.
+- **Filters:**
+  - Global exercise-only filtering is rejected, because it makes glossary and
+    non-exercise evidence unreachable (d026, d029, d025).
+  - Excluding contents and index remains an offline diagnostic only; it is not
+    a supported filter.
+- **Chunking alternatives:**
+  - Semantic chunking remains experimental and offline.
+  - Fixed and sliding chunking remain alternative experimental configurations.
+
+**Locked configuration for the final evaluation.** It was recorded before
+the holdout file was parsed, in
+`reports/evaluation/final-holdout-lock-20261222T145248Z.json`:
+- **Code:** commit `ab193bb`.
+- **Publication:** ATP 7-22.02 (`atp-7-22-02@2020-10-01`, PDF `aed731b7…`).
+- **Collection:** chunk set 47 (667 chunks), recursive 1000 characters
+  (`b233403c…`), contextual checkpoint `d951ebfe…`, chunked checkpoint
+  `7d4f2d4b…`.
+- **Embedding:** normalized contextual input, BGE Small v1.5 at revision
+  `5c38ec7c…`, 384 dimensions, 512 tokens, space `d68cd128…`.
+- **Retrieval:** exact cosine distance, K = 10, D = 20, no filters.
+- **Dataset:** golden dataset v1.
+
+**Results at K = 10.** Each holdout question is 10 percentage points; each
+development question is 3.3.
+
+| Measure | Development (30) | Holdout (10) |
+|---|---|---|
+| Evidence complete | **25/30** (0.833) | **9/10** (0.900) |
+| Hit@10 | 27/30 (0.900) | 10/10 (1.000) |
+| MRR@10 | 0.817 | 1.000 |
+| Precision@10 | 0.147 | 0.130 |
+| Requirement recall | 0.867 | 0.950 |
+| Requirement satisfaction | 0.867 | 0.950 |
+| Essential coverage | 0.867 | 0.950 |
+| Supporting coverage | 0.800 (5 questions) | 1.000 (1 question) |
+| Attribution (retrieved metadata) | 1.000 | 1.000 |
+| Hard questions complete | 6/7 | 2/3 |
+| Easy / medium complete | 8/9 / 11/14 | 3/3 / 4/4 |
+| Latency total, median / P95 | 37.5 / 48.6 ms | 45.5 / 56.1 ms |
+| Database stage, median / P95 | 7.9 / 11.1 ms | 8.2 / 12.6 ms |
+| Context, BGE tokens of chunk text, median / P95 | 1871 / 2696 | 1641 / 2240 |
+| Classes | 25 complete, 3 ranking misses (d015, d017, d025), 1 partial (d010), 1 none in top K (d004) | 9 complete, 1 ranking miss (h004) |
+
+- **Uncertainty.** Ten questions give only a coarse estimate. A 95% Wilson
+  interval for 9/10 completeness is about 0.60–0.98, and for the development
+  25/30 about 0.66–0.93. The development and holdout results are consistent
+  within substantial sampling uncertainty. They do not establish equal
+  performance, show a difference, or support any threshold.
+- **Category and difficulty.** Sub-group results have 1–4 holdout questions
+  each, so the per-group counts are reported but not interpreted.
+- **Holdout miss: h004** (modified V-Up vs standard V-Up). The modified
+  movement ranks first, but the standard V-Up's starting position and count 1
+  first appear at rank 12. This is the same two-passage pattern as the
+  development ranking misses.
+- **Retrieval only.** No generated answer, answer correctness or citation
+  accuracy was evaluated. Attribution checks only that retrieved chunks carry
+  the right document and edition.
+- **Holdout status.** The holdout split was evaluated once, with the locked
+  configuration. Nothing was tuned or selected on it.
+
+**Remaining retrieval failures and their likely remedies.** These are
+observations, not proven causes:
+
+| Query | Pattern | Likely remedy |
+|---|---|---|
+| d004 | Paraphrase without the exercise name (rank 23) | Lexical or hybrid retrieval (AFT-016) |
+| d010 | Cross-referenced passage outside the top 100 | Cross-reference expansion |
+| d015, d017, h004 | A second evidence passage below rank 10 | Reranking a deeper candidate set (AFT-017) |
+| d025 | Navigation pages (contents, index) | Content-class exclusion policy |
+
+**Recommendations:**
+- **AFT-016 (hybrid retrieval):** evaluate BM25 or lexical fusion with this
+  harness against the K = 10 baseline, on the development split, focusing on
+  paraphrase and terminology queries (d004, d025, d027).
+- **AFT-017 (reranking):** rerank a deeper candidate set (for example 20–50)
+  down to about 10. The step 4 data shows evidence often sits at ranks 11–20.
+- **Context assembly:** decide separately how many retrieved chunks, and how
+  many tokens, reach the LLM. Keep chunk boundaries and citations, and
+  attribute definitions to the publication (see the attribution rule above).
+- **Deferred:** multi-publication corpora (one document only so far, so
+  attribution and cross-document retrieval are untested) and longer-context
+  embedding models (512-token limit).
+
+**Known limitations:**
+- One publication.
+- 30 development and 10 holdout questions, with an AI-assisted review.
+- Single runs, with local and single-user latency.
+- Embedding-tokenizer context estimates, not LLM tokens.
+- No answer or citation evaluation.
+- The cleaned checkpoint is pinned: re-extraction needs a new dataset version.
+- The heading-nesting and page-69 extraction issues are AFT-029 technical debt.
 
 ## Frontend
 

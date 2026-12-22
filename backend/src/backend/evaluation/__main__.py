@@ -7,8 +7,11 @@ Usage (from ``backend/``, with the database's PG* variables available)::
         [--model bge-small] [--seq-len 512] [--checkpoint-dir ../data/processed] \\
         [--out ../reports/evaluation]
 
-Evaluates the **development** golden dataset only. The holdout split is for a
-separately approved final evaluation and cannot be selected here.
+Evaluates the **development** golden dataset by default. The holdout split is
+for the separately approved final evaluation only: it needs both
+``--split holdout`` and ``--final-holdout`` (otherwise exit 2, before any model
+or database work) and must never be used for tuning or configuration
+selection.
 
 The collection is resolved from the dataset's edition, the chunking
 configuration and the embedding space (never a hard-coded chunk set). With
@@ -58,7 +61,7 @@ from backend.evaluation.mapping import (
     verify_provenance_chain,
 )
 from backend.evaluation.metrics import EvaluationInputError
-from backend.evaluation.splits import load_development
+from backend.evaluation.splits import load_development, load_holdout
 from backend.ingestion.chunking_strategies import ChunkingConfig, ChunkingConfigError
 from backend.ingestion.schema import InvalidExtractionFileError, bounded_text
 from backend.retrieval import RetrievalError, SemanticRetriever
@@ -114,15 +117,26 @@ def _run(argv: Sequence[str]) -> int:
         "provenance chain to the dataset's cleaned checkpoint.",
     )
     parser.add_argument("--out", type=Path, default=DEFAULT_OUT)
+    parser.add_argument(
+        "--split", choices=("development", "holdout"), default="development"
+    )
+    parser.add_argument(
+        "--final-holdout",
+        action="store_true",
+        help="Confirm the approved final holdout evaluation (with --split holdout).",
+    )
     args = parser.parse_args(argv)
     if args.top_k > args.depth:
         parser.error("--top-k must not exceed --depth")
+    holdout = args.split == "holdout"
+    if holdout != args.final_holdout:
+        parser.error("--split holdout and --final-holdout must be given together")
 
     try:
         chunking = ChunkingConfig(
             strategy=args.strategy, chunk_size=args.chunk_size, overlap=args.overlap
         )
-        dataset, dataset_sha = load_development()
+        dataset, dataset_sha = load_holdout() if holdout else load_development()
         service = EmbeddingService.load(args.model, seq_len=args.seq_len, offline=True)
         retriever = SemanticRetriever(service)
         edition = dataset.sources[0].edition_id
@@ -155,6 +169,7 @@ def _run(argv: Sequence[str]) -> int:
                 evidence,
                 k=args.top_k,
                 depth=args.depth,
+                allow_holdout=holdout,
             )
         report = build_report(
             run,
