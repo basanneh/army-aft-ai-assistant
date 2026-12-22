@@ -15,7 +15,10 @@ Markdown cleaning, section segmentation and section-aware chunking (the first
 stages of document ingestion), an embedding service (AFT-011) and a local
 PostgreSQL 17 + pgvector development database (AFT-012), persistent,
 incremental vector ingestion (AFT-013) and exact semantic retrieval with
-citation metadata (AFT-014). Answer generation is not implemented yet.
+citation metadata (AFT-014), and a validated golden dataset schema for
+retrieval evaluation with a 40-question v1 dataset and an evaluation harness
+(AFT-015, steps 1-3).
+Answer generation is not implemented yet.
 It also has an initialized React
 frontend that shows a landing page. Other application features are not yet
 implemented.
@@ -71,6 +74,7 @@ implemented.
 │   │   ├── ingestion/      # Document ingestion (extraction, enrichment, cleaning, segmentation, chunking, chunk context)
 │   │   ├── vector_store/   # Schema migrations and vector ingestion (AFT-013)
 │   │   ├── retrieval/      # Semantic retrieval over stored vectors (AFT-014)
+│   │   ├── evaluation/     # Retrieval evaluation: golden dataset, v1 datasets and evaluation harness (AFT-015)
 │   │   └── database.py     # PostgreSQL connectivity check (AFT-012)
 │   ├── tests/              # Pytest suite (synthetic PDF fixtures in conftest.py)
 │   ├── pyproject.toml      # Dependencies and tool configuration (Ruff, Pytest, Coverage)
@@ -1722,6 +1726,21 @@ and in the final full suite; the chunker was not changed. It is AFT-029
 technical debt (for example, take the minimum of several repeats, or measure
 CPU time instead of wall-clock time). AFT-011 did not change the test.
 
+**Timing tests under coverage (AFT-015 final verification, 2026-12-22).**
+In the full suite run with `--cov` (branch coverage) and every opt-in flag,
+three wall-clock assertions failed:
+- `test_chunking.py::test_pathological_documents_are_linear[many-sections]`:
+  ratio 10.05, limit `< 10`;
+- `test_markdown_normalization.py::test_pathological_input_is_processed_in_linear_time`:
+  `[fences]` 4.07 s and `[indented]` 3.55 s, limit `< 3.0`.
+
+All three passed in 3/3 standalone reruns (the markdown cases in about
+0.5–0.7 s). Coverage instrumentation and suite load slow pure-Python code
+enough to cross these limits. The code under test was not changed by AFT-015,
+and the assertions were not changed. The markdown-normalization timing test
+joins the chunking timing test as AFT-029 technical debt: measure CPU time or
+take the minimum of several repeats.
+
 ### Security
 
 - **Content is untrusted data.** It is sliced and copied, never executed,
@@ -3192,6 +3211,977 @@ test ("numerical NOT verified"); a present file with another SHA-256 fails it.
   cursor with an explicit row factory inside `check_schema`, then let
   retrieval call it. Not changed in AFT-014 (an AFT-013 module); scheduled as
   technical debt for **AFT-029**.
+
+## Golden Dataset (AFT-015)
+
+`backend.evaluation.golden` defines the **golden dataset**: the questions and
+manually judged evidence that retrieval will be evaluated against. This is
+step 1 of AFT-015: the schema, its validation and source verification. Metrics,
+the evaluation harness and hybrid retrieval are later steps.
+
+### Ground truth is source text, not chunks
+
+AFT-010's query set labels evidence by **chunk id** (for example
+`b62b19cb…:chapter-5/…/1-turn-and-lunge@0-1000`), once per chunking strategy.
+Every new chunking strategy needs new labels, and nothing ties a label to the
+publication.
+
+The golden dataset labels evidence as **character ranges in the cleaned page
+Markdown**: `[start, end)` in Unicode code points on a physical PDF page, in
+the cleaned checkpoint (schema 2.2) identified by its file's SHA-256. This is
+the coordinate system of `ChunkSpan` and of `aft.chunks.source_spans`. Any
+chunking of the same cleaned text can therefore be judged against the same
+labels. AFT-010's turn-and-lunge question needed two evidence groups times
+three strategies (six chunk ids); here it is one source span.
+
+The recorded identity chain is: the PDF SHA-256, then the cleaned checkpoint
+SHA-256 (`text_basis.sha256`), its schema version (2.2) and its cleaning-rules
+version (1), then the offsets on a page.
+
+### Record format
+
+```json
+{
+  "query_id": "atp-0003",
+  "query": "How does the modified rower differ from the standard rower?",
+  "category": "comparison", "difficulty": "hard", "split": "development",
+  "evidence": [
+    {"requirement_id": "r1", "label": "how the Rower is modified …", "relevance": "essential",
+     "alternatives": [{"edition_id": "atp-7-22-02@2020-10-01",
+                       "segments": [{"page_number": 51, "printed_page": "3-13",
+                                     "start": 30, "end": 483, "text": "3-18. The Rower may be modified …"}]}]},
+    {"requirement_id": "r2", "label": "standard Rower starting position and counts", "relevance": "essential", "alternatives": ["…"]},
+    {"requirement_id": "r3", "label": "purpose of the Rower", "relevance": "supporting", "alternatives": ["…"]}
+  ],
+  "review": {"status": "draft", "labeled_by": "claude", "reviewed_by": null, "reviewed_on": null}
+}
+```
+
+The dataset also has `schema_version` (`aft-015-golden/1`), `dataset_id`,
+`description` and `sources`. Each source carries `document_id`, `edition_id`,
+`publication_number`, `source_pdf_sha256`, `total_pages` and `text_basis`.
+
+| Field | Meaning |
+|---|---|
+| `evidence` | Requirements. **Complete evidence means every `essential` requirement is satisfied**; `supporting` requirements are optional context. At least one requirement must be essential. A question with several essential requirements is a multi-evidence question. |
+| `alternatives` | Any **one** span satisfies the requirement, for a fact stated in more than one place (for example, the first exercise of CD2 appears in the drill list and in the exercise's own paragraph). |
+| `segments` | One span is one or more page-local pieces on **consecutive** pages. A span that crosses a page break ends the first page and starts the next at 0. |
+| `text` | The exact source text at `[start, end)`. Its length must equal `end − start`, which also catches editors that change line endings. |
+| `relevance` | A human judgment: `essential` (needed to answer) or `supporting`. No similarity score or chunk id is allowed: unknown keys are rejected. |
+| `category` | `direct-exercise`, `modified-exercise`, `exercise-order`, `drill-group`, `instructional-detail` (as in AFT-010), `terminology`, `comparison`. |
+| `difficulty` | `easy`: wording close to the source heading, one requirement. `medium`: paraphrased, or a detail inside a section. `hard`: several requirements or sections, or a vocabulary mismatch. |
+| `split` | `development` (for tuning) or `holdout` (for the final check only). |
+| `review` | `draft`: no reviewer and no date. `reviewed`: `reviewed_by` (different from `labeled_by`) and `reviewed_on` (a real calendar date). Use handles, not personal data. |
+
+### Validation
+
+`load_golden_dataset(path)` returns the dataset and the SHA-256 of its file.
+`validate_golden_dataset(data)` does the same for parsed JSON. Both raise
+`GoldenDatasetError` (a `SchemaValidationError`) with every problem found, in
+a deterministic order:
+
+1. **Parse:** at most 8 MiB, UTF-8, and duplicate JSON keys rejected (reusing
+   the checkpoint parser).
+2. **Structure:** strict Pydantic models, as for the checkpoints: no type
+   coercion (`"73"` is not 73, `true` is not 1), unknown keys rejected, and
+   size bounds. Query text must have no control characters.
+3. **Consistency:**
+   - query ids are unique;
+   - normalized query text (case-folded, whitespace collapsed) is unique;
+   - requirement ids are unique within a query, and no span is repeated
+     within a query;
+   - every span's edition is a declared source, and an edition id starts with
+     its `document_id@`;
+   - pages lie within the source's page count, and offsets are consistent;
+   - the review rules hold.
+
+### Source verification
+
+`verify_against_cleaned_files(dataset, [cleaned_path, …])` checks every
+segment against the cleaned checkpoint of **its own span's edition**:
+
+- The checkpoint's file SHA-256, schema version, cleaning-rules version,
+  `document_id`, page count and PDF SHA-256 must equal the source's declared
+  values.
+- Every edition used by a span needs a checkpoint, and a checkpoint for an
+  undeclared edition is an error.
+- `page_markdown[start:end]` must equal `text` exactly, and `printed_page`,
+  if given, must equal the page's label.
+
+If a checkpoint's identity does not match, its segments are not compared:
+offsets into an unidentified text mean nothing.
+
+**Source verification proves where the text is, not that it is relevant.**
+Relevance is the human judgment recorded in `review`. All sample records are
+drafts until someone reviews them manually.
+
+### Sample and tests
+
+`backend/tests/fixtures/golden_dataset.sample.json` holds five representative
+records: a single span, two alternatives, a comparison with two essential
+requirements and one supporting requirement, a span crossing pages 46–47, and
+a `holdout` record. Their text was copied programmatically from the cleaned
+checkpoint of ATP 7-22.02, which is approved for public release. The sample is
+for tests and documentation only. Its holdout record is a test fixture, **not
+genuine unseen holdout data**.
+
+`tests/test_golden_dataset.py` covers the sample, about 30 malformed variants,
+duplicate keys, oversize files, surrogates, determinism, untrusted text kept
+out of errors, and verification with in-memory pages. Verification against the
+real cleaned checkpoint is **skipped** when
+`data/processed/atp-7-22-02.cleaned.json` is missing (it is gitignored), and
+**fails** if the file differs.
+
+### Security
+
+Query and evidence text are untrusted document content. They are validated
+and compared, never executed or logged, and error messages carry only
+locations, ids and hashes. The excerpts in the repository are verbatim
+publication text. This replaces AFT-010's "no source text stored" convention,
+because exact text is what makes the evidence verifiable.
+
+### Limitations
+
+- **Overlap is not coverage.** A retrieved chunk that overlaps a golden span
+  does not necessarily cover it. Later evaluation must measure the **union**
+  of retrieved intervals against each span, merging overlapping chunks so
+  shared text is counted once. Not implemented in this step.
+- **Duplicate detection is exact only.** Normalized duplicates are rejected,
+  but paraphrased duplicates are not, so semantic leakage between
+  `development` and `holdout` must be prevented by review.
+- **Offsets are tied to one cleaned checkpoint.** A cleaning-rule change or
+  re-extraction gives a new SHA-256, and verification fails until the spans are
+  re-anchored. The verbatim text makes re-anchoring possible later; there is no
+  tool for it yet.
+- Evidence must be text in the cleaned Markdown: figure-only content and
+  removed page furniture cannot be referenced.
+- Every question needs at least one essential requirement, so unanswerable
+  (negative) questions are not supported in version 1.
+- Category, difficulty and relevance are subjective human labels, and the
+  sample records are single-annotator drafts.
+
+### Golden dataset v1 (AFT-015 step 2)
+
+Version 1 holds 40 questions on ATP 7-22.02, in two files. **It is reviewed
+and frozen** (2026-12-22):
+
+| File | Records | SHA-256 |
+|---|---|---|
+| `backend/src/backend/evaluation/datasets/atp-7-22-02.golden.dev.v1.json` | 30 development | `b4f667ec9d67eca4dd8b63d1747d20238dbc2c0f5205569a808a465930741217` |
+| `backend/src/backend/evaluation/datasets/holdout/atp-7-22-02.golden.holdout.v1.json` | 10 holdout | `3a2d0de5fa798d0f0e9f93f5fa8c3888738ddec53abd2408db46d7d322dfa7b9` |
+
+Each file has a review checklist next to it (`*.review.md`). The checklist
+records the dataset's SHA-256 and, for every question, the evidence, its
+source location and section, and the reason it is relevant. A test fails if
+the checklist or this README records a different hash than the file has.
+
+**Loading.** `load_development()` is for routine evaluation and tuning.
+`load_holdout()` is for **final evaluation only**: never use holdout questions
+for retrieval tuning or configuration selection. Each loader refuses a file
+that contains the other split.
+
+**Distribution:**
+- **Difficulty:** 12 easy, 18 medium, 10 hard. Development is 9/14/7; holdout
+  is 3/4/3.
+- **Category:**
+  - direct exercise 10;
+  - modified exercise 6;
+  - exercise order 5;
+  - drill group 5;
+  - instructional detail 6;
+  - terminology 4;
+  - comparison 4.
+- **Multi-evidence:** 15 questions need several essential requirements.
+
+The set also includes paraphrases that avoid the exercise's name,
+terminology mismatches (supinated grip, mixed grip, Pose position),
+alternative evidence locations, page-crossing evidence (pages 54–55 and
+107–108) and a cross-chapter reference (an exercise and the chapter 2
+definition of its starting position).
+
+**How it was built:**
+- **Source only.** Relevance was judged from the publication text. No
+  retrieval run, ranking, similarity score or chunk boundary was used.
+- **Programmatic extraction.** Evidence text and offsets were cut from the
+  cleaned checkpoint by exact anchor strings. A missing or ambiguous anchor
+  stopped the build.
+- **Minimal evidence.** Each essential span is the shortest passage that
+  answers the question. Context is `supporting`.
+- **AFT-010 lineage.** Nine AFT-010 questions were reused, all in
+  **development**, because they were seen when the embedding model was chosen.
+  Six keep their wording; q04, q07 and q10 were reworded at review
+  (atp-d021, atp-d009, atp-d019).
+- **Gaps in the publication.** Questions whose answers depended on numbered
+  lists with a missing step were replaced or limited. ATP 7-22.02 itself omits
+  the 8-Count T Push-Up's count 5, the Push-Up (Modified)'s count 1 and the
+  Prone Row's count 4 (checked against the PDF; see below).
+
+The build script is kept outside the repository until review is complete. The
+committed JSON is the source of truth, and `verify_against_cleaned_files`
+re-proves every span.
+
+**Split separation.** `check_split_separation(development, holdout)` checks
+that:
+- each file contains only its own split;
+- both files declare identical sources;
+- query IDs and normalized query texts are disjoint;
+- **no holdout evidence interval overlaps a development evidence interval.**
+
+Interval non-overlap is a deterministic proxy. It **does not guarantee
+semantic independence**: a paraphrase answered from a different passage passes
+the check. Review must catch that, and the holdout checklist names the closest
+development topic for each holdout question.
+
+**Review and versioning:**
+1. **Draft.** Every record was generated as `draft` with `labeled_by: claude`.
+   Corrections were made within the draft v1 during review.
+2. **Review.** All 40 records were reviewed question by question, in eight
+   batches. The review changed 21 records: 20 corrections (rewording,
+   adjusted or added evidence, changed relevance levels) and one replacement
+   (atp-d004). atp-d027's difficulty rationale was clarified in its checklist
+   note only. Each question's outcome is recorded in its checklist.
+3. **Approval.** Every record is `reviewed`: `reviewed_by: aft-reviewer-01`,
+   `reviewed_on: 2026-12-22`.
+4. **Freeze.** v1 is frozen. Any change to a question or its evidence requires
+   v2: new files and a new `dataset_id`.
+5. **Hashes.** The SHA-256 values above and in both checklists are those of the
+   frozen files. The tests enforce them.
+
+**Provenance.** The evidence was labeled by Claude, then extracted and
+source-verified programmatically against the cleaned checkpoint. Relevance
+was reviewed with ChatGPT assistance, using Claude's evidence summaries and the
+review checklists, and approved by reviewer `aft-reviewer-01`. The same
+statement is in each dataset's `description` and in both checklists, because
+the schema has no dedicated provenance field. The build script and review log
+are kept outside the repository.
+
+**Limitations:**
+- **The review was AI-assisted.** It was not an independent multi-annotator
+  study, so no inter-annotator agreement was measured. Source verification
+  proves where each text is, not that it is relevant.
+- **The set is small.** One question is 2.5% of the total, and 10 holdout
+  questions give wide confidence intervals.
+- **The source has a single edition and one cleaned checkpoint**
+  (`de72e20e…`), so it is text-only and tied to that checkpoint.
+- **Some answers are judgment calls.** One example is what the Recovery Drill
+  "includes": the publication gives movements and positions, not an exercise
+  list. These are flagged in the checklist.
+
+**Source text checked against the PDF (AFT-015, 2026-12-22).** Five numbered
+exercise lists skip a count. Each one was checked against the original PDF,
+whose SHA-256 (`aed731b7…`) matches `source_pdf_sha256`, in two ways: its text
+layer (read with PyMuPDF) and a rendered image of the page.
+
+| Physical page (printed) | Exercise | Missing | Finding |
+|---|---|---|---|
+| 46 (3-8) | Prone Row | count 4 (the list ends at count 3) | omitted in the publication |
+| 50 (3-12) | High Jumper (Modified) | count 2 | omitted in the publication |
+| 56 (3-18) | Push-Up (Modified) | count 1 | omitted in the publication |
+| 70 (5-6) | V-Up (Modified) | count 3 | omitted in the publication |
+| 76 (5-12) | 8-Count T Push-Up | count 5 | omitted in the publication |
+
+**These are not extraction defects.** The cleaned checkpoint reproduces the
+publication faithfully, and nothing in the pipeline needs fixing. Golden
+evidence must not depend on the missing steps, so the Prone Row,
+Push-Up (Modified) and 8-Count T Push-Up procedures are not used, and the
+High Jumper (Modified) procedure is not used.
+
+The publication is also inconsistent about one starting position. The
+standing modified Prone Row starts "the same as the Bend and Reach" with
+"palms forward", but the Bend and Reach starts with "palms facing inward"
+(pages 54 and 39). The golden evidence (atp-d010) keeps both texts verbatim,
+and the inconsistency is noted in the review checklist.
+
+**Possible terminology inconsistency (not confirmed as an error).** Paragraph
+2-16 describes the underhand or supinated grip with "palms face away from the
+body". Paragraph 2-17 describes the overhand or pronated grip with "palms face
+toward the body". Common exercise usage is the reverse. The golden evidence
+(atp-d025, which asks how *ATP 7-22.02* defines the term) keeps the text
+verbatim.
+
+**Rule for answer generation:** attribute potentially inconsistent definitions
+to the publication ("ATP 7-22.02 defines…"). Do not present them as
+universally accepted facts, and do not silently correct them.
+
+**Heading nesting of drill introductions (found during AFT-015, 2026-12-22;
+technical debt for AFT-029).** In ATP 7-22.02, drill headings such as
+`##### CONDITIONING DRILL 2 (CD2)` are a smaller heading level than exercise
+headings such as `#### 1. TURN AND LUNGE`. The AFT-007 segmenter follows
+heading levels, which causes two problems:
+
+- **18 drill-introduction sections are nested under the preceding exercise.**
+  For example, the CD1 MOD introduction's `heading_path` is
+  `Conditioning Drills › 5. SINGLE-LEG PUSH-UP › CONDITIONING DRILL 1 (MODIFIED)
+  (CD1 MOD)`, and its `parent_section_id` is that exercise.
+- **Exercises are not nested under their drill.** For example, the Turn and
+  Lunge's `heading_path` is `Conditioning Drills › 1. TURN AND LUNGE`, so the
+  section tree does not show that it belongs to CD2. Repeated exercises
+  (Heel Hook in CL1 and CL2) differ only by a `~2` suffix in their id.
+
+**Current impact (checked on the recursive-1000 contextual checkpoint):**
+
+| Output | Affected? |
+|---|---|
+| AFT-009 `contextual_heading_path` and embedding text | **No.** AFT-009 rebuilds drill membership: the Turn and Lunge's context line is `CONDITIONING DRILL 2 (CD2)`, and the CD1 MOD introduction's context omits the wrong parent. So the stored vectors and retrieval rankings are not affected. |
+| `heading_path` and `parent_section_id` in the segmented checkpoint and `aft.chunks` | **Yes.** They hold the wrong parent, or no drill. |
+| Citation metadata returned by retrieval (`RetrievedChunk.heading_path`) | **Yes.** It shows the wrong section path for these chunks. `contextual_heading_path` is correct. |
+
+**Potential impact:** any later use of the section tree would inherit the
+error. That includes heading- or subtree-based filters, parent-context
+expansion, section-aware chunking strategies, a change to AFT-009's
+compensation logic, and answer citations that display `heading_path`.
+
+**Not changed in AFT-015:** segmentation, contextual enrichment and the
+embeddings are unchanged. Golden evidence uses page offsets, so it is not
+affected. A fix (segmentation that knows drill and exercise headings, then a
+pipeline re-run) is AFT-029 work; a changed checkpoint needs a new golden
+dataset version.
+
+**One real extraction defect (technical debt for AFT-029).** On page 69
+(Single-Leg Push-Up), the cleaned and raw checkpoints contain two
+replacement characters (`U+FFFD`) where the PDF text layer has none. Two
+bullet glyphs were not decoded, and one bullet was merged into the previous
+line ("…in count 1. � On count 4…"). This needs a fix in extraction
+(AFT-004/005), followed by a pipeline re-run. A changed checkpoint means a new
+golden dataset version. The cleaned checkpoint is not changed in AFT-015, and
+page 69 is not used as golden evidence.
+
+### Retrieval evaluation harness (AFT-015 step 3)
+
+`backend.evaluation` scores retrieval against the golden **development**
+dataset. It never uses chunk IDs as ground truth.
+
+| Module | Role |
+|---|---|
+| `metrics.py` | Pure metric functions over a ranking of `RankedChunk` (chunk id, document and edition, source spans). No database, model or retriever. |
+| `mapping.py` | Resolves the collection, checks that it is compatible with the dataset, and maps evidence to chunks. Read-only database access. |
+| `harness.py` | Ranks every query with a *ranker*, scores and classifies it, and builds the report. `semantic_ranker` adapts the AFT-014 `SemanticRetriever`; AFT-016 and AFT-017 only need another ranker. |
+| `__main__.py` | Command line. Development split by default; the holdout split only with `--split holdout --final-holdout` (step 6). |
+
+**Run it** from `backend/`, with the `PG*` variables set:
+
+```bash
+HF_HUB_OFFLINE=1 uv run --group embeddings python -m backend.evaluation run \
+    --checkpoint-dir ../data/processed          # optional: verify the provenance chain
+# options: --top-k 5 --depth 20 --strategy recursive --chunk-size 1000 --overlap 0
+#          --model bge-small --seq-len 512 --out ../reports/evaluation
+```
+
+It writes `reports/evaluation/<dataset>-<config>-<space>-k<K>-<time>.json` (full
+results) and `.md` (a summary). `reports/` is git-ignored. Exit codes: 0 when
+every query is scored; 1 when a query fails, evidence is missing, or the
+collection is incompatible; 2 for invalid arguments.
+
+**Collection compatibility** (all must hold, or the run stops with an
+actionable error that contains no document text):
+1. **Resolution.** The chunk set is chosen by the dataset's edition, the
+   chunking `config_id` and rules version, and vectors in the service's
+   embedding space. No `chunk_set_id` is hard-coded. None or several matches
+   is an error.
+2. **Identity.** The document, source PDF SHA-256 and page count equal the
+   dataset source's.
+3. **Provenance chain** (with `--checkpoint-dir`). The chunked checkpoint's
+   SHA-256 equals the chunk set's `chunked_source_sha256`. It names the
+   segmented checkpoint, which names the cleaned checkpoint. That checkpoint
+   must be the dataset's `text_basis` (`de72e20e…`). The database does not
+   store the cleaned SHA-256, so without the files the report says "not
+   verified".
+4. **Text agreement** (always). Wherever a chunk overlaps golden evidence, the
+   chunk's text at that place equals the golden text. Chunk text is its
+   source-span slices joined by the page separator, plus at most one trailing
+   separator.
+
+**Evidence mapping.** Each evidence alternative is mapped to the eligible
+chunks that overlap it, and is *coverable* if their union covers every
+character. An essential requirement with no coverable alternative makes the
+query `evidence_missing_from_collection`. That query is reported, not scored,
+and the run exits 1.
+
+**Metrics** (macro-averaged over scored queries). Chunk-level and
+requirement-level measures use different relevance units, so they are
+reported separately and **no F1 is computed**. A harmonic mean of chunk
+precision and requirement recall would mix units.
+
+*Chunk-level:*
+
+| Metric | Definition |
+|---|---|
+| Relevant chunk | Overlaps, by at least one character, an evidence segment of any alternative of an **essential** requirement. Chunks overlapping only supporting evidence are counted separately. |
+| Precision@K | Relevant chunks in the top K / **K**. A short ranking is not rewarded. Empty ranking: 0. |
+| Hit@K | 1 if any relevant chunk is in the top K. |
+| RR@K / MRR@K | 1 / rank of the first relevant chunk in the top K, else 0. MRR is the mean. |
+
+*Requirement-level (essential evidence), from weakest to strictest:*
+
+| Field | Definition |
+|---|---|
+| `requirement_recall` | Essential requirements **touched** (a top-K chunk overlaps any alternative, even by one character) / essential requirements. Requirement-level because chunk IDs are not comparable across chunkings and alternatives would inflate a chunk denominator. |
+| `essential_coverage` | Mean **fractional** coverage of the essential requirements. Per requirement: the best alternative's covered characters / its characters, against the **union** of top-K chunk spans, so overlapping chunks never count twice. |
+| `requirement_satisfaction` | Essential requirements **fully satisfied** (one alternative covered completely) / essential requirements. |
+| `evidence_complete` | **Binary** per query: 1 if every essential requirement is satisfied. The aggregate is the completeness rate. |
+
+- **The ordering always holds:** satisfied implies touched, so for each query
+  satisfaction ≤ coverage ≤ recall.
+- **Supporting evidence never affects these four.** Its coverage is reported
+  separately as `supporting_coverage`.
+- **Attribution:** top-K chunks whose document and edition equal the golden
+  source / chunks returned. It checks retrieved metadata, **not** generated
+  answers or citations, which are not evaluated.
+
+**Classes** (one per query, checked in this order). Each query is ranked at K
+(scored and timed) and at a diagnostic depth D (default 20). Exact search is
+deterministic, so a different top K between the two runs is recorded as a
+failure.
+
+| Class | Meaning |
+|---|---|
+| `complete` | Evidence complete in the top K. |
+| `ranking_miss` | Not complete in the top K, but **evidence complete** within the top D. Partial evidence within D does not make a ranking miss. |
+| `partial` | Some essential evidence in the top K, and still **not complete** within the top D. |
+| `no_relevant_evidence_in_top_k` | No essential evidence in the top K, and not complete within the top D. Partial evidence may appear between ranks K and D. |
+| `evidence_missing_from_collection` | Decided by **evidence mapping, not retrieval**: no eligible chunk of the collection can cover an essential requirement. |
+| `retrieval_error` | The ranker failed (sanitized message), or the two runs disagreed. |
+
+- **Retrieval misses are not collection gaps.** Evidence not retrieved within
+  D is never reported as absent from the collection. Per query, the report
+  lists `unsatisfied_essential_at_k` (retrieval) separately from
+  `not_coverable_in_collection` (collection).
+- **Classes describe outcomes, not causes.** A miss may come from chunking,
+  the contextual text, the question wording or the model.
+
+**Isolation.** `evaluate` refuses holdout queries unless
+`allow_holdout=True`. The CLI selects the holdout split only with both
+`--split holdout` and `--final-holdout`; one without the other exits 2 before
+any model or database work. Holdout evaluation is a separately approved final
+step (AFT-015 step 6), never a tuning tool.
+
+#### Development baseline (2026-12-22)
+
+These are local measurements on one publication with 30 questions. They are
+not acceptance thresholds and not production readiness.
+
+- **Collection:** chunk set resolved for ATP 7-22.02, recursive 1000
+  characters (`b233403c…`), 667 chunks.
+- **Embedding:** BGE Small v1.5, 384 dimensions, 512 tokens, contextual input,
+  space `d68cd128…`.
+- **Retrieval:** exact cosine distance, K = 5, D = 20, no filters.
+- **Compatibility:** provenance chain verified to `de72e20e…`; 61 text
+  overlaps checked, all equal.
+
+| Precision@5 | Hit@5 | MRR@5 | Requirement recall | Essential coverage | Requirement satisfaction | Evidence complete | Supporting coverage (5 queries) | Attribution |
+|---|---|---|---|---|---|---|---|---|
+| 0.260 | 0.867 | 0.811 | 0.797 | 0.797 | 0.797 | 0.700 (21/30) | 0.600 | 1.000 |
+
+**Classes:**
+- **complete:** 21.
+- **ranking_miss:** 7 (d015, d016, d017, d020, d025, d027, d028).
+- **partial:** 1 (d010).
+- **no_relevant_evidence_in_top_k:** 1 (d004).
+- **missing evidence or errors:** none.
+
+**Why three requirement measures are equal here.** In this run, none of the
+44 essential requirements was touched without being fully covered: with
+1000-character chunks, each evidence span arrived whole or not at all. Smaller
+or overlapping chunks can split evidence, and then the three measures diverge.
+That is why they are reported separately.
+
+**Reading Precision@5.** A query's best possible Precision@5 is min(*n*, 5) / 5,
+where *n* is the number of eligible chunks overlapping its essential evidence
+**in this collection**.
+- In this collection, 16 queries have *n* = 1, 11 have *n* = 2, and 3 have
+  *n* = 3–5. So the mean attainable Precision@5 is **0.333**, not 1.0;
+  observed: 0.260.
+- *n* depends on the chunking. An overlapping or smaller-chunk strategy can
+  raise *n*, and so the attainable precision, without covering any more
+  evidence. Compare precision across collections only together with coverage
+  and completeness.
+
+**Latency** (median / P95 ms, top-5 run, one reused connection): encoding
+28.2 / 37.2, database 8.1 / 11.4, total 37.3 / 49.4.
+
+**Cross-check with AFT-010.** For the six AFT-010 questions whose wording is
+unchanged, the top 5 equals run r07 exactly. AFT-010's chunk-id evidence
+labels agree with the source-anchored completeness in all six cases (five
+complete; q08 → d017 incomplete in both). The integration test enforces this.
+
+**What the misses show**, by top-5 content. These are observations, not
+causes:
+
+| Pattern | Queries |
+|---|---|
+| Contents and index pages fill the top 5 | d025 (all 5 results are contents or index) |
+| Near-duplicate sections (CL1/CL2 repeats) crowd out the answer | d015, d028 |
+| Same-name distractors ("Pose" exercises) | d027 |
+| A competing chapter overview and exercise sections | d017 (answer at rank 11) |
+| Multi-hop evidence: one requirement in another passage | d010 (Bend and Reach cross-reference), d016, d020, d028 |
+| Paraphrase without the exercise name | d004 ("face down" for Prone) |
+
+**Limitations:**
+- No generated answers or citations are evaluated.
+- With a single-document collection, attribution checks metadata integrity
+  only.
+- Satisfaction requires one alternative to be fully covered; coverage shows
+  partial overlap.
+- 30 questions, single run, no confidence intervals.
+- Latency is local and single-user.
+- The holdout split has not been evaluated.
+
+#### Retrieval configuration experiments (AFT-015 step 4)
+
+`backend.evaluation.experiments` compares retrieval depths and content-class
+filtering on the **development** split, using the step 3 harness.
+Everything else stays fixed:
+- the ATP 7-22.02 collection (recursive 1000 characters, 667 vectors);
+- BGE Small contextual embeddings (space `d68cd128…`);
+- exact cosine search, with diagnostic depth 20;
+- the relevance labels.
+
+Nothing is re-embedded and the collection is only read.
+
+```bash
+HF_HUB_OFFLINE=1 uv run --group embeddings python -m backend.evaluation.experiments \
+    --baseline ../reports/evaluation/<step-3 report>.json      # optional reproduction check
+```
+
+It writes `reports/evaluation/experiments-<dataset>-<config>-<time>.{json,md}`
+(git-ignored).
+
+**Method:**
+- **Unfiltered, K ∈ {1, 3, 5, 10, 20}.**
+  - *Quality:* one real top-100 exact search per query, sliced to each K.
+    Exact search is deterministic, so the top K of a deeper search is the
+    top-K search.
+  - *Latency:* separate real top-K requests for each K (one per query, after
+    2 warm-ups), never from slices.
+  - *Reproduction:* the Top-5 slice reproduces the step 3 baseline exactly
+    (rankings and aggregates).
+- **Exercise only, K ∈ {5, 10}.** The retriever's existing inclusion filter
+  (`content_class = exercise`). Real searches for quality and latency.
+- **Excluding contents and index, K ∈ {5, 10}: an offline diagnostic.**
+  - *Why offline:* the retriever has no exclusion filter, and none was added
+    for this experiment.
+  - *How:* the cached top-100 ranking is filtered after retrieval and
+    re-ranked.
+  - *Validity:* the diagnostic is valid only where at least 20 chunks survive
+    in the top 100, which held for every query.
+  - *Latency:* not measured.
+- **Filter reachability.** A requirement is *unreachable* under a filter when
+  the allowed-class chunks cannot fully cover any of its alternatives. Such a
+  query is a filter-induced failure, not missing evidence.
+- **Context size** is the sum of retrieved chunk texts, as BGE WordPiece
+  tokens and characters: an estimate, not LLM tokens.
+- **No chapter filter is used.** Golden evidence chapters are never used as
+  query filters.
+
+**Results** (2026-12-22; 30 questions, so one query = 0.033):
+
+| Config | P@K | Hit | MRR | Req. recall | Coverage | Req. satisfied | Complete | Hard complete (7) | Supporting (5) | BGE tokens median / P95 | Total ms median / P95 |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| K=1 | 0.767 | 0.767 | 0.767 | 0.664 | 0.604 | 0.531 | 0.433 | 0.000 | 0.600 | 191 / 244 | 37.4 / 48.4 |
+| K=3 | 0.400 | 0.867 | 0.811 | 0.797 | 0.797 | 0.797 | 0.700 | 0.286 | 0.600 | 517 / 1038 | 39.1 / 45.1 |
+| K=5 | 0.260 | 0.867 | 0.811 | 0.797 | 0.797 | 0.797 | 0.700 | 0.286 | 0.600 | 913 / 1574 | 36.3 / 43.7 |
+| K=10 | 0.147 | 0.900 | 0.817 | 0.867 | 0.867 | 0.867 | 0.833 | 0.857 | 0.800 | 1871 / 2696 | 41.3 / 47.3 |
+| K=20 | 0.078 | 0.967 | 0.822 | 0.950 | 0.950 | 0.950 | 0.933 | 0.857 | 1.000 | 3709 / 5409 | 40.3 / 45.4 |
+| Exercise only, K=5 | 0.253 | 0.800 | 0.761 | 0.739 | 0.739 | 0.739 | 0.667 | 0.429 | 0.400 | 911 / 1047 | 35.8 / 50.8 |
+| Exercise only, K=10 | 0.143 | 0.867 | 0.771 | 0.833 | 0.833 | 0.833 | 0.800 | 0.857 | 0.600 | 1715 / 2085 | 38.9 / 46.7 |
+| Exclude contents and index, K=5 (offline) | 0.273 | 0.900 | 0.819 | 0.839 | 0.839 | 0.839 | 0.767 | 0.429 | 0.600 | 884 / 994 | not timed |
+| Exclude contents and index, K=10 (offline) | 0.153 | 0.967 | 0.828 | 0.933 | 0.933 | 0.933 | 0.900 | 0.857 | 0.800 | 1585 / 2002 | not timed |
+
+**Latency does not depend on K** at this collection size: the database stage
+is about 8 ms (6.5 ms with the exercise filter), and encoding about 28–32 ms
+dominates. A first run measured K=1 and K=3 about 10 ms slower. Those runs
+came first and fell within warm-up noise; the second run, shown above, is
+flat. Context grows linearly with K, about 190 BGE tokens per chunk.
+
+**What changed per query:**
+- **K=5 → 10:** completes d016, d020, d027 and d028.
+- **K=10 → 20:** completes d015, d017 and d025.
+- **Increasing K broke no query.**
+- **Exercise only:**
+  - fixes d016 (K=5) and d017 (K=10);
+  - **breaks d026** (glossary definition) **and d029** (Strength Training
+    Machine section) at both K, because their evidence is not in
+    exercise-class chunks;
+  - leaves d025 unreachable (its definition is in the positions-and-grips
+    chapter).
+- **Exclude contents and index (offline):** fixes d016 and d025 at K=5, and
+  d017 and d025 at K=10. It breaks nothing; no evidence is unreachable.
+- **d025 (navigation interference):** contents and index pages fill its top
+  5. Excluding them completes it at K=5; the exercise filter cannot reach it.
+- **Not fixed by any configuration:**
+  - **d004** (paraphrase): its evidence first appears at rank 23.
+  - **d010** (cross-reference): the referenced Bend and Reach starting
+    position is not in the top 100, so retrieval depth cannot recover a
+    second-hop reference.
+- **Higher aggregates are not always better.** The exercise filter raises
+  hard-question completeness at K=5 (0.429 vs 0.286), but it lowers overall
+  completeness and terminology completeness (0.333 → 0) by removing glossary
+  and non-exercise evidence.
+
+**Decision (2026-12-22).**
+- K = 10 unfiltered is accepted as the **provisional experimental
+  candidate**. The production default is unchanged.
+- Global exercise-only filtering is **rejected**.
+- The contents and index exclusion result is kept as an **offline diagnostic**
+  for future evaluation; it is not a supported filter.
+
+**Provisional recommendation** (the basis for the decision above):
+- **Candidate retrieval depth: K = 10 unfiltered.**
+  - It is the smallest tested depth with high completeness on hard questions
+    (0.857, vs 0.286 at K=5).
+  - Overall completeness 0.833, with no query broken relative to K=5.
+  - About 1.9k BGE tokens of context (median; P95 2.7k), and no measurable
+    latency cost.
+  - K=20 adds three more complete queries (0.933) for twice the context; it
+    is worth considering if a later reranking step (AFT-017) narrows the
+    candidates.
+- **Retrieval depth is not LLM context.** K is the number of *candidates*
+  retrieved. How many are passed to the LLM, and in what token budget, is an
+  answer-generation decision, and reranking or a token budget may select
+  fewer.
+- **Filtering:**
+  - Do not adopt exercise-only filtering: it causes filter-induced failures
+    (d026, d029) and cannot reach d025.
+  - Excluding contents and index is the most promising option (0.900 at
+    K=10, nothing broken). But it was only simulated offline, so it needs a
+    supported exclusion filter (the AFT-015 content-class policy) and a real
+    run before adoption.
+- **Remaining misses** (d004 paraphrase, d010 cross-reference) need other
+  techniques: hybrid retrieval (AFT-016), reranking (AFT-017) or
+  cross-reference expansion. Retrieval depth will not fix them.
+
+**Limitations:**
+- 30 development questions, single runs, no confidence intervals.
+- The exclusion results are an offline simulation.
+- Latency is local, single-user, and only two runs.
+- Context sizes are embedding-tokenizer estimates.
+- One collection and chunking only.
+- The holdout split has not been evaluated.
+
+#### Semantic chunking pilot (AFT-015 step 5)
+
+This is an **experimental pilot, not a production chunking change.** It asks
+whether structure-aware semantic chunking retrieves better than the
+recursive baseline. Two modules hold it:
+- `backend.evaluation.semantic_chunking`: the chunker;
+- `backend.evaluation.chunking_pilot`: the offline comparison.
+
+Production ingestion and the PostgreSQL collection are unchanged.
+
+```bash
+HF_HUB_OFFLINE=1 uv run --group embeddings python -m backend.evaluation.chunking_pilot \
+    --baseline ../reports/evaluation/<step-3 report>.json
+```
+
+It writes `reports/evaluation/chunking-pilot-<dataset>-<time>.{json,md}`
+(git-ignored). It needs `data/processed`, and takes about 11.5 minutes on CPU
+with peak memory (RSS) of about 0.9 GB.
+
+**Algorithm** (deterministic; configuration version
+`aft-015-semantic-pilot/1`):
+1. **Sections.** Chunks stay inside AFT-007 sections and tile them exactly.
+   No text is dropped, nothing is truncated, and sections are never merged.
+2. **Units.** Paragraph units at `"\n\n"`. A unit over `max_chars`, or over
+   the token budget, is split with the existing `recursive_ranges`.
+3. **Boundary signal.** Each unit's bare text is embedded with the pinned
+   BGE Small model. These *boundary embeddings* are separate from the final
+   contextual document embeddings and are never stored. The cosine distance
+   between consecutive units in a section is the boundary score.
+4. **Threshold.** One per document: the 80th percentile of all
+   consecutive-unit distances.
+5. **Merge.** Units are merged greedily. A new chunk starts at a distance at
+   or above the threshold once the current chunk has `min_chars` (200), or
+   when adding a unit would exceed `max_chars` or the token budget.
+6. **Token budget.** It is checked against the real model limit of 512
+   tokens, including the contextual lines and the special tokens, with a
+   24-token margin while merging. After contextual enrichment, every chunk's
+   exact normalized input is counted, and any excess raises an error rather
+   than truncating. There were no violations.
+
+Spans, ids, contextual enrichment and embedding preparation reuse the existing
+code. The only production change is an optional `ranges`/`identifier` hook on
+`chunk_document`.
+- **Defaults unchanged:** without the hook, `chunk_document` behaves exactly
+  as before; a test compares the outputs.
+- **Range validation:** custom ranges must be non-empty and tile each section
+  exactly, so no text can be omitted or repeated.
+- **Identifier uniqueness:** custom ranges require a 32-hex identifier that
+  differs from the configuration's id. Experimental chunk ids never collide
+  with production ids, and they are unique because the ranges tile.
+- **Source and provenance:** existing resource limits, source spans and
+  provenance still apply. Hook output records its base configuration, so it
+  cannot be saved as a chunked checkpoint (the schema rejects ids and lengths
+  that disagree with the configuration), reloaded, or pass
+  `verify_chunked_against_source`.
+
+Tests cover each of these.
+
+**Method.**
+- **Isolation:** every collection is embedded in memory and searched with
+  exact cosine similarity (NumPy, ties in chunk order). Nothing is written to
+  PostgreSQL.
+- **Evaluation:** the step 3 harness and evidence mapping, on 30 development
+  questions at K = 5 and 10, with no filters.
+- **Parity check:** before comparing, the offline recursive collection
+  reproduced the PostgreSQL baseline exactly (30/30 identical top-5
+  rankings and identical aggregates).
+
+| Collection | Chunks | Chars median / P95 / max | Input tokens median / P95 / max | Overlap | Embed s | Boundary s (units) |
+|---|---|---|---|---|---|---|
+| recursive-1000 (baseline) | 667 | 695 / 987 / 1000 | 141 / 254 / 406 | 0 | 73 | - |
+| fixed-1000 | 643 | 743 / 1000 / 1000 | 151 / 262 / 401 | 0 | 69 | - |
+| sliding-1000-150 | 658 | 802 / 1000 / 1000 | 158 / 262 / 419 | 150 chars | 78 | - |
+| semantic-1000-p80 | 943 | 399 / 947 / 1000 | 93 / 242 / 406 | 0 | 84 | 137 (2,754) |
+| semantic-1500-p80 | 898 | 391 / 1113 / 1495 | 92 / 280 / 444 | 0 | 74 | 151 (2,841) |
+
+Not perfectly controlled. Chunk counts, sizes and overlap differ: sliding
+repeats 150 characters, and the semantic collections have about 40% more,
+smaller chunks. Fixed and sliding come from their AFT-009 checkpoints. All
+collections share the same cleaned text, contextual template, normalization
+and model.
+
+| Collection | Complete K=5 | Hard K=5 | Complete K=10 | Hard K=10 | MRR@10 | Context tokens median, K=10 |
+|---|---|---|---|---|---|---|
+| recursive-1000 | 0.700 | 0.286 | 0.833 | 0.857 | 0.817 | 1818 |
+| fixed-1000 | 0.700 | 0.286 | 0.900 | 0.857 | 0.817 | 1942 |
+| sliding-1000-150 | 0.733 | 0.429 | 0.833 | 0.857 | 0.823 | 1908 |
+| semantic-1000-p80 | 0.733 | 0.571 | 0.767 | 0.571 | 0.855 | 1466 |
+| semantic-1500-p80 | 0.767 | 0.429 | 0.800 | 0.571 | 0.826 | 1593 |
+
+Context tokens here are BGE tokens of the full embedding input (context lines
+plus chunk), so they are higher than step 4's chunk-text counts. The report
+has every metric, plus breakdowns by category and difficulty.
+
+**Changes against recursive** (complete versus not):
+
+| Collection | K=5 | K=10 |
+|---|---|---|
+| semantic-1000 | +d016, +d028, **−d001** | +d017, **−d001, −d020, −d027** |
+| semantic-1500 | +d016, +d017, +d028, **−d024** | +d017, **−d020, −d027** |
+| sliding | +d016 | none |
+| fixed | none | +d015, +d017 |
+
+**Findings:**
+- **Helps at K = 5.** Smaller, topic-aligned chunks rank some multi-hop
+  evidence higher: d016 (Guerilla Drill order) and d028 (CL2 vs CL1). MRR
+  also rises (0.850 vs 0.811).
+- **Hurts at K = 10.** Semantic chunks split procedures and related
+  statements across more chunks. More chunks must be retrieved for complete
+  evidence: d001 (the Turn and Lunge procedure) regresses. Same-name
+  distractors also multiply: d027 (Pose) and d020 regress.
+- **Hard-question completeness at K = 10 falls** from 0.857 to 0.571.
+- **No configuration fixes d004** (paraphrase, a lexical mismatch) **or
+  d010** (a cross-reference outside the retrieved set). Chunking does not
+  resolve vocabulary or cross-reference problems.
+- **d025** (navigation-page interference) is unchanged by chunking.
+- **Cost:** boundary encoding adds about 140 s on CPU per configuration.
+  The semantic collections need about 40% more vectors and chunk rows, and
+  the code is more complex. Tiny chunks exist in every collection (minimum
+  4 characters for semantic, 1 for recursive); they were not analysed further.
+- **Fixed-1000 is better at K = 10** (+d015, +d017; completeness 0.900
+  against 0.833). This is a measured difference on two development
+  questions. Whether it generalizes is uncertain: it comes from a single run
+  on 30 questions and has not been confirmed on other questions or
+  documents. Fixed and sliding chunking remain alternatives for future
+  evaluation.
+
+**Decision (2026-12-22):**
+- Retain recursive chunking.
+- Semantic chunking stays experimental and offline only.
+- Fixed-size and sliding-window chunking remain alternatives for future
+  evaluation.
+- No production configuration changes.
+
+**Recommendation (the basis for the decision): retain recursive chunking.** Semantic chunking may be
+explored again later, for example with a larger `min_chars` or by merging
+very small chunks. It is not proposed for adoption: at the accepted K = 10
+it reduces completeness and hard-question completeness, and adds encoding
+cost and complexity. The production chunking, collection and default
+K = 10 candidate are unchanged.
+
+**Limitations:**
+- 30 development questions, single runs, no confidence intervals.
+- Two semantic configurations only; no parameter search.
+- Offline NumPy search latency is not comparable with PostgreSQL latency.
+- Timings are local CPU measurements.
+- `tracemalloc` measures Python allocations only, not the model's native
+  memory.
+- Chunk-level fragmentation of individual evidence spans was not measured
+  directly for the semantic collections.
+- The holdout split had not been evaluated at that point (see the final
+  holdout evaluation below).
+
+### AFT-015 summary: locked configuration and final holdout evaluation
+
+**Architecture.** AFT-015 adds `backend.evaluation`:
+
+| Module | Role |
+|---|---|
+| `golden.py` | Golden dataset schema, validation and source verification. |
+| `splits.py` | Development and holdout loaders, and the split-separation checks. |
+| `mapping.py` | Collection resolution, compatibility checks (identity, provenance chain, text agreement), and evidence-to-chunk mapping. |
+| `metrics.py` | Source-grounded metrics; no chunk ids as ground truth. |
+| `harness.py` | Ranker-agnostic evaluation, classification and reports. |
+| `experiments.py` | Step 4: retrieval depth and filters. |
+| `semantic_chunking.py`, `chunking_pilot.py` | Step 5: the offline chunking pilot. |
+
+None of this changes production retrieval or ingestion.
+
+**Reproducible commands** (from `backend/`, with `PG*` set and
+`HF_HUB_OFFLINE=1`). Reports go to the git-ignored `reports/evaluation/`.
+
+```bash
+uv run --group embeddings python -m backend.evaluation run --top-k 10 --checkpoint-dir ../data/processed
+uv run --group embeddings python -m backend.evaluation run --top-k 10 --depth 20 --checkpoint-dir ../data/processed \
+    --split holdout --final-holdout            # the approved final holdout evaluation only
+uv run --group embeddings python -m backend.evaluation.experiments --baseline <step-3 report>.json
+uv run --group embeddings python -m backend.evaluation.chunking_pilot --baseline <step-3 report>.json
+```
+
+**Dataset provenance.**
+- **Golden dataset v1:** 30 development and 10 holdout questions, frozen
+  2026-12-22. Development `b4f667ec…`, holdout `3a2d0de5…`.
+- **Evidence:** labeled by Claude and source-verified programmatically against
+  the cleaned checkpoint `de72e20e…`.
+- **Review:** relevance reviewed with ChatGPT assistance and approved by
+  `aft-reviewer-01` (see Golden dataset v1).
+- **Separation:** the holdout split was not used for tuning or selection in
+  steps 3–5.
+
+**Historical regression.** With unchanged wording, AFT-010's questions give the
+same top 5 as AFT-010 run r07 (integration-tested). AFT-010's chunk-id labels
+agree with source-anchored completeness on all six comparable questions.
+
+**Decisions (2026-12-22):**
+- **Production default:** recursive chunking (1000 characters) remains the
+  production default.
+- **Selected experimental configuration:** Top-K = 10, unfiltered. The
+  production retrieval default is unchanged.
+- **Filters:**
+  - Global exercise-only filtering is rejected, because it makes glossary and
+    non-exercise evidence unreachable (d026, d029, d025).
+  - Excluding contents and index remains an offline diagnostic only; it is not
+    a supported filter.
+- **Chunking alternatives:**
+  - Semantic chunking remains experimental and offline.
+  - Fixed and sliding chunking remain alternative experimental configurations.
+
+**Locked configuration for the final evaluation.** It was recorded before
+the holdout file was parsed, in
+`reports/evaluation/final-holdout-lock-20261222T145248Z.json`:
+- **Code provenance:**
+  - *Configuration frozen at* commit `ab193bb` (the step 5 commit), recorded
+    in the lock file as `git_commit`.
+  - *Holdout evaluation executed* on 2026-12-22 at 14:53 UTC from the
+    working tree on top of `ab193bb`. The only code difference was the
+    uncommitted step 6 CLI change that added `--split holdout
+    --final-holdout`. At `ab193bb` itself, the CLI could not select the
+    holdout split.
+  - *That CLI change was recorded afterwards* in commit `6bac26f`. The
+    holdout run did not execute from `6bac26f`, which did not exist yet.
+  - *The review corrections C1–C8,* committed after `6bac26f`, add
+    safeguards and report metadata only. They do not change retrieval or
+    metrics, and the holdout was not run again.
+- **Publication:** ATP 7-22.02 (`atp-7-22-02@2020-10-01`, PDF `aed731b7…`).
+- **Collection:** chunk set 47 (667 chunks), recursive 1000 characters
+  (`b233403c…`), contextual checkpoint `d951ebfe…`, chunked checkpoint
+  `7d4f2d4b…`.
+- **Embedding:** normalized contextual input, BGE Small v1.5 at revision
+  `5c38ec7c…`, 384 dimensions, 512 tokens, space `d68cd128…`.
+- **Retrieval:** exact cosine distance, K = 10, D = 20, no filters.
+- **Dataset:** golden dataset v1.
+
+**Results at K = 10.** Each holdout question is 10 percentage points; each
+development question is 3.3.
+
+| Measure | Development (30) | Holdout (10) |
+|---|---|---|
+| Evidence complete | **25/30** (0.833) | **9/10** (0.900) |
+| Hit@10 | 27/30 (0.900) | 10/10 (1.000) |
+| MRR@10 | 0.817 | 1.000 |
+| Precision@10 | 0.147 | 0.130 |
+| Requirement recall | 0.867 | 0.950 |
+| Requirement satisfaction | 0.867 | 0.950 |
+| Essential coverage | 0.867 | 0.950 |
+| Supporting coverage | 0.800 (5 questions) | 1.000 (1 question) |
+| Attribution (retrieved metadata) | 1.000 | 1.000 |
+| Hard questions complete | 6/7 | 2/3 |
+| Easy / medium complete | 8/9 / 11/14 | 3/3 / 4/4 |
+| Latency total, median / P95 | 37.5 / 48.6 ms | 45.5 / 56.1 ms |
+| Database stage, median / P95 | 7.9 / 11.1 ms | 8.2 / 12.6 ms |
+| Context, BGE tokens of chunk text, median / P95 | 1871 / 2696 | 1641 / 2240 |
+| Classes | 25 complete, 3 ranking misses (d015, d017, d025), 1 partial (d010), 1 none in top K (d004) | 9 complete, 1 ranking miss (h004) |
+
+- **Uncertainty.** Ten questions give only a coarse estimate. A 95% Wilson
+  interval for 9/10 completeness is about 0.60–0.98, and for the development
+  25/30 about 0.66–0.93. The development and holdout results are consistent
+  within substantial sampling uncertainty. They do not establish equal
+  performance, show a difference, or support any threshold.
+- **Category and difficulty.** Sub-group results have 1–4 holdout questions
+  each, so the per-group counts are reported but not interpreted.
+- **Holdout miss: h004** (modified V-Up vs standard V-Up). The modified
+  movement ranks first, but the standard V-Up's starting position and count 1
+  first appear at rank 12. This is the same two-passage pattern as the
+  development ranking misses.
+- **Retrieval only.** No generated answer, answer correctness or citation
+  accuracy was evaluated. Attribution checks only that retrieved chunks carry
+  the right document and edition.
+- **Holdout status.** The holdout split was evaluated once, with the locked
+  configuration. Nothing was tuned or selected on it.
+- **Holdout safeguards** (added by review corrections C1–C8). The holdout
+  path checks the following before any scoring:
+  - *Flags:* both `--split holdout` and `--final-holdout` are given.
+  - *Locked configuration:* recursive 1000 characters, `bge-small` at 512
+    tokens, K 10, D 20, no filters. Any other value exits 2 before anything
+    is loaded.
+  - *Embedding space:* it is the locked space `d68cd128…`, checked before any
+    database work.
+  - *Separation:* the two splits are separated (`check_split_separation`),
+    checked before the model loads.
+
+  `--final-holdout` is only an authorization flag: it does **not** enforce a
+  globally one-time evaluation. Keeping the holdout a single final run is a
+  process rule.
+- **Archived report metadata.** The original holdout report
+  (`reports/evaluation/atp-7-22-02-golden-holdout-v1-…-k10-20261222T145330Z`)
+  has two descriptive errors from before correction C1: `"story": "AFT-015
+  step 3"` and the limitation "30 development questions". Its scores,
+  configuration and per-query results are unaffected. The file is preserved
+  unchanged. A metadata-only correction file sits next to it
+  (`….metadata-correction.json`); retrieval was not run again. Reports
+  generated now take their stage and sample size from the dataset.
+
+**Remaining retrieval failures and their likely remedies.** These are
+observations, not proven causes:
+
+| Query | Pattern | Likely remedy |
+|---|---|---|
+| d004 | Paraphrase without the exercise name (rank 23) | Lexical or hybrid retrieval (AFT-016) |
+| d010 | Cross-referenced passage outside the top 100 | Cross-reference expansion |
+| d015, d017, h004 | A second evidence passage below rank 10 | Reranking a deeper candidate set (AFT-017) |
+| d025 | Navigation pages (contents, index) | Content-class exclusion policy |
+
+**Recommendations:**
+- **AFT-016 (hybrid retrieval):** evaluate BM25 or lexical fusion with this
+  harness against the K = 10 baseline, on the development split, focusing on
+  paraphrase and terminology queries (d004, d025, d027).
+- **AFT-017 (reranking):** rerank a deeper candidate set (for example 20–50)
+  down to about 10. The step 4 data shows evidence often sits at ranks 11–20.
+- **Context assembly:** decide separately how many retrieved chunks, and how
+  many tokens, reach the LLM. Keep chunk boundaries and citations, and
+  attribute definitions to the publication (see the attribution rule above).
+- **Deferred:** multi-publication corpora (one document only so far, so
+  attribution and cross-document retrieval are untested) and longer-context
+  embedding models (512-token limit).
+
+**Known limitations:**
+- One publication.
+- 30 development and 10 holdout questions, with an AI-assisted review.
+- Single runs, with local and single-user latency.
+- Embedding-tokenizer context estimates, not LLM tokens.
+- No answer or citation evaluation.
+- The cleaned checkpoint is pinned: re-extraction needs a new dataset version.
+- The heading-nesting and page-69 extraction issues are AFT-029 technical debt.
 
 ## Frontend
 

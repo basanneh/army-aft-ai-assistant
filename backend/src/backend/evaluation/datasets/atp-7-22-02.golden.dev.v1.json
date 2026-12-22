@@ -1,0 +1,1489 @@
+{
+  "schema_version": "aft-015-golden/1",
+  "dataset_id": "atp-7-22-02-golden-dev-v1",
+  "description": "AFT-015 golden dataset v1, development split: 30 questions on ATP 7-22.02 for routine retrieval evaluation and tuning. Relevance was judged from the publication text only (not from retrieval rankings, similarity scores or chunk boundaries). Evidence text and offsets were extracted programmatically from the cleaned checkpoint. Version 1 is frozen: any change to a question or its evidence requires v2. Provenance: evidence labeled by Claude, extracted and source-verified programmatically against the cleaned checkpoint; relevance reviewed with ChatGPT assistance using Claude's evidence summaries and review checklists; approved by reviewer aft-reviewer-01 on 2026-12-22.",
+  "sources": [
+    {
+      "document_id": "atp-7-22-02",
+      "edition_id": "atp-7-22-02@2020-10-01",
+      "publication_number": "ATP 7-22.02",
+      "source_pdf_sha256": "aed731b7649572b1897c9eb3d06aad2521f0508ff1d5d9213cbaf6ee78e77747",
+      "total_pages": 264,
+      "text_basis": {
+        "checkpoint": "cleaned",
+        "schema_version": "2.2",
+        "cleaning_rules_version": "1",
+        "sha256": "de72e20ef8999735c0b252131b3b47bc31f6f1327b054a7bb4fdd712cec66d9e"
+      }
+    }
+  ],
+  "queries": [
+    {
+      "query_id": "atp-d001",
+      "query": "How do I perform the turn and lunge exercise?",
+      "category": "direct-exercise",
+      "difficulty": "easy",
+      "split": "development",
+      "evidence": [
+        {
+          "requirement_id": "r1",
+          "label": "Turn and Lunge starting position, counts 1-4 and repetitions",
+          "relevance": "essential",
+          "alternatives": [
+            {
+              "edition_id": "atp-7-22-02@2020-10-01",
+              "segments": [
+                {
+                  "page_number": 73,
+                  "printed_page": "5-9",
+                  "start": 1813,
+                  "end": 2674,
+                  "text": "- The starting position for the Turn and Lunge is the Straddle Stance position with hands on hips.\n\n- On count 1, turn 90 degrees to the left pivoting on the right foot while stepping with the left. Perform a Forward Lunge facing left reaching to the ground with the right hand between the legs. The left arm moves rearward at the left side of the body. Keep the head in line with the spine.\n\n- On count 2, stand up, rotate to the right to return to the starting position, stepping with the right foot and pivoting on the ball of the left foot.\n\n- On count 3, repeat count 1 to the right, stepping with the right foot, pivoting on the left.\n\n- On count 4, rotate to the left, pivoting on the right foot and stepping with the left to return to the starting position.\n\n- Complete 5–10 repetitions, continuing to pivot on the rear foot and step with the lead foot."
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "review": {
+        "status": "reviewed",
+        "labeled_by": "claude",
+        "reviewed_by": "aft-reviewer-01",
+        "reviewed_on": "2026-12-22"
+      }
+    },
+    {
+      "query_id": "atp-d002",
+      "query": "How is the Bend and Reach performed?",
+      "category": "direct-exercise",
+      "difficulty": "easy",
+      "split": "development",
+      "evidence": [
+        {
+          "requirement_id": "r1",
+          "label": "Bend and Reach starting position and counts 1-4",
+          "relevance": "essential",
+          "alternatives": [
+            {
+              "edition_id": "atp-7-22-02@2020-10-01",
+              "segments": [
+                {
+                  "page_number": 39,
+                  "printed_page": "3-1",
+                  "start": 1331,
+                  "end": 1920,
+                  "text": "- The starting position for the Bend and Reach is the Straddle Stance position with the arms overhead, elbows fully extended, palms facing inward, fingers and thumbs extended and joined.\n\n- On count 1, move from the starting position into a partial squat with the heels remaining on the ground. Round the spine to allow the arms to reach as far as possible between the legs. The neck flexes to tuck the chin and head and to allow the Soldier to look to the rear.\n\n- On count 2, return to the starting position.\n\n- On count 3, repeat count 1.\n\n- On count 4, return to the starting position."
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "review": {
+        "status": "reviewed",
+        "labeled_by": "claude",
+        "reviewed_by": "aft-reviewer-01",
+        "reviewed_on": "2026-12-22"
+      }
+    },
+    {
+      "query_id": "atp-d003",
+      "query": "How do I do the mountain climber in Conditioning Drill 1?",
+      "category": "direct-exercise",
+      "difficulty": "easy",
+      "split": "development",
+      "evidence": [
+        {
+          "requirement_id": "r1",
+          "label": "Mountain Climber starting position and counts 1-4",
+          "relevance": "essential",
+          "alternatives": [
+            {
+              "edition_id": "atp-7-22-02@2020-10-01",
+              "segments": [
+                {
+                  "page_number": 67,
+                  "printed_page": "5-3",
+                  "start": 327,
+                  "end": 821,
+                  "text": "- The starting position for the Mountain Climber is the Front Leaning Rest with the left foot below the chest and the left knee between the arms.\n\n- On count 1, shift body weight to the hands while changing the position of the feet. Keep the back straight and keep the hips from moving up and down throughout the exercise.\n\n- On count 2, reverse the movement performed in count 1 to return to the starting position.\n\n- On count 3, repeat count 1.\n\n- On count 4, return to the starting position."
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "requirement_id": "r2",
+          "label": "this is the standard exercise of Conditioning Drill 1",
+          "relevance": "essential",
+          "alternatives": [
+            {
+              "edition_id": "atp-7-22-02@2020-10-01",
+              "segments": [
+                {
+                  "page_number": 67,
+                  "printed_page": "5-3",
+                  "start": 58,
+                  "end": 130,
+                  "text": "5-5. The Mountain Climber is the third exercise in Conditioning Drill 1."
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "review": {
+        "status": "reviewed",
+        "labeled_by": "claude",
+        "reviewed_by": "aft-reviewer-01",
+        "reviewed_on": "2026-12-22"
+      }
+    },
+    {
+      "query_id": "atp-d004",
+      "query": "Which Conditioning Drill 2 exercise has me lying face down and lifting one arm and the opposite leg, and how do I do it?",
+      "category": "direct-exercise",
+      "difficulty": "hard",
+      "split": "development",
+      "evidence": [
+        {
+          "requirement_id": "r1",
+          "label": "the exercise is the Swimmer (fourth exercise of CD2)",
+          "relevance": "essential",
+          "alternatives": [
+            {
+              "edition_id": "atp-7-22-02@2020-10-01",
+              "segments": [
+                {
+                  "page_number": 76,
+                  "printed_page": "5-12",
+                  "start": 21,
+                  "end": 86,
+                  "text": "5-22. The Swimmer is the fourth exercise in Conditioning Drill 2."
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "requirement_id": "r2",
+          "label": "Swimmer starting position, counts 1-4 and repetitions",
+          "relevance": "essential",
+          "alternatives": [
+            {
+              "edition_id": "atp-7-22-02@2020-10-01",
+              "segments": [
+                {
+                  "page_number": 76,
+                  "printed_page": "5-12",
+                  "start": 396,
+                  "end": 982,
+                  "text": "- The starting position for the Swimmer is the Prone position with the arms extended overhead, palms down and on the ground. Toes are pointed to the rear.\n\n- On count 1, raise the left arm and right leg off the ground while lifting the head up and arching the back slightly. Gaze should be “down-range” or parallel to the ground at this point.\n\n- On count 2, reverse the movement performed in count 1 to return to the starting position.\n\n- On count 3, repeat count 1, this time with the opposite arm and leg.\n\n- On count 4, return to the starting position.\n\n- Complete 5–10 repetitions."
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "review": {
+        "status": "reviewed",
+        "labeled_by": "claude",
+        "reviewed_by": "aft-reviewer-01",
+        "reviewed_on": "2026-12-22"
+      }
+    },
+    {
+      "query_id": "atp-d005",
+      "query": "How do two Soldiers perform the Soldier Carry?",
+      "category": "direct-exercise",
+      "difficulty": "medium",
+      "split": "development",
+      "evidence": [
+        {
+          "requirement_id": "r1",
+          "label": "roles of Soldier A and B and the carry procedure",
+          "relevance": "essential",
+          "alternatives": [
+            {
+              "edition_id": "atp-7-22-02@2020-10-01",
+              "segments": [
+                {
+                  "page_number": 97,
+                  "printed_page": "6-9",
+                  "start": 1039,
+                  "end": 2487,
+                  "text": "Soldier A is the Soldier performing the carry. Soldier B is the Soldier being carried. Figure 6-9 on page 6-10 breaks down the exercise as Soldiers conduct it in a formation:\n\n- In the starting position, Soldier B is in the Prone position with arms overhead. Soldier A is in the Straddle Stance position at the feet of Soldier B.\n\n- From the starting position, Soldier A steps over Soldier B, squats, reaching under the armpits and in front of the top of the chest of Soldier B. Soldier A clasps his or her hands together.\n\n- Soldier A stands, leaning or stepping backwards to lift Soldier B backwards until Soldier B’s legs are locked straight. Soldier A steps forward to continue to lift Soldier B up onto his or her feet.\n\n- Soldier A separates Soldier B’s legs with his or her feet.\n\n- Soldier A lifts one of Soldier B’s arms overhead and steps under that arm toward the front of Soldier B and turns to face him or her from the side.\n\n- Soldier A places one leg between and under Soldier B’s legs and squats deeply, allowing Soldier B to drape over his or her back.\n\n- Soldier A grasps the back of the far leg of Soldier B and stands up, lifting Soldier B off the ground.\n\n- Soldier A, using the hand of the arm that is between Soldier B’s legs, grasps Soldier B’s forearm and carries Soldier B at quick time to the 25-meter line.\n\n- After Soldier A places Soldier B’s feet back on the ground, the Soldiers switch roles and return to the start."
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "review": {
+        "status": "reviewed",
+        "labeled_by": "claude",
+        "reviewed_by": "aft-reviewer-01",
+        "reviewed_on": "2026-12-22"
+      }
+    },
+    {
+      "query_id": "atp-d006",
+      "query": "How do I perform the Alternate Twist Jump, and how many repetitions should I build up to?",
+      "category": "direct-exercise",
+      "difficulty": "medium",
+      "split": "development",
+      "evidence": [
+        {
+          "requirement_id": "r1",
+          "label": "Alternate Twist Jump procedure and repetitions (continues on the next page)",
+          "relevance": "essential",
+          "alternatives": [
+            {
+              "edition_id": "atp-7-22-02@2020-10-01",
+              "segments": [
+                {
+                  "page_number": 107,
+                  "printed_page": "7-9",
+                  "start": 1159,
+                  "end": 1699,
+                  "text": "- The starting position is the Straddle Stance position with arms relaxed at the side.\n\n- From the starting position, jump and twist the hips and legs to the left, landing in a staggered stance with the left foot forward.\n\n- Pause before jumping and twisting back to the right to return to the starting position.\n\n- From the starting position, jump and twist the hips and legs to the right, landing in a staggered stance with the right foot forward.\n\n- Pause before jumping and twisting again to the left to return to the starting position."
+                },
+                {
+                  "page_number": 108,
+                  "printed_page": "7-10",
+                  "start": 0,
+                  "end": 164,
+                  "text": "- Keep the shoulders and head facing forward throughout the movement.\n\n- Progress to completing 5–10 repetitions before running a short distance or for 3–5 seconds."
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "review": {
+        "status": "reviewed",
+        "labeled_by": "claude",
+        "reviewed_by": "aft-reviewer-01",
+        "reviewed_on": "2026-12-22"
+      }
+    },
+    {
+      "query_id": "atp-d007",
+      "query": "In standard Conditioning Drill 1, how do I do the opening exercise that builds explosive strength to jump off the ground?",
+      "category": "direct-exercise",
+      "difficulty": "medium",
+      "split": "development",
+      "evidence": [
+        {
+          "requirement_id": "r1",
+          "label": "the first exercise of standard CD1 is the Power Jump, which develops explosive strength",
+          "relevance": "essential",
+          "alternatives": [
+            {
+              "edition_id": "atp-7-22-02@2020-10-01",
+              "segments": [
+                {
+                  "page_number": 65,
+                  "printed_page": "5-1",
+                  "start": 892,
+                  "end": 1114,
+                  "text": "5-3. The Power Jump is the first exercise in Conditioning Drill 1. This exercise reinforces correct jumping and landing skill, requires good balance and coordination, and develops explosive strength to move off the ground."
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "requirement_id": "r2",
+          "label": "Power Jump starting position and counts 1-4",
+          "relevance": "essential",
+          "alternatives": [
+            {
+              "edition_id": "atp-7-22-02@2020-10-01",
+              "segments": [
+                {
+                  "page_number": 65,
+                  "printed_page": "5-1",
+                  "start": 1204,
+                  "end": 1772,
+                  "text": "- The starting position for the Power Jump is the Straddle Stance position with hands on hips.\n\n- On count 1, squat with the heels flat while rounding spine forward and reaching to the ground. Place palms on the ground. Gaze remains forward.\n\n- On count 2, jump forcefully from the ground, swinging the arms up and overhead to unweight the body and increase the height of the jump. Palms face inward.\n\n- On count 3, return to the count 1 position after landing softly with feet directed forward and shoulder-width apart.\n\n- On count 4, return to the starting position."
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "review": {
+        "status": "reviewed",
+        "labeled_by": "claude",
+        "reviewed_by": "aft-reviewer-01",
+        "reviewed_on": "2026-12-22"
+      }
+    },
+    {
+      "query_id": "atp-d008",
+      "query": "How do I safely fall and roll back up to my feet in the Guerilla Drill?",
+      "category": "direct-exercise",
+      "difficulty": "medium",
+      "split": "development",
+      "evidence": [
+        {
+          "requirement_id": "r1",
+          "label": "the Shoulder Roll: purpose and procedure",
+          "relevance": "essential",
+          "alternatives": [
+            {
+              "edition_id": "atp-7-22-02@2020-10-01",
+              "segments": [
+                {
+                  "page_number": 96,
+                  "printed_page": "6-8",
+                  "start": 910,
+                  "end": 2011,
+                  "text": "6-15. The Shoulder Roll is the first exercise in Guerilla Drill. This exercise develops the Soldier’s ability to safely fall and roll up to a standing position. Figure 6-7 breaks down the exercise as Soldiers would conduct it in a formation:\n\n- The starting position for the Shoulder Roll is the Straddle Stance position.\n\n- From the starting position, step forward with the left foot, squat down, and make a wheel with the arms by placing the left hand on the ground with the fingers facing to the rear. Point the lead elbow in the direction of the desired travel.\n\n- The right hand is also on the ground with the fingers facing forward. Tuck the chin to avoid injury to the neck.\n\n- Push off with the right leg and roll over the left shoulder along the left side of the body. Do not roll onto the neck. The push must generate enough momentum to bring the Soldier up the knees.\n\n- Continue to the feet by pushing off with the rear leg to stand up.\n\n- To roll to the opposite side, step forward, and switch hand and leg positions.\n\n- Continue alternating shoulder rolls until across the 25-meter line."
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "review": {
+        "status": "reviewed",
+        "labeled_by": "claude",
+        "reviewed_by": "aft-reviewer-01",
+        "reviewed_on": "2026-12-22"
+      }
+    },
+    {
+      "query_id": "atp-d009",
+      "query": "What changes are made to the High Jumper in its modified version?",
+      "category": "modified-exercise",
+      "difficulty": "easy",
+      "split": "development",
+      "evidence": [
+        {
+          "requirement_id": "r1",
+          "label": "what the High Jumper modification changes",
+          "relevance": "essential",
+          "alternatives": [
+            {
+              "edition_id": "atp-7-22-02@2020-10-01",
+              "segments": [
+                {
+                  "page_number": 50,
+                  "printed_page": "3-12",
+                  "start": 36,
+                  "end": 293,
+                  "text": "3-17. The High Jumper may be modified by decreasing the range of motion of one or both arms, the height of the jumps, and the cadence. Figure 3-16 gives one example of the modified movement Soldiers conduct by changing the standard moderate cadence to slow:"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "review": {
+        "status": "reviewed",
+        "labeled_by": "claude",
+        "reviewed_by": "aft-reviewer-01",
+        "reviewed_on": "2026-12-22"
+      }
+    },
+    {
+      "query_id": "atp-d010",
+      "query": "How do I do the standing version of the modified Prone Row?",
+      "category": "modified-exercise",
+      "difficulty": "medium",
+      "split": "development",
+      "evidence": [
+        {
+          "requirement_id": "r1",
+          "label": "standing modified Prone Row procedure (continues on the next page)",
+          "relevance": "essential",
+          "alternatives": [
+            {
+              "edition_id": "atp-7-22-02@2020-10-01",
+              "segments": [
+                {
+                  "page_number": 54,
+                  "printed_page": "3-16",
+                  "start": 1254,
+                  "end": 1577,
+                  "text": "- The starting position is the same as the Bend and Reach, arms overhead, palms forward, fingers and thumbs extended and joined.\n\n- On count 1, raise the chin, head and chest slightly while moving the arms down to the sides of the trunk while flexing the elbows. Make the hands into fists as they move toward the shoulders."
+                },
+                {
+                  "page_number": 55,
+                  "printed_page": "3-17",
+                  "start": 0,
+                  "end": 125,
+                  "text": "- On count 2, return to the starting position.\n\n- On count 3, repeat count 1.\n\n- On count 4, return to the starting position."
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "requirement_id": "r2",
+          "label": "the standing alternative is one of the Prone Row modifications",
+          "relevance": "supporting",
+          "alternatives": [
+            {
+              "edition_id": "atp-7-22-02@2020-10-01",
+              "segments": [
+                {
+                  "page_number": 54,
+                  "printed_page": "3-16",
+                  "start": 912,
+                  "end": 1252,
+                  "text": "3-22. The Prone Row may be modified by decreasing the range of motion of the arms, moving only one arm to standard (see figure 3-22), or by performing the arm movements while remaining standing using the starting position for the Bend and Reach (see figure 3-23). Soldiers conduct the standing version of the modification at a slow cadence:"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "requirement_id": "r3",
+          "label": "the Bend and Reach starting position the standing version refers to",
+          "relevance": "essential",
+          "alternatives": [
+            {
+              "edition_id": "atp-7-22-02@2020-10-01",
+              "segments": [
+                {
+                  "page_number": 39,
+                  "printed_page": "3-1",
+                  "start": 1331,
+                  "end": 1517,
+                  "text": "- The starting position for the Bend and Reach is the Straddle Stance position with the arms overhead, elbows fully extended, palms facing inward, fingers and thumbs extended and joined."
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "review": {
+        "status": "reviewed",
+        "labeled_by": "claude",
+        "reviewed_by": "aft-reviewer-01",
+        "reviewed_on": "2026-12-22"
+      }
+    },
+    {
+      "query_id": "atp-d011",
+      "query": "Who should use the modified version of Conditioning Drill 1?",
+      "category": "modified-exercise",
+      "difficulty": "medium",
+      "split": "development",
+      "evidence": [
+        {
+          "requirement_id": "r1",
+          "label": "CD1 MOD is for Soldiers with limited range of motion or in rehabilitation",
+          "relevance": "essential",
+          "alternatives": [
+            {
+              "edition_id": "atp-7-22-02@2020-10-01",
+              "segments": [
+                {
+                  "page_number": 69,
+                  "printed_page": "5-5",
+                  "start": 338,
+                  "end": 727,
+                  "text": "5-8. Conditioning Drill 1 (Modified) (known as CD1 MOD) consists of five exercises designed to improve muscular strength and endurance, balance and coordination for Soldiers with limited range of motion. The modified Conditioning Drill 1 is ideal for those Soldiers undergoing rehabilitation from injury by limiting muscle strain and flexion of the arms, shoulders, legs, and core muscles."
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "review": {
+        "status": "reviewed",
+        "labeled_by": "claude",
+        "reviewed_by": "aft-reviewer-01",
+        "reviewed_on": "2026-12-22"
+      }
+    },
+    {
+      "query_id": "atp-d012",
+      "query": "How does the modified Recovery Drill differ from the standard one, and how is its last stretch performed?",
+      "category": "modified-exercise",
+      "difficulty": "hard",
+      "split": "development",
+      "evidence": [
+        {
+          "requirement_id": "r1",
+          "label": "RD MOD: same exercises, restricted range of motion",
+          "relevance": "essential",
+          "alternatives": [
+            {
+              "edition_id": "atp-7-22-02@2020-10-01",
+              "segments": [
+                {
+                  "page_number": 228,
+                  "printed_page": "16-6",
+                  "start": 923,
+                  "end": 1109,
+                  "text": "16-11. The Recovery Drill (Modified) (known as RD MOD) includes the same exercises as those described in the Recovery Drill but with restricted range of motion to accommodate for injury."
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "requirement_id": "r2",
+          "label": "the last RD MOD exercise is the modified Hamstring Stretch, and its procedure",
+          "relevance": "essential",
+          "alternatives": [
+            {
+              "edition_id": "atp-7-22-02@2020-10-01",
+              "segments": [
+                {
+                  "page_number": 235,
+                  "printed_page": "16-13",
+                  "start": 42,
+                  "end": 872,
+                  "text": "16-20. The modified Hamstring Stretch is the final exercise in Recovery Drill (Modified). This stretch increases flexibility of the knee and hip. Figure 16-17 shows one modified movement as Soldiers conduct it in a formation:\n\n- The starting position for the modified Hamstring Stretch is the Sitting position, arms at the sides and palms on the floor.\n\n- On the command, “READY, _STRETCH_ ,” reach forward with both hands until a stretch is felt in the back of the thigh. Keep the knees straight without locking them. Hold this stretch position for 20–30 seconds.\n\n- On the command, “STARTING POSITION, _MOVE_ ,” return to the starting position.\n\n- On the command, “READY, _STRETCH_ ,” repeat the first stretch position, reaching slightly further.\n\n- On the command, “STARTING POSITION, _MOVE_ ,” return to the starting position."
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "review": {
+        "status": "reviewed",
+        "labeled_by": "claude",
+        "reviewed_by": "aft-reviewer-01",
+        "reviewed_on": "2026-12-22"
+      }
+    },
+    {
+      "query_id": "atp-d013",
+      "query": "What is the first exercise in Conditioning Drill 2?",
+      "category": "exercise-order",
+      "difficulty": "easy",
+      "split": "development",
+      "evidence": [
+        {
+          "requirement_id": "r1",
+          "label": "the Turn and Lunge is the first CD2 exercise (stated twice)",
+          "relevance": "essential",
+          "alternatives": [
+            {
+              "edition_id": "atp-7-22-02@2020-10-01",
+              "segments": [
+                {
+                  "page_number": 73,
+                  "printed_page": "5-9",
+                  "start": 1360,
+                  "end": 1496,
+                  "text": "The Conditioning Drill 2 consists of the following exercises: Turn and Lunge, Supine Bicycle, Half Jack, Swimmer, and 8-Count T Push-Up."
+                }
+              ]
+            },
+            {
+              "edition_id": "atp-7-22-02@2020-10-01",
+              "segments": [
+                {
+                  "page_number": 73,
+                  "printed_page": "5-9",
+                  "start": 1526,
+                  "end": 1597,
+                  "text": "5-19. The Turn and Lunge is the first exercise in Conditioning Drill 2."
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "review": {
+        "status": "reviewed",
+        "labeled_by": "claude",
+        "reviewed_by": "aft-reviewer-01",
+        "reviewed_on": "2026-12-22"
+      }
+    },
+    {
+      "query_id": "atp-d014",
+      "query": "How do I perform the second exercise in the Guerilla Drill?",
+      "category": "exercise-order",
+      "difficulty": "medium",
+      "split": "development",
+      "evidence": [
+        {
+          "requirement_id": "r1",
+          "label": "the Lunge Walk is the second GD exercise, and its procedure",
+          "relevance": "essential",
+          "alternatives": [
+            {
+              "edition_id": "atp-7-22-02@2020-10-01",
+              "segments": [
+                {
+                  "page_number": 97,
+                  "printed_page": "6-9",
+                  "start": 24,
+                  "end": 793,
+                  "text": "6-16. The Lunge Walk is the second exercise in the Guerilla Drill. This exercise develops the leg power needed to move under control in a crouch. This strength improves other movements to and from the ground. Figure 6-8 breaks down the exercise as Soldiers conduct it in a formation:\n\n- From the starting position, the Position of Attention, step forward with the left foot, stepping as in a Lunge and swinging the opposite arm until the upper arm is parallel to the ground.\n\n- Lightly touch the knee of the rear leg to the ground with each step.\n\n- Step forward and under the body with the right leg, avoiding raising the trunk. Avoid swinging the leg out to the side to clear the ground.\n\n- Continue alternating leg and arm movements until crossing the 25-meter line."
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "review": {
+        "status": "reviewed",
+        "labeled_by": "claude",
+        "reviewed_by": "aft-reviewer-01",
+        "reviewed_on": "2026-12-22"
+      }
+    },
+    {
+      "query_id": "atp-d015",
+      "query": "Which exercise comes right after the Pull-Up in Climbing Drill 1?",
+      "category": "exercise-order",
+      "difficulty": "medium",
+      "split": "development",
+      "evidence": [
+        {
+          "requirement_id": "r1",
+          "label": "the Pull-Up is the third exercise",
+          "relevance": "essential",
+          "alternatives": [
+            {
+              "edition_id": "atp-7-22-02@2020-10-01",
+              "segments": [
+                {
+                  "page_number": 91,
+                  "printed_page": "6-3",
+                  "start": 54,
+                  "end": 120,
+                  "text": "6-5. The Pull-Up is the third exercise in Climbing Drills 1 and 2."
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "requirement_id": "r2",
+          "label": "the Leg Tuck is the fourth exercise",
+          "relevance": "essential",
+          "alternatives": [
+            {
+              "edition_id": "atp-7-22-02@2020-10-01",
+              "segments": [
+                {
+                  "page_number": 92,
+                  "printed_page": "6-4",
+                  "start": 53,
+                  "end": 121,
+                  "text": "6-6. The Leg Tuck is the fourth exercise in Climbing Drills 1 and 2."
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "review": {
+        "status": "reviewed",
+        "labeled_by": "claude",
+        "reviewed_by": "aft-reviewer-01",
+        "reviewed_on": "2026-12-22"
+      }
+    },
+    {
+      "query_id": "atp-d016",
+      "query": "Do the Guerilla Drill exercises have to be done in a set order, and what is that order?",
+      "category": "exercise-order",
+      "difficulty": "hard",
+      "split": "development",
+      "evidence": [
+        {
+          "requirement_id": "r1",
+          "label": "the three GD exercises are always performed in order",
+          "relevance": "essential",
+          "alternatives": [
+            {
+              "edition_id": "atp-7-22-02@2020-10-01",
+              "segments": [
+                {
+                  "page_number": 96,
+                  "printed_page": "6-8",
+                  "start": 617,
+                  "end": 758,
+                  "text": "The three exercises in the Guerilla Drill are always performed in order, at quick time, and with careful attention to precise movement skill."
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "requirement_id": "r2",
+          "label": "first: Shoulder Roll",
+          "relevance": "essential",
+          "alternatives": [
+            {
+              "edition_id": "atp-7-22-02@2020-10-01",
+              "segments": [
+                {
+                  "page_number": 96,
+                  "printed_page": "6-8",
+                  "start": 910,
+                  "end": 974,
+                  "text": "6-15. The Shoulder Roll is the first exercise in Guerilla Drill."
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "requirement_id": "r3",
+          "label": "second: Lunge Walk",
+          "relevance": "essential",
+          "alternatives": [
+            {
+              "edition_id": "atp-7-22-02@2020-10-01",
+              "segments": [
+                {
+                  "page_number": 97,
+                  "printed_page": "6-9",
+                  "start": 24,
+                  "end": 90,
+                  "text": "6-16. The Lunge Walk is the second exercise in the Guerilla Drill."
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "requirement_id": "r4",
+          "label": "third: Soldier Carry",
+          "relevance": "essential",
+          "alternatives": [
+            {
+              "edition_id": "atp-7-22-02@2020-10-01",
+              "segments": [
+                {
+                  "page_number": 97,
+                  "printed_page": "6-9",
+                  "start": 854,
+                  "end": 922,
+                  "text": "6-17. The Soldier Carry is the third exercise in the Guerilla Drill."
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "review": {
+        "status": "reviewed",
+        "labeled_by": "claude",
+        "reviewed_by": "aft-reviewer-01",
+        "reviewed_on": "2026-12-22"
+      }
+    },
+    {
+      "query_id": "atp-d017",
+      "query": "How many exercises are in the Preparation Drill?",
+      "category": "drill-group",
+      "difficulty": "easy",
+      "split": "development",
+      "evidence": [
+        {
+          "requirement_id": "r1",
+          "label": "the PD is composed of 10 exercises (with the list)",
+          "relevance": "essential",
+          "alternatives": [
+            {
+              "edition_id": "atp-7-22-02@2020-10-01",
+              "segments": [
+                {
+                  "page_number": 39,
+                  "printed_page": "3-1",
+                  "start": 296,
+                  "end": 478,
+                  "text": "The Preparation Drill is composed of 10 exercises: Bend and Reach, Rear Lunge, High Jumper, Rower, Squat Bender, Windmill, Forward Lunge, Prone Row, Bent-Leg Body Twist, and Push-Up."
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "review": {
+        "status": "reviewed",
+        "labeled_by": "claude",
+        "reviewed_by": "aft-reviewer-01",
+        "reviewed_on": "2026-12-22"
+      }
+    },
+    {
+      "query_id": "atp-d018",
+      "query": "Which drill includes the turn and lunge?",
+      "category": "drill-group",
+      "difficulty": "easy",
+      "split": "development",
+      "evidence": [
+        {
+          "requirement_id": "r1",
+          "label": "the Turn and Lunge belongs to Conditioning Drill 2 (stated twice)",
+          "relevance": "essential",
+          "alternatives": [
+            {
+              "edition_id": "atp-7-22-02@2020-10-01",
+              "segments": [
+                {
+                  "page_number": 73,
+                  "printed_page": "5-9",
+                  "start": 1360,
+                  "end": 1496,
+                  "text": "The Conditioning Drill 2 consists of the following exercises: Turn and Lunge, Supine Bicycle, Half Jack, Swimmer, and 8-Count T Push-Up."
+                }
+              ]
+            },
+            {
+              "edition_id": "atp-7-22-02@2020-10-01",
+              "segments": [
+                {
+                  "page_number": 73,
+                  "printed_page": "5-9",
+                  "start": 1526,
+                  "end": 1597,
+                  "text": "5-19. The Turn and Lunge is the first exercise in Conditioning Drill 2."
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "review": {
+        "status": "reviewed",
+        "labeled_by": "claude",
+        "reviewed_by": "aft-reviewer-01",
+        "reviewed_on": "2026-12-22"
+      }
+    },
+    {
+      "query_id": "atp-d019",
+      "query": "What kinds of movements and positions does the Recovery Drill include?",
+      "category": "drill-group",
+      "difficulty": "medium",
+      "split": "development",
+      "evidence": [
+        {
+          "requirement_id": "r1",
+          "label": "the movements and positions the Recovery Drill includes",
+          "relevance": "essential",
+          "alternatives": [
+            {
+              "edition_id": "atp-7-22-02@2020-10-01",
+              "segments": [
+                {
+                  "page_number": 223,
+                  "printed_page": "16-1",
+                  "start": 77,
+                  "end": 352,
+                  "text": "16-1. The Recovery Drill (known as RD) includes a wide variety of range of movements that require structural strength, stability, flexibility, and mobility. Positions include Sitting, Standing, Prone, and Supine positions supported by one or both upper and lower extremities."
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "review": {
+        "status": "reviewed",
+        "labeled_by": "claude",
+        "reviewed_by": "aft-reviewer-01",
+        "reviewed_on": "2026-12-22"
+      }
+    },
+    {
+      "query_id": "atp-d020",
+      "query": "Name an exercise that appears in both the Hip Stability Drill and the Recovery Drill.",
+      "category": "drill-group",
+      "difficulty": "hard",
+      "split": "development",
+      "evidence": [
+        {
+          "requirement_id": "r1",
+          "label": "the Single Leg Over is a Hip Stability Drill exercise",
+          "relevance": "essential",
+          "alternatives": [
+            {
+              "edition_id": "atp-7-22-02@2020-10-01",
+              "segments": [
+                {
+                  "page_number": 57,
+                  "printed_page": "4-1",
+                  "start": 242,
+                  "end": 382,
+                  "text": "The Hip Stability Drill exercises are the Lateral Leg Raise, Medial Leg Raise, Bent-Leg Lateral Raise, Single-Leg Tuck, and Single Leg Over."
+                }
+              ]
+            },
+            {
+              "edition_id": "atp-7-22-02@2020-10-01",
+              "segments": [
+                {
+                  "page_number": 60,
+                  "printed_page": "4-4",
+                  "start": 67,
+                  "end": 158,
+                  "text": "4-7. The Single Leg Over is the fifth exercise in the Hip Stability Drill (see figure 4-5)."
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "requirement_id": "r2",
+          "label": "the Single-Leg Over is a Recovery Drill exercise",
+          "relevance": "essential",
+          "alternatives": [
+            {
+              "edition_id": "atp-7-22-02@2020-10-01",
+              "segments": [
+                {
+                  "page_number": 226,
+                  "printed_page": "16-4",
+                  "start": 29,
+                  "end": 95,
+                  "text": "16-7. The Single-Leg Over is the fifth exercise in Recovery Drill."
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "review": {
+        "status": "reviewed",
+        "labeled_by": "claude",
+        "reviewed_by": "aft-reviewer-01",
+        "reviewed_on": "2026-12-22"
+      }
+    },
+    {
+      "query_id": "atp-d021",
+      "query": "What is the starting position for the standard High Jumper?",
+      "category": "instructional-detail",
+      "difficulty": "easy",
+      "split": "development",
+      "evidence": [
+        {
+          "requirement_id": "r1",
+          "label": "High Jumper starting position",
+          "relevance": "essential",
+          "alternatives": [
+            {
+              "edition_id": "atp-7-22-02@2020-10-01",
+              "segments": [
+                {
+                  "page_number": 41,
+                  "printed_page": "3-3",
+                  "start": 311,
+                  "end": 447,
+                  "text": "- The starting position for the High Jumper is the Forward Leaning Stance, palms facing inwards, fingers and thumbs extended and joined."
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "requirement_id": "r2",
+          "label": "how to assume the Forward Leaning Stance",
+          "relevance": "supporting",
+          "alternatives": [
+            {
+              "edition_id": "atp-7-22-02@2020-10-01",
+              "segments": [
+                {
+                  "page_number": 35,
+                  "printed_page": "2-3",
+                  "start": 308,
+                  "end": 658,
+                  "text": "2-6. The Forward Leaning Stance is the preparatory position for the High Jumper exercise. Assume the Forward Leaning Stance by standing with the feet straight ahead and aligned beneath the shoulders. Bend forward 45 degrees at the waist with the knees bent to 45 degrees. Keep the back straight, maintaining a straight line from the head to the hips."
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "review": {
+        "status": "reviewed",
+        "labeled_by": "claude",
+        "reviewed_by": "aft-reviewer-01",
+        "reviewed_on": "2026-12-22"
+      }
+    },
+    {
+      "query_id": "atp-d022",
+      "query": "How many times should the 8-count foot strike be repeated?",
+      "category": "instructional-detail",
+      "difficulty": "medium",
+      "split": "development",
+      "evidence": [
+        {
+          "requirement_id": "r1",
+          "label": "repeat 5-10 times before running a short distance",
+          "relevance": "essential",
+          "alternatives": [
+            {
+              "edition_id": "atp-7-22-02@2020-10-01",
+              "segments": [
+                {
+                  "page_number": 101,
+                  "printed_page": "7-3",
+                  "start": 892,
+                  "end": 973,
+                  "text": "- Repeat this movement 5–10 times before running a short distance or 3–5 seconds."
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "review": {
+        "status": "reviewed",
+        "labeled_by": "claude",
+        "reviewed_by": "aft-reviewer-01",
+        "reviewed_on": "2026-12-22"
+      }
+    },
+    {
+      "query_id": "atp-d023",
+      "query": "When are Soldiers ready to move on to Conditioning Drill 3?",
+      "category": "instructional-detail",
+      "difficulty": "medium",
+      "split": "development",
+      "evidence": [
+        {
+          "requirement_id": "r1",
+          "label": "progression criteria for CD3",
+          "relevance": "essential",
+          "alternatives": [
+            {
+              "edition_id": "atp-7-22-02@2020-10-01",
+              "segments": [
+                {
+                  "page_number": 77,
+                  "printed_page": "5-13",
+                  "start": 279,
+                  "end": 424,
+                  "text": "Soldiers progress to Conditioning Drill 3 after mastering the movements and being able to tolerate 10 repetitions of Conditioning Drills 1 and 2."
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "requirement_id": "r2",
+          "label": "why CD3 is harder",
+          "relevance": "supporting",
+          "alternatives": [
+            {
+              "edition_id": "atp-7-22-02@2020-10-01",
+              "segments": [
+                {
+                  "page_number": 77,
+                  "printed_page": "5-13",
+                  "start": 80,
+                  "end": 278,
+                  "text": "5-24. Conditioning Drill 3 is an advanced plyometric drill. Repeated jumping, landing, and changing body positions place greater demands on the lower extremities than in Conditioning Drills 1 and 2."
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "review": {
+        "status": "reviewed",
+        "labeled_by": "claude",
+        "reviewed_by": "aft-reviewer-01",
+        "reviewed_on": "2026-12-22"
+      }
+    },
+    {
+      "query_id": "atp-d024",
+      "query": "When and how should spotters assist during the Climbing Drills? Give one exercise-specific example.",
+      "category": "instructional-detail",
+      "difficulty": "hard",
+      "split": "development",
+      "evidence": [
+        {
+          "requirement_id": "r1",
+          "label": "when spotters assist and how much (general rule)",
+          "relevance": "essential",
+          "alternatives": [
+            {
+              "edition_id": "atp-7-22-02@2020-10-01",
+              "segments": [
+                {
+                  "page_number": 89,
+                  "printed_page": "6-1",
+                  "start": 307,
+                  "end": 832,
+                  "text": "These drills also involve spotters whose skill and strength will play an important role in the safety and success of the Soldier in training, testing, and combat situations. Spotters assist when exercisers cannot perform 5 repetitions of all exercises unassisted. Spotters provide the least amount of assistance possible to ensure that the exercise is completed safely and through the greatest range of motion. Too much assistance from a spotter may lead to an inadequate improvement in performance by the exercising Soldier."
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "requirement_id": "r2",
+          "label": "one exercise-specific spotter procedure (any one exercise)",
+          "relevance": "essential",
+          "alternatives": [
+            {
+              "edition_id": "atp-7-22-02@2020-10-01",
+              "segments": [
+                {
+                  "page_number": 89,
+                  "printed_page": "6-1",
+                  "start": 1757,
+                  "end": 2282,
+                  "text": "- If the Soldier states “No spotter needed,” the two spotters are not required. Otherwise, the spotters assume the Straddle Stance position with staggered legs in front and behind the exerciser.\n\n- The front spotter places palms toward the exerciser at chest height to support the exerciser if his or her grip fails.\n\n- The rear spotter places palms toward the exerciser at chest height to support the exerciser if his or her grip fails. The rear spotter assists in guiding the exerciser to the foot pegs on the climbing bar."
+                }
+              ]
+            },
+            {
+              "edition_id": "atp-7-22-02@2020-10-01",
+              "segments": [
+                {
+                  "page_number": 91,
+                  "printed_page": "6-3",
+                  "start": 400,
+                  "end": 892,
+                  "text": "- If the Soldier states, “No spotter needed,” the two spotters are not required. Otherwise, the spotters assume the Straddle Stance position with staggered legs in the front and back of the exerciser.\n\n- The front spotter places palms toward the exerciser at chest height to support the exerciser if his or her grip fails.\n\n- The rear spotter holds the exerciser’s feet against his or her thighs or abdomen to support the movement up. Once the Soldier is up, the rear spotter stops assisting."
+                }
+              ]
+            },
+            {
+              "edition_id": "atp-7-22-02@2020-10-01",
+              "segments": [
+                {
+                  "page_number": 92,
+                  "printed_page": "6-4",
+                  "start": 490,
+                  "end": 889,
+                  "text": "- If the Soldier states, “No spotter needed,” the two spotters are not required. Otherwise, the spotters assume Straddle Stance positions on either side of the exerciser.\n\n- Each spotter prepares to assist by positioning one hand behind and off the back of the knee and the low back. He or she will be prepared at all times to assist in the movement and catch the exerciser if his or her grip fails."
+                }
+              ]
+            },
+            {
+              "edition_id": "atp-7-22-02@2020-10-01",
+              "segments": [
+                {
+                  "page_number": 95,
+                  "printed_page": "6-7",
+                  "start": 408,
+                  "end": 900,
+                  "text": "- If the Soldier states, “No spotter needed,” the two spotters are not required. Otherwise, the spotters assume the Straddle Stance position with staggered legs in the front and back of the exerciser.\n\n- The front spotter places palms toward the exerciser at chest height to support the exerciser if his or her grip fails.\n\n- The rear spotter holds the exerciser’s feet against his or her thighs or abdomen to support the movement up. Once the Soldier is up, the rear spotter stops assisting."
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "requirement_id": "r3",
+          "label": "spotters must be ready earlier in Climbing Drill 2",
+          "relevance": "supporting",
+          "alternatives": [
+            {
+              "edition_id": "atp-7-22-02@2020-10-01",
+              "segments": [
+                {
+                  "page_number": 94,
+                  "printed_page": "6-6",
+                  "start": 613,
+                  "end": 741,
+                  "text": "Due to the heavier load placed on the exercising Soldiers, spotters need to be ready to assist much earlier in Climbing Drill 2."
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "review": {
+        "status": "reviewed",
+        "labeled_by": "claude",
+        "reviewed_by": "aft-reviewer-01",
+        "reviewed_on": "2026-12-22"
+      }
+    },
+    {
+      "query_id": "atp-d025",
+      "query": "How does ATP 7-22.02 define a supinated grip?",
+      "category": "terminology",
+      "difficulty": "medium",
+      "split": "development",
+      "evidence": [
+        {
+          "requirement_id": "r1",
+          "label": "supinated grip = underhand grip, palms facing away from the body",
+          "relevance": "essential",
+          "alternatives": [
+            {
+              "edition_id": "atp-7-22-02@2020-10-01",
+              "segments": [
+                {
+                  "page_number": 37,
+                  "printed_page": "2-5",
+                  "start": 1024,
+                  "end": 1185,
+                  "text": "2-16. With the underhand or supinated grip, Soldiers turn their forearms and hands out so that their palms face away from the body when initially gripping a bar."
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "review": {
+        "status": "reviewed",
+        "labeled_by": "claude",
+        "reviewed_by": "aft-reviewer-01",
+        "reviewed_on": "2026-12-22"
+      }
+    },
+    {
+      "query_id": "atp-d026",
+      "query": "How does the publication define agility?",
+      "category": "terminology",
+      "difficulty": "easy",
+      "split": "development",
+      "evidence": [
+        {
+          "requirement_id": "r1",
+          "label": "glossary entry: the term and its definition",
+          "relevance": "essential",
+          "alternatives": [
+            {
+              "edition_id": "atp-7-22-02@2020-10-01",
+              "segments": [
+                {
+                  "page_number": 252,
+                  "printed_page": "Glossary-2",
+                  "start": 253,
+                  "end": 399,
+                  "text": "###### **agility**\n\nThe ability to bend, rotate and twist in the frontal, transverse and sagittal planes and use that ability to change direction."
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "review": {
+        "status": "reviewed",
+        "labeled_by": "claude",
+        "reviewed_by": "aft-reviewer-01",
+        "reviewed_on": "2026-12-22"
+      }
+    },
+    {
+      "query_id": "atp-d027",
+      "query": "What is the Pose position in running?",
+      "category": "terminology",
+      "difficulty": "hard",
+      "split": "development",
+      "evidence": [
+        {
+          "requirement_id": "r1",
+          "label": "Pose position = Runner's position (Straddle Stance, right leg under the hip)",
+          "relevance": "essential",
+          "alternatives": [
+            {
+              "edition_id": "atp-7-22-02@2020-10-01",
+              "segments": [
+                {
+                  "page_number": 110,
+                  "printed_page": "7-12",
+                  "start": 466,
+                  "end": 675,
+                  "text": "7-19. Running Drill 3 is one method to improve the Soldier’s ability to move quickly into the Straddle Stance position with the right leg pulled up beneath the right hip—the Runner’s position or Pose position."
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "requirement_id": "r2",
+          "label": "why the position matters",
+          "relevance": "supporting",
+          "alternatives": [
+            {
+              "edition_id": "atp-7-22-02@2020-10-01",
+              "segments": [
+                {
+                  "page_number": 110,
+                  "printed_page": "7-12",
+                  "start": 676,
+                  "end": 871,
+                  "text": "Every runner on every stride goes through this position before he or she takes the next step. The Runner’s position precedes the transition to a fall that is necessary to initiate forward motion."
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "review": {
+        "status": "reviewed",
+        "labeled_by": "claude",
+        "reviewed_by": "aft-reviewer-01",
+        "reviewed_on": "2026-12-22"
+      }
+    },
+    {
+      "query_id": "atp-d028",
+      "query": "How do Climbing Drills 1 and 2 differ in intensity, equipment carried, and their first exercise?",
+      "category": "comparison",
+      "difficulty": "hard",
+      "split": "development",
+      "evidence": [
+        {
+          "requirement_id": "r1",
+          "label": "CL2 is higher intensity, under a fighting load",
+          "relevance": "essential",
+          "alternatives": [
+            {
+              "edition_id": "atp-7-22-02@2020-10-01",
+              "segments": [
+                {
+                  "page_number": 94,
+                  "printed_page": "6-6",
+                  "start": 82,
+                  "end": 612,
+                  "text": "6-8. Climbing Drill 2 is a higher intensity drill than Climbing Drill 1. Soldiers conduct Climbing Drill 2 in the Sustaining Phase to prepare Soldiers for critical tasks under a fighting load such as climbing, traversing a rope, and pulling the body up on a ledge or through a window. Soldiers increase resistance by performing Climbing Drill 2 wearing the Army combat uniform (known as ACU), load bearing equipment or load bearing vest, improved outer tactical vest, and advanced combat helmet, and carrying an individual weapon."
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "requirement_id": "r2",
+          "label": "only the first exercise differs (Flexed-Arm Hang)",
+          "relevance": "essential",
+          "alternatives": [
+            {
+              "edition_id": "atp-7-22-02@2020-10-01",
+              "segments": [
+                {
+                  "page_number": 94,
+                  "printed_page": "6-6",
+                  "start": 816,
+                  "end": 936,
+                  "text": "Except for the first exercise, Flexed-Arm Hang, the five exercises of Climbing Drill 2 are the same as Climbing Drill 1."
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "requirement_id": "r3",
+          "label": "CL1 starts with the Straight-Arm Pull",
+          "relevance": "essential",
+          "alternatives": [
+            {
+              "edition_id": "atp-7-22-02@2020-10-01",
+              "segments": [
+                {
+                  "page_number": 89,
+                  "printed_page": "6-1",
+                  "start": 1350,
+                  "end": 1419,
+                  "text": "6-3. The Straight-Arm Pull is the first exercise in Climbing Drill 1."
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "review": {
+        "status": "reviewed",
+        "labeled_by": "claude",
+        "reviewed_by": "aft-reviewer-01",
+        "reviewed_on": "2026-12-22"
+      }
+    },
+    {
+      "query_id": "atp-d029",
+      "query": "How is the Single-Leg Press different from the regular Leg Press?",
+      "category": "comparison",
+      "difficulty": "medium",
+      "split": "development",
+      "evidence": [
+        {
+          "requirement_id": "r1",
+          "label": "one leg at a time, reduced range and resistance for the injured leg",
+          "relevance": "essential",
+          "alternatives": [
+            {
+              "edition_id": "atp-7-22-02@2020-10-01",
+              "segments": [
+                {
+                  "page_number": 208,
+                  "printed_page": "15-2",
+                  "start": 412,
+                  "end": 921,
+                  "text": "15-5. The Single-Leg Press is performed much like the leg press, only one leg at a time (see figure 15-2). The range of motion and resistance is decreased for the injured leg. As a Soldier’s condition improves, the range of motion and resistance may gradually increase until the exercise is performed to standard. However, do not increase both of these factors at the same time. The Single-Leg Press is used to maintain a heavy resistance on the good leg, to reduce the resistance on the injured leg, or both."
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "review": {
+        "status": "reviewed",
+        "labeled_by": "claude",
+        "reviewed_by": "aft-reviewer-01",
+        "reviewed_on": "2026-12-22"
+      }
+    },
+    {
+      "query_id": "atp-d030",
+      "query": "How do the purposes of Running Drill 1 and Running Drill 2 differ?",
+      "category": "comparison",
+      "difficulty": "medium",
+      "split": "development",
+      "evidence": [
+        {
+          "requirement_id": "r1",
+          "label": "RUD1: perception of foot strike, reduce impact, running skill",
+          "relevance": "essential",
+          "alternatives": [
+            {
+              "edition_id": "atp-7-22-02@2020-10-01",
+              "segments": [
+                {
+                  "page_number": 99,
+                  "printed_page": "7-1",
+                  "start": 241,
+                  "end": 478,
+                  "text": "The exercises in Running Drill 1 are one way to improve perception of the way the bodyweight interacts with the ground. Understanding and practicing these drills may help reduce the impact on the Soldier’s body and develop running skill."
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "requirement_id": "r2",
+          "label": "RUD2: strength of the muscles needed to run",
+          "relevance": "essential",
+          "alternatives": [
+            {
+              "edition_id": "atp-7-22-02@2020-10-01",
+              "segments": [
+                {
+                  "page_number": 104,
+                  "printed_page": "7-6",
+                  "start": 44,
+                  "end": 158,
+                  "text": "7-8. Running Drill 2 is one way to improve the strength of the muscles needed to prepare the body properly to run."
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "review": {
+        "status": "reviewed",
+        "labeled_by": "claude",
+        "reviewed_by": "aft-reviewer-01",
+        "reviewed_on": "2026-12-22"
+      }
+    }
+  ]
+}

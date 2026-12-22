@@ -37,10 +37,11 @@ import dataclasses
 import hashlib
 import json
 import logging
+import re
 import statistics
 import time
 import unicodedata
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -340,13 +341,47 @@ class _SectionInput:
 
 
 def chunk_document(
-    segmented: SegmentedDocument, source: ChunkingSource, config: ChunkingConfig
+    segmented: SegmentedDocument,
+    source: ChunkingSource,
+    config: ChunkingConfig,
+    *,
+    ranges: Callable[[ChunkedSection, str], Iterable[tuple[int, int]]] | None = None,
+    identifier: str | None = None,
 ) -> ChunkedDocument:
     """Chunk every section of a segmented document with one configuration.
 
+    ``ranges`` and ``identifier`` are for experiments only (AFT-015 semantic
+    chunking pilot): ``ranges(section, markdown)`` replaces the strategy's
+    ranges within each section, and ``identifier`` replaces the configuration
+    id in chunk ids. Both default to the configured strategy, so production
+    chunking is unchanged. With custom ranges:
+
+    - the ranges must be non-empty and tile each section exactly (no text is
+      omitted or repeated), or ``ValueError`` is raised;
+    - ``identifier`` is required, must be 32 lowercase hex characters and must
+      differ from the configuration's id, so experimental chunk ids never
+      collide with production ones;
+    - the result still records ``config`` as its configuration, so it cannot
+      pass ``verify_chunked_against_source`` or be reloaded from disk (both
+      re-chunk with the stored configuration and require identical output):
+      experimental output never masquerades as a production checkpoint.
+
     Raises:
         ChunkingLimitError: A resource limit was exceeded (nothing is returned).
+        ValueError: Invalid experimental ranges or identifier.
     """
+    if ranges is not None:
+        if (
+            identifier is None
+            or not re.fullmatch(r"[0-9a-f]{32}", identifier)
+            or identifier == config_id(config.to_dict())
+        ):
+            raise ValueError(
+                "custom ranges need a 32-hex identifier that differs from the "
+                "configuration id"
+            )
+    elif identifier is not None:
+        raise ValueError("an identifier override is only allowed with custom ranges")
     pages = tuple(
         ChunkedPage(page.page_number, page.printed_page, page.chapter, page.region)
         for page in segmented.pages
@@ -375,7 +410,15 @@ def chunk_document(
         )
         for section in segmented.sections
     ]
-    return _chunk(segmented.document, pages, inputs, source, config)
+    return _chunk(
+        segmented.document,
+        pages,
+        inputs,
+        source,
+        config,
+        ranges=ranges,
+        identifier=identifier,
+    )
 
 
 def _chunk(
@@ -384,15 +427,18 @@ def _chunk(
     inputs: Sequence[_SectionInput],
     source: ChunkingSource,
     config: ChunkingConfig,
+    *,
+    ranges: Callable[[ChunkedSection, str], Iterable[tuple[int, int]]] | None = None,
+    identifier: str | None = None,
 ) -> ChunkedDocument:
-    ranges = _all_ranges(inputs, config)
-    identifier = config_id(config.to_dict())
+    all_ranges = _all_ranges(inputs, config, ranges)
+    identifier = identifier or config_id(config.to_dict())
     sections: list[ChunkedSection] = []
     chunks: list[Chunk] = []
     warnings: list[ChunkingWarning] = []
     counts = dict.fromkeys(CHUNKING_WARNING_CODES, 0)
     span_total = 0
-    for item, section_ranges in zip(inputs, ranges, strict=True):
+    for item, section_ranges in zip(inputs, all_ranges, strict=True):
         section = dataclasses.replace(item.section, chunk_count=len(section_ranges))
         sections.append(section)
         offsets = [span.offset for span in section.source_spans]
@@ -446,7 +492,9 @@ def _chunk(
 
 
 def _all_ranges(
-    inputs: Sequence[_SectionInput], config: ChunkingConfig
+    inputs: Sequence[_SectionInput],
+    config: ChunkingConfig,
+    ranges: Callable[[ChunkedSection, str], Iterable[tuple[int, int]]] | None = None,
 ) -> list[tuple[tuple[int, int], ...]]:
     """Phase 1: every range, with limits enforced before any text is copied."""
     result: list[tuple[tuple[int, int], ...]] = []
@@ -457,7 +505,12 @@ def _all_ranges(
             result.append(())
             continue
         section_ranges: list[tuple[int, int]] = []
-        for start, end in chunk_ranges(item.text, config):
+        produced = (
+            chunk_ranges(item.text, config)
+            if ranges is None
+            else ranges(item.section, item.text)
+        )
+        for start, end in produced:
             count += 1
             generated += end - start
             if count > MAX_CHUNKS:
@@ -467,8 +520,23 @@ def _all_ranges(
                     f"more than {MAX_GENERATED_CHARS:,} generated characters"
                 )
             section_ranges.append((start, end))
+        if ranges is not None and not _tiles(section_ranges, len(item.text)):
+            raise ValueError(
+                f"section {item.section.section_id}: experimental ranges must be "
+                "non-empty and tile the section exactly"
+            )
         result.append(tuple(section_ranges))
     return result
+
+
+def _tiles(ranges: Sequence[tuple[int, int]], length: int) -> bool:
+    """Non-empty ranges covering ``[0, length)`` exactly, in order."""
+    position = 0
+    for start, end in ranges:
+        if start != position or end <= start:
+            return False
+        position = end
+    return position == length
 
 
 def _split_codes(text: str, ranges: Sequence[tuple[int, int]]) -> list[tuple[int, str]]:

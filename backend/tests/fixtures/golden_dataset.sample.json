@@ -1,0 +1,249 @@
+{
+  "schema_version": "aft-015-golden/1",
+  "dataset_id": "atp-7-22-02-golden-sample",
+  "description": "Representative sample records for tests and documentation (AFT-015 step 1), not the evaluation dataset. Evidence text is copied verbatim from the cleaned checkpoint of ATP 7-22.02 (approved for public release; distribution is unlimited). Every record is a draft pending manual review: source verification proves where the text is, not that it is relevant. The holdout record is a test fixture, not genuine unseen holdout data.",
+  "sources": [
+    {
+      "document_id": "atp-7-22-02",
+      "edition_id": "atp-7-22-02@2020-10-01",
+      "publication_number": "ATP 7-22.02",
+      "source_pdf_sha256": "aed731b7649572b1897c9eb3d06aad2521f0508ff1d5d9213cbaf6ee78e77747",
+      "total_pages": 264,
+      "text_basis": {
+        "checkpoint": "cleaned",
+        "schema_version": "2.2",
+        "cleaning_rules_version": "1",
+        "sha256": "de72e20ef8999735c0b252131b3b47bc31f6f1327b054a7bb4fdd712cec66d9e"
+      }
+    }
+  ],
+  "queries": [
+    {
+      "query_id": "atp-0001",
+      "query": "How do I perform the turn and lunge exercise?",
+      "category": "direct-exercise",
+      "difficulty": "easy",
+      "split": "development",
+      "evidence": [
+        {
+          "requirement_id": "r1",
+          "label": "starting position, counts 1-4 and repetitions",
+          "relevance": "essential",
+          "alternatives": [
+            {
+              "edition_id": "atp-7-22-02@2020-10-01",
+              "segments": [
+                {
+                  "page_number": 73,
+                  "printed_page": "5-9",
+                  "start": 1813,
+                  "end": 2674,
+                  "text": "- The starting position for the Turn and Lunge is the Straddle Stance position with hands on hips.\n\n- On count 1, turn 90 degrees to the left pivoting on the right foot while stepping with the left. Perform a Forward Lunge facing left reaching to the ground with the right hand between the legs. The left arm moves rearward at the left side of the body. Keep the head in line with the spine.\n\n- On count 2, stand up, rotate to the right to return to the starting position, stepping with the right foot and pivoting on the ball of the left foot.\n\n- On count 3, repeat count 1 to the right, stepping with the right foot, pivoting on the left.\n\n- On count 4, rotate to the left, pivoting on the right foot and stepping with the left to return to the starting position.\n\n- Complete 5–10 repetitions, continuing to pivot on the rear foot and step with the lead foot."
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "review": {
+        "status": "draft",
+        "labeled_by": "claude",
+        "reviewed_by": null,
+        "reviewed_on": null
+      }
+    },
+    {
+      "query_id": "atp-0002",
+      "query": "What is the first exercise in Conditioning Drill 2?",
+      "category": "exercise-order",
+      "difficulty": "easy",
+      "split": "development",
+      "evidence": [
+        {
+          "requirement_id": "r1",
+          "label": "Turn and Lunge is the first CD2 exercise (stated twice)",
+          "relevance": "essential",
+          "alternatives": [
+            {
+              "edition_id": "atp-7-22-02@2020-10-01",
+              "segments": [
+                {
+                  "page_number": 73,
+                  "printed_page": "5-9",
+                  "start": 1226,
+                  "end": 1496,
+                  "text": "5-18. Conditioning Drill 2 (known as CD2) consists of five exercises designed to develop and improve strength, agility, and mobility. The Conditioning Drill 2 consists of the following exercises: Turn and Lunge, Supine Bicycle, Half Jack, Swimmer, and 8-Count T Push-Up."
+                }
+              ]
+            },
+            {
+              "edition_id": "atp-7-22-02@2020-10-01",
+              "segments": [
+                {
+                  "page_number": 73,
+                  "printed_page": "5-9",
+                  "start": 1526,
+                  "end": 1597,
+                  "text": "5-19. The Turn and Lunge is the first exercise in Conditioning Drill 2."
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "review": {
+        "status": "draft",
+        "labeled_by": "claude",
+        "reviewed_by": null,
+        "reviewed_on": null
+      }
+    },
+    {
+      "query_id": "atp-0003",
+      "query": "How does the modified rower differ from the standard rower?",
+      "category": "comparison",
+      "difficulty": "hard",
+      "split": "development",
+      "evidence": [
+        {
+          "requirement_id": "r1",
+          "label": "how the Rower is modified and the modified starting position",
+          "relevance": "essential",
+          "alternatives": [
+            {
+              "edition_id": "atp-7-22-02@2020-10-01",
+              "segments": [
+                {
+                  "page_number": 51,
+                  "printed_page": "3-13",
+                  "start": 30,
+                  "end": 483,
+                  "text": "3-18. The Rower may be modified by decreasing the use of one or both arms, decreasing the use of one or both legs, or by decreasing the range of trunk flexion, and by keeping the head on the ground. Figure 3-17 on page 3-14 gives one example of the modified movement Soldiers conduct at a slow cadence:\n\n- The starting position for the modified Rower is the Supine position with arms crossed over the chest, knees flexed, and head resting on the ground."
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "requirement_id": "r2",
+          "label": "standard Rower starting position and counts",
+          "relevance": "essential",
+          "alternatives": [
+            {
+              "edition_id": "atp-7-22-02@2020-10-01",
+              "segments": [
+                {
+                  "page_number": 42,
+                  "printed_page": "3-4",
+                  "start": 369,
+                  "end": 1131,
+                  "text": "- The starting position for the Rower is the Supine position with arms overhead, feet together and pointing up. The head is 1–2 inches off the ground to work muscles in the front of the neck. Arms are overhead with hands at shoulder width, palms facing inward with fingers and thumbs extended and joined.\n\n- On count 1, sit up while bending at the hip and knees and swinging arms forward until they are parallel to the ground. At the end of this count, the feet are flat on the ground with knees positioned between the arms. The arms are parallel to the ground.\n\n- On count 2, reverse the movement performed in count 1 to return to the starting position.\n\n- On count 3, repeat count 1.\n\n- On count 4, return to the starting position.\n\n- Perform 5–10 repetitions."
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "requirement_id": "r3",
+          "label": "purpose of the Rower in the Preparation Drill",
+          "relevance": "supporting",
+          "alternatives": [
+            {
+              "edition_id": "atp-7-22-02@2020-10-01",
+              "segments": [
+                {
+                  "page_number": 42,
+                  "printed_page": "3-4",
+                  "start": 19,
+                  "end": 312,
+                  "text": "3-6. The Rower (see figure 3-5 and figure 3-6) is the fourth exercise in the Preparation Drill. This exercise improves abdominal strength and total body coordination. It prepares the Soldier to move from the Supine to Sitting positions and exercises in Conditioning Drills and Climbing Drills."
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "review": {
+        "status": "draft",
+        "labeled_by": "claude",
+        "reviewed_by": null,
+        "reviewed_on": null
+      }
+    },
+    {
+      "query_id": "atp-0004",
+      "query": "What does the push-up in the Preparation Drill prepare Soldiers for?",
+      "category": "instructional-detail",
+      "difficulty": "medium",
+      "split": "development",
+      "evidence": [
+        {
+          "requirement_id": "r1",
+          "label": "purpose of the Push-Up (sentence continues on the next page)",
+          "relevance": "essential",
+          "alternatives": [
+            {
+              "edition_id": "atp-7-22-02@2020-10-01",
+              "segments": [
+                {
+                  "page_number": 46,
+                  "printed_page": "3-8",
+                  "start": 1986,
+                  "end": 2205,
+                  "text": "3-13. The Push-Up is the final exercise in the Preparation Drill (see figure 3-13). This exercise strengthens the muscles of the chest, shoulders, arms, and trunk. When conducted to standard, it is a safe way to prepare"
+                },
+                {
+                  "page_number": 47,
+                  "printed_page": "3-9",
+                  "start": 0,
+                  "end": 82,
+                  "text": "for more vigorous pushing motions required in training, testing, and combat tasks."
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "review": {
+        "status": "draft",
+        "labeled_by": "claude",
+        "reviewed_by": null,
+        "reviewed_on": null
+      }
+    },
+    {
+      "query_id": "atp-0005",
+      "query": "What is the starting position for the push-up?",
+      "category": "instructional-detail",
+      "difficulty": "easy",
+      "split": "holdout",
+      "evidence": [
+        {
+          "requirement_id": "r1",
+          "label": "Push-Up starting position (Front Leaning Rest)",
+          "relevance": "essential",
+          "alternatives": [
+            {
+              "edition_id": "atp-7-22-02@2020-10-01",
+              "segments": [
+                {
+                  "page_number": 47,
+                  "printed_page": "3-9",
+                  "start": 137,
+                  "end": 354,
+                  "text": "- The starting position for the Push-Up is the Front Leaning Rest. Hands are directly beneath the shoulders with fingers spread. Feet are together. The body forms a straight line from the top of the head to the heels."
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "review": {
+        "status": "draft",
+        "labeled_by": "claude",
+        "reviewed_by": null,
+        "reviewed_on": null
+      }
+    }
+  ]
+}
