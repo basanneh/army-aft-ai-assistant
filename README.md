@@ -15,7 +15,9 @@ Markdown cleaning, section segmentation and section-aware chunking (the first
 stages of document ingestion), an embedding service (AFT-011) and a local
 PostgreSQL 17 + pgvector development database (AFT-012), persistent,
 incremental vector ingestion (AFT-013) and exact semantic retrieval with
-citation metadata (AFT-014). Answer generation is not implemented yet.
+citation metadata (AFT-014), and a validated golden dataset schema for
+retrieval evaluation (AFT-015, step 1). Answer generation is not implemented
+yet.
 It also has an initialized React
 frontend that shows a landing page. Other application features are not yet
 implemented.
@@ -71,6 +73,7 @@ implemented.
 │   │   ├── ingestion/      # Document ingestion (extraction, enrichment, cleaning, segmentation, chunking, chunk context)
 │   │   ├── vector_store/   # Schema migrations and vector ingestion (AFT-013)
 │   │   ├── retrieval/      # Semantic retrieval over stored vectors (AFT-014)
+│   │   ├── evaluation/     # Retrieval evaluation: golden dataset schema (AFT-015)
 │   │   └── database.py     # PostgreSQL connectivity check (AFT-012)
 │   ├── tests/              # Pytest suite (synthetic PDF fixtures in conftest.py)
 │   ├── pyproject.toml      # Dependencies and tool configuration (Ruff, Pytest, Coverage)
@@ -3192,6 +3195,154 @@ test ("numerical NOT verified"); a present file with another SHA-256 fails it.
   cursor with an explicit row factory inside `check_schema`, then let
   retrieval call it. Not changed in AFT-014 (an AFT-013 module); scheduled as
   technical debt for **AFT-029**.
+
+## Golden Dataset (AFT-015)
+
+`backend.evaluation.golden` defines the **golden dataset**: the questions and
+manually judged evidence that retrieval will be evaluated against. This is
+step 1 of AFT-015: the schema, its validation and source verification. Metrics,
+the evaluation harness and hybrid retrieval are later steps.
+
+### Ground truth is source text, not chunks
+
+AFT-010's query set labels evidence by **chunk id** (for example
+`b62b19cb…:chapter-5/…/1-turn-and-lunge@0-1000`), once per chunking strategy.
+Every new chunking strategy needs new labels, and nothing ties a label to the
+publication.
+
+The golden dataset labels evidence as **character ranges in the cleaned page
+Markdown**: `[start, end)` in Unicode code points on a physical PDF page, in
+the cleaned checkpoint (schema 2.2) identified by its file's SHA-256. This is
+the coordinate system of `ChunkSpan` and of `aft.chunks.source_spans`. Any
+chunking of the same cleaned text can therefore be judged against the same
+labels. AFT-010's turn-and-lunge question needed two evidence groups times
+three strategies (six chunk ids); here it is one source span.
+
+The recorded identity chain is: the PDF SHA-256, then the cleaned checkpoint
+SHA-256 (`text_basis.sha256`), its schema version (2.2) and its cleaning-rules
+version (1), then the offsets on a page.
+
+### Record format
+
+```json
+{
+  "query_id": "atp-0003",
+  "query": "How does the modified rower differ from the standard rower?",
+  "category": "comparison", "difficulty": "hard", "split": "development",
+  "evidence": [
+    {"requirement_id": "r1", "label": "how the Rower is modified …", "relevance": "essential",
+     "alternatives": [{"edition_id": "atp-7-22-02@2020-10-01",
+                       "segments": [{"page_number": 51, "printed_page": "3-13",
+                                     "start": 30, "end": 483, "text": "3-18. The Rower may be modified …"}]}]},
+    {"requirement_id": "r2", "label": "standard Rower starting position and counts", "relevance": "essential", "alternatives": ["…"]},
+    {"requirement_id": "r3", "label": "purpose of the Rower", "relevance": "supporting", "alternatives": ["…"]}
+  ],
+  "review": {"status": "draft", "labeled_by": "claude", "reviewed_by": null, "reviewed_on": null}
+}
+```
+
+The dataset also has `schema_version` (`aft-015-golden/1`), `dataset_id`,
+`description` and `sources`. Each source carries `document_id`, `edition_id`,
+`publication_number`, `source_pdf_sha256`, `total_pages` and `text_basis`.
+
+| Field | Meaning |
+|---|---|
+| `evidence` | Requirements. **Complete evidence means every `essential` requirement is satisfied**; `supporting` requirements are optional context. At least one requirement must be essential. A question with several essential requirements is a multi-evidence question. |
+| `alternatives` | Any **one** span satisfies the requirement, for a fact stated in more than one place (for example, the first exercise of CD2 appears in the drill list and in the exercise's own paragraph). |
+| `segments` | One span is one or more page-local pieces on **consecutive** pages. A span that crosses a page break ends the first page and starts the next at 0. |
+| `text` | The exact source text at `[start, end)`. Its length must equal `end − start`, which also catches editors that change line endings. |
+| `relevance` | A human judgment: `essential` (needed to answer) or `supporting`. No similarity score or chunk id is allowed: unknown keys are rejected. |
+| `category` | `direct-exercise`, `modified-exercise`, `exercise-order`, `drill-group`, `instructional-detail` (as in AFT-010), `terminology`, `comparison`. |
+| `difficulty` | `easy`: wording close to the source heading, one requirement. `medium`: paraphrased, or a detail inside a section. `hard`: several requirements or sections, or a vocabulary mismatch. |
+| `split` | `development` (for tuning) or `holdout` (for the final check only). |
+| `review` | `draft`: no reviewer and no date. `reviewed`: `reviewed_by` (different from `labeled_by`) and `reviewed_on` (a real calendar date). Use handles, not personal data. |
+
+### Validation
+
+`load_golden_dataset(path)` returns the dataset and the SHA-256 of its file.
+`validate_golden_dataset(data)` does the same for parsed JSON. Both raise
+`GoldenDatasetError` (a `SchemaValidationError`) with every problem found, in
+a deterministic order:
+
+1. **Parse:** at most 8 MiB, UTF-8, and duplicate JSON keys rejected (reusing
+   the checkpoint parser).
+2. **Structure:** strict Pydantic models, as for the checkpoints: no type
+   coercion (`"73"` is not 73, `true` is not 1), unknown keys rejected, and
+   size bounds. Query text must have no control characters.
+3. **Consistency:**
+   - query ids are unique;
+   - normalized query text (case-folded, whitespace collapsed) is unique;
+   - requirement ids are unique within a query, and no span is repeated
+     within a query;
+   - every span's edition is a declared source, and an edition id starts with
+     its `document_id@`;
+   - pages lie within the source's page count, and offsets are consistent;
+   - the review rules hold.
+
+### Source verification
+
+`verify_against_cleaned_files(dataset, [cleaned_path, …])` checks every
+segment against the cleaned checkpoint of **its own span's edition**:
+
+- The checkpoint's file SHA-256, schema version, cleaning-rules version,
+  `document_id`, page count and PDF SHA-256 must equal the source's declared
+  values.
+- Every edition used by a span needs a checkpoint, and a checkpoint for an
+  undeclared edition is an error.
+- `page_markdown[start:end]` must equal `text` exactly, and `printed_page`,
+  if given, must equal the page's label.
+
+If a checkpoint's identity does not match, its segments are not compared:
+offsets into an unidentified text mean nothing.
+
+**Source verification proves where the text is, not that it is relevant.**
+Relevance is the human judgment recorded in `review`. All sample records are
+drafts until someone reviews them manually.
+
+### Sample and tests
+
+`backend/tests/fixtures/golden_dataset.sample.json` holds five representative
+records: a single span, two alternatives, a comparison with two essential
+requirements and one supporting requirement, a span crossing pages 46–47, and
+a `holdout` record. Their text was copied programmatically from the cleaned
+checkpoint of ATP 7-22.02, which is approved for public release. The sample is
+for tests and documentation only. Its holdout record is a test fixture, **not
+genuine unseen holdout data**.
+
+`tests/test_golden_dataset.py` covers the sample, about 30 malformed variants,
+duplicate keys, oversize files, surrogates, determinism, untrusted text kept
+out of errors, and verification with in-memory pages. Verification against the
+real cleaned checkpoint is **skipped** when
+`data/processed/atp-7-22-02.cleaned.json` is missing (it is gitignored), and
+**fails** if the file differs.
+
+### Security
+
+Query and evidence text are untrusted document content. They are validated
+and compared, never executed or logged, and error messages carry only
+locations, ids and hashes. The excerpts in the repository are verbatim
+publication text. This replaces AFT-010's "no source text stored" convention,
+because exact text is what makes the evidence verifiable.
+
+### Limitations
+
+- **Overlap is not coverage.** A retrieved chunk that overlaps a golden span
+  does not necessarily cover it. Later evaluation must measure the **union**
+  of retrieved intervals against each span, merging overlapping chunks so
+  shared text is counted once. Not implemented in this step.
+- **Duplicate detection is exact only.** Normalized duplicates are rejected,
+  but paraphrased duplicates are not, so semantic leakage between
+  `development` and `holdout` must be prevented by review.
+- **Offsets are tied to one cleaned checkpoint.** A cleaning-rule change or
+  re-extraction gives a new SHA-256, and verification fails until the spans are
+  re-anchored. The verbatim text makes re-anchoring possible later; there is no
+  tool for it yet.
+- Evidence must be text in the cleaned Markdown: figure-only content and
+  removed page furniture cannot be referenced.
+- Every question needs at least one essential requirement, so unanswerable
+  (negative) questions are not supported in version 1.
+- Category, difficulty and relevance are subjective human labels, and the
+  sample records are single-annotator drafts.
 
 ## Frontend
 
