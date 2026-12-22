@@ -3709,6 +3709,138 @@ causes:
 - Latency is local and single-user.
 - The holdout split has not been evaluated.
 
+#### Retrieval configuration experiments (AFT-015 step 4)
+
+`backend.evaluation.experiments` compares retrieval depths and content-class
+filtering on the **development** split, using the step 3 harness.
+Everything else stays fixed:
+- the ATP 7-22.02 collection (recursive 1000 characters, 667 vectors);
+- BGE Small contextual embeddings (space `d68cd128…`);
+- exact cosine search, with diagnostic depth 20;
+- the relevance labels.
+
+Nothing is re-embedded and the collection is only read.
+
+```bash
+HF_HUB_OFFLINE=1 uv run --group embeddings python -m backend.evaluation.experiments \
+    --baseline ../reports/evaluation/<step-3 report>.json      # optional reproduction check
+```
+
+It writes `reports/evaluation/experiments-<dataset>-<config>-<time>.{json,md}`
+(git-ignored).
+
+**Method:**
+- **Unfiltered, K ∈ {1, 3, 5, 10, 20}.**
+  - *Quality:* one real top-100 exact search per query, sliced to each K.
+    Exact search is deterministic, so the top K of a deeper search is the
+    top-K search.
+  - *Latency:* separate real top-K requests for each K (one per query, after
+    2 warm-ups), never from slices.
+  - *Reproduction:* the Top-5 slice reproduces the step 3 baseline exactly
+    (rankings and aggregates).
+- **Exercise only, K ∈ {5, 10}.** The retriever's existing inclusion filter
+  (`content_class = exercise`). Real searches for quality and latency.
+- **Excluding contents and index, K ∈ {5, 10}: an offline diagnostic.**
+  - *Why offline:* the retriever has no exclusion filter, and none was added
+    for this experiment.
+  - *How:* the cached top-100 ranking is filtered after retrieval and
+    re-ranked.
+  - *Validity:* the diagnostic is valid only where at least 20 chunks survive
+    in the top 100, which held for every query.
+  - *Latency:* not measured.
+- **Filter reachability.** A requirement is *unreachable* under a filter when
+  the allowed-class chunks cannot fully cover any of its alternatives. Such a
+  query is a filter-induced failure, not missing evidence.
+- **Context size** is the sum of retrieved chunk texts, as BGE WordPiece
+  tokens and characters: an estimate, not LLM tokens.
+- **No chapter filter is used.** Golden evidence chapters are never used as
+  query filters.
+
+**Results** (2026-12-22; 30 questions, so one query = 0.033):
+
+| Config | P@K | Hit | MRR | Req. recall | Coverage | Req. satisfied | Complete | Hard complete (7) | Supporting (5) | BGE tokens median / P95 | Total ms median / P95 |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| K=1 | 0.767 | 0.767 | 0.767 | 0.664 | 0.604 | 0.531 | 0.433 | 0.000 | 0.600 | 191 / 244 | 37.4 / 48.4 |
+| K=3 | 0.400 | 0.867 | 0.811 | 0.797 | 0.797 | 0.797 | 0.700 | 0.286 | 0.600 | 517 / 1038 | 39.1 / 45.1 |
+| K=5 | 0.260 | 0.867 | 0.811 | 0.797 | 0.797 | 0.797 | 0.700 | 0.286 | 0.600 | 913 / 1574 | 36.3 / 43.7 |
+| K=10 | 0.147 | 0.900 | 0.817 | 0.867 | 0.867 | 0.867 | 0.833 | 0.857 | 0.800 | 1871 / 2696 | 41.3 / 47.3 |
+| K=20 | 0.078 | 0.967 | 0.822 | 0.950 | 0.950 | 0.950 | 0.933 | 0.857 | 1.000 | 3709 / 5409 | 40.3 / 45.4 |
+| Exercise only, K=5 | 0.253 | 0.800 | 0.761 | 0.739 | 0.739 | 0.739 | 0.667 | 0.429 | 0.400 | 911 / 1047 | 35.8 / 50.8 |
+| Exercise only, K=10 | 0.143 | 0.867 | 0.771 | 0.833 | 0.833 | 0.833 | 0.800 | 0.857 | 0.600 | 1715 / 2085 | 38.9 / 46.7 |
+| Exclude contents and index, K=5 (offline) | 0.273 | 0.900 | 0.819 | 0.839 | 0.839 | 0.839 | 0.767 | 0.429 | 0.600 | 884 / 994 | not timed |
+| Exclude contents and index, K=10 (offline) | 0.153 | 0.967 | 0.828 | 0.933 | 0.933 | 0.933 | 0.900 | 0.857 | 0.800 | 1585 / 2002 | not timed |
+
+**Latency does not depend on K** at this collection size: the database stage
+is about 8 ms (6.5 ms with the exercise filter), and encoding about 28–32 ms
+dominates. A first run measured K=1 and K=3 about 10 ms slower. Those runs
+came first and fell within warm-up noise; the second run, shown above, is
+flat. Context grows linearly with K, about 190 BGE tokens per chunk.
+
+**What changed per query:**
+- **K=5 → 10:** completes d016, d020, d027 and d028.
+- **K=10 → 20:** completes d015, d017 and d025.
+- **Increasing K broke no query.**
+- **Exercise only:**
+  - fixes d016 (K=5) and d017 (K=10);
+  - **breaks d026** (glossary definition) **and d029** (Strength Training
+    Machine section) at both K, because their evidence is not in
+    exercise-class chunks;
+  - leaves d025 unreachable (its definition is in the positions-and-grips
+    chapter).
+- **Exclude contents and index (offline):** fixes d016 and d025 at K=5, and
+  d017 and d025 at K=10. It breaks nothing; no evidence is unreachable.
+- **d025 (navigation interference):** contents and index pages fill its top
+  5. Excluding them completes it at K=5; the exercise filter cannot reach it.
+- **Not fixed by any configuration:**
+  - **d004** (paraphrase): its evidence first appears at rank 23.
+  - **d010** (cross-reference): the referenced Bend and Reach starting
+    position is not in the top 100, so retrieval depth cannot recover a
+    second-hop reference.
+- **Higher aggregates are not always better.** The exercise filter raises
+  hard-question completeness at K=5 (0.429 vs 0.286), but it lowers overall
+  completeness and terminology completeness (0.333 → 0) by removing glossary
+  and non-exercise evidence.
+
+**Decision (2026-12-22).**
+- K = 10 unfiltered is accepted as the **provisional experimental
+  candidate**. The production default is unchanged.
+- Global exercise-only filtering is **rejected**.
+- The contents and index exclusion result is kept as an **offline diagnostic**
+  for future evaluation; it is not a supported filter.
+
+**Provisional recommendation** (the basis for the decision above):
+- **Candidate retrieval depth: K = 10 unfiltered.**
+  - It is the smallest tested depth with high completeness on hard questions
+    (0.857, vs 0.286 at K=5).
+  - Overall completeness 0.833, with no query broken relative to K=5.
+  - About 1.9k BGE tokens of context (median; P95 2.7k), and no measurable
+    latency cost.
+  - K=20 adds three more complete queries (0.933) for twice the context; it
+    is worth considering if a later reranking step (AFT-017) narrows the
+    candidates.
+- **Retrieval depth is not LLM context.** K is the number of *candidates*
+  retrieved. How many are passed to the LLM, and in what token budget, is an
+  answer-generation decision, and reranking or a token budget may select
+  fewer.
+- **Filtering:**
+  - Do not adopt exercise-only filtering: it causes filter-induced failures
+    (d026, d029) and cannot reach d025.
+  - Excluding contents and index is the most promising option (0.900 at
+    K=10, nothing broken). But it was only simulated offline, so it needs a
+    supported exclusion filter (the AFT-015 content-class policy) and a real
+    run before adoption.
+- **Remaining misses** (d004 paraphrase, d010 cross-reference) need other
+  techniques: hybrid retrieval (AFT-016), reranking (AFT-017) or
+  cross-reference expansion. Retrieval depth will not fix them.
+
+**Limitations:**
+- 30 development questions, single runs, no confidence intervals.
+- The exclusion results are an offline simulation.
+- Latency is local, single-user, and only two runs.
+- Context sizes are embedding-tokenizer estimates.
+- One collection and chunking only.
+- The holdout split has not been evaluated.
+
 ## Frontend
 
 The browser client lives in [`frontend/`](frontend/). Setup, commands,

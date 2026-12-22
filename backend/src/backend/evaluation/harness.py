@@ -90,10 +90,17 @@ RANKER_ERRORS = (RetrievalError, EmbeddingInputError)
 
 
 def semantic_ranker(
-    retriever: SemanticRetriever, *, chunk_set_id: int, conn: psycopg.Connection
+    retriever: SemanticRetriever,
+    *,
+    chunk_set_id: int,
+    conn: psycopg.Connection,
+    content_class: str | None = None,
 ) -> Ranker:
     """Rank with AFT-014 exact search over one collection, reusing ``conn``
-    and the retriever's loaded model (no document is re-embedded)."""
+    and the retriever's loaded model (no document is re-embedded).
+
+    ``content_class`` uses the retriever's existing inclusion filter (only
+    that class is searched); ``None`` searches every eligible chunk."""
 
     def rank(query: str, top_k: int) -> Ranking:
         response = retriever.search(
@@ -102,6 +109,7 @@ def semantic_ranker(
                 chunk_set_id=chunk_set_id,
                 space_fingerprint=retriever.service.fingerprint,
                 top_k=top_k,
+                content_class=content_class,
             ),
             conn=conn,
         )
