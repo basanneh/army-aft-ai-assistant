@@ -16,8 +16,8 @@ stages of document ingestion), an embedding service (AFT-011) and a local
 PostgreSQL 17 + pgvector development database (AFT-012), persistent,
 incremental vector ingestion (AFT-013) and exact semantic retrieval with
 citation metadata (AFT-014), and a validated golden dataset schema for
-retrieval evaluation (AFT-015, step 1). Answer generation is not implemented
-yet.
+retrieval evaluation with a 40-question v1 dataset (AFT-015, steps 1-2).
+Answer generation is not implemented yet.
 It also has an initialized React
 frontend that shows a landing page. Other application features are not yet
 implemented.
@@ -73,7 +73,7 @@ implemented.
 │   │   ├── ingestion/      # Document ingestion (extraction, enrichment, cleaning, segmentation, chunking, chunk context)
 │   │   ├── vector_store/   # Schema migrations and vector ingestion (AFT-013)
 │   │   ├── retrieval/      # Semantic retrieval over stored vectors (AFT-014)
-│   │   ├── evaluation/     # Retrieval evaluation: golden dataset schema (AFT-015)
+│   │   ├── evaluation/     # Retrieval evaluation: golden dataset schema and v1 datasets (AFT-015)
 │   │   └── database.py     # PostgreSQL connectivity check (AFT-012)
 │   ├── tests/              # Pytest suite (synthetic PDF fixtures in conftest.py)
 │   ├── pyproject.toml      # Dependencies and tool configuration (Ruff, Pytest, Coverage)
@@ -3343,6 +3343,192 @@ because exact text is what makes the evidence verifiable.
   (negative) questions are not supported in version 1.
 - Category, difficulty and relevance are subjective human labels, and the
   sample records are single-annotator drafts.
+
+### Golden dataset v1 (AFT-015 step 2)
+
+Version 1 holds 40 questions on ATP 7-22.02, in two files. **It is reviewed
+and frozen** (2026-12-22):
+
+| File | Records | SHA-256 |
+|---|---|---|
+| `backend/src/backend/evaluation/datasets/atp-7-22-02.golden.dev.v1.json` | 30 development | `b4f667ec9d67eca4dd8b63d1747d20238dbc2c0f5205569a808a465930741217` |
+| `backend/src/backend/evaluation/datasets/holdout/atp-7-22-02.golden.holdout.v1.json` | 10 holdout | `3a2d0de5fa798d0f0e9f93f5fa8c3888738ddec53abd2408db46d7d322dfa7b9` |
+
+Each file has a review checklist next to it (`*.review.md`). The checklist
+records the dataset's SHA-256 and, for every question, the evidence, its
+source location and section, and the reason it is relevant. A test fails if
+the checklist or this README records a different hash than the file has.
+
+**Loading.** `load_development()` is for routine evaluation and tuning.
+`load_holdout()` is for **final evaluation only**: never use holdout questions
+for retrieval tuning or configuration selection. Each loader refuses a file
+that contains the other split.
+
+**Distribution:**
+- **Difficulty:** 12 easy, 18 medium, 10 hard. Development is 9/14/7; holdout
+  is 3/4/3.
+- **Category:**
+  - direct exercise 10;
+  - modified exercise 6;
+  - exercise order 5;
+  - drill group 5;
+  - instructional detail 6;
+  - terminology 4;
+  - comparison 4.
+- **Multi-evidence:** 15 questions need several essential requirements.
+
+The set also includes paraphrases that avoid the exercise's name,
+terminology mismatches (supinated grip, mixed grip, Pose position),
+alternative evidence locations, page-crossing evidence (pages 54–55 and
+107–108) and a cross-chapter reference (an exercise and the chapter 2
+definition of its starting position).
+
+**How it was built:**
+- **Source only.** Relevance was judged from the publication text. No
+  retrieval run, ranking, similarity score or chunk boundary was used.
+- **Programmatic extraction.** Evidence text and offsets were cut from the
+  cleaned checkpoint by exact anchor strings. A missing or ambiguous anchor
+  stopped the build.
+- **Minimal evidence.** Each essential span is the shortest passage that
+  answers the question. Context is `supporting`.
+- **AFT-010 lineage.** Nine AFT-010 questions were reused, all in
+  **development**, because they were seen when the embedding model was chosen.
+  Six keep their wording; q04, q07 and q10 were reworded at review
+  (atp-d021, atp-d009, atp-d019).
+- **Gaps in the publication.** Questions whose answers depended on numbered
+  lists with a missing step were replaced or limited. ATP 7-22.02 itself omits
+  the 8-Count T Push-Up's count 5, the Push-Up (Modified)'s count 1 and the
+  Prone Row's count 4 (checked against the PDF; see below).
+
+The build script is kept outside the repository until review is complete. The
+committed JSON is the source of truth, and `verify_against_cleaned_files`
+re-proves every span.
+
+**Split separation.** `check_split_separation(development, holdout)` checks
+that:
+- each file contains only its own split;
+- both files declare identical sources;
+- query IDs and normalized query texts are disjoint;
+- **no holdout evidence interval overlaps a development evidence interval.**
+
+Interval non-overlap is a deterministic proxy. It **does not guarantee
+semantic independence**: a paraphrase answered from a different passage passes
+the check. Review must catch that, and the holdout checklist names the closest
+development topic for each holdout question.
+
+**Review and versioning:**
+1. **Draft.** Every record was generated as `draft` with `labeled_by: claude`.
+   Corrections were made within the draft v1 during review.
+2. **Review.** All 40 records were reviewed question by question, in eight
+   batches. The review changed 21 records: 20 corrections (rewording,
+   adjusted or added evidence, changed relevance levels) and one replacement
+   (atp-d004). atp-d027's difficulty rationale was clarified in its checklist
+   note only. Each question's outcome is recorded in its checklist.
+3. **Approval.** Every record is `reviewed`: `reviewed_by: aft-reviewer-01`,
+   `reviewed_on: 2026-12-22`.
+4. **Freeze.** v1 is frozen. Any change to a question or its evidence requires
+   v2: new files and a new `dataset_id`.
+5. **Hashes.** The SHA-256 values above and in both checklists are those of the
+   frozen files. The tests enforce them.
+
+**Provenance.** The evidence was labeled by Claude, then extracted and
+source-verified programmatically against the cleaned checkpoint. Relevance
+was reviewed with ChatGPT assistance, using Claude's evidence summaries and the
+review checklists, and approved by reviewer `aft-reviewer-01`. The same
+statement is in each dataset's `description` and in both checklists, because
+the schema has no dedicated provenance field. The build script and review log
+are kept outside the repository.
+
+**Limitations:**
+- **The review was AI-assisted.** It was not an independent multi-annotator
+  study, so no inter-annotator agreement was measured. Source verification
+  proves where each text is, not that it is relevant.
+- **The set is small.** One question is 2.5% of the total, and 10 holdout
+  questions give wide confidence intervals.
+- **The source has a single edition and one cleaned checkpoint**
+  (`de72e20e…`), so it is text-only and tied to that checkpoint.
+- **Some answers are judgment calls.** One example is what the Recovery Drill
+  "includes": the publication gives movements and positions, not an exercise
+  list. These are flagged in the checklist.
+
+**Source text checked against the PDF (AFT-015, 2026-12-22).** Five numbered
+exercise lists skip a count. Each one was checked against the original PDF,
+whose SHA-256 (`aed731b7…`) matches `source_pdf_sha256`, in two ways: its text
+layer (read with PyMuPDF) and a rendered image of the page.
+
+| Physical page (printed) | Exercise | Missing | Finding |
+|---|---|---|---|
+| 46 (3-8) | Prone Row | count 4 (the list ends at count 3) | omitted in the publication |
+| 50 (3-12) | High Jumper (Modified) | count 2 | omitted in the publication |
+| 56 (3-18) | Push-Up (Modified) | count 1 | omitted in the publication |
+| 70 (5-6) | V-Up (Modified) | count 3 | omitted in the publication |
+| 76 (5-12) | 8-Count T Push-Up | count 5 | omitted in the publication |
+
+**These are not extraction defects.** The cleaned checkpoint reproduces the
+publication faithfully, and nothing in the pipeline needs fixing. Golden
+evidence must not depend on the missing steps, so the Prone Row,
+Push-Up (Modified) and 8-Count T Push-Up procedures are not used, and the
+High Jumper (Modified) procedure is not used.
+
+The publication is also inconsistent about one starting position. The
+standing modified Prone Row starts "the same as the Bend and Reach" with
+"palms forward", but the Bend and Reach starts with "palms facing inward"
+(pages 54 and 39). The golden evidence (atp-d010) keeps both texts verbatim,
+and the inconsistency is noted in the review checklist.
+
+**Possible terminology inconsistency (not confirmed as an error).** Paragraph
+2-16 describes the underhand or supinated grip with "palms face away from the
+body". Paragraph 2-17 describes the overhand or pronated grip with "palms face
+toward the body". Common exercise usage is the reverse. The golden evidence
+(atp-d025, which asks how *ATP 7-22.02* defines the term) keeps the text
+verbatim.
+
+**Rule for answer generation:** attribute potentially inconsistent definitions
+to the publication ("ATP 7-22.02 defines…"). Do not present them as
+universally accepted facts, and do not silently correct them.
+
+**Heading nesting of drill introductions (found during AFT-015, 2026-12-22;
+technical debt for AFT-029).** In ATP 7-22.02, drill headings such as
+`##### CONDITIONING DRILL 2 (CD2)` are a smaller heading level than exercise
+headings such as `#### 1. TURN AND LUNGE`. The AFT-007 segmenter follows
+heading levels, which causes two problems:
+
+- **18 drill-introduction sections are nested under the preceding exercise.**
+  For example, the CD1 MOD introduction's `heading_path` is
+  `Conditioning Drills › 5. SINGLE-LEG PUSH-UP › CONDITIONING DRILL 1 (MODIFIED)
+  (CD1 MOD)`, and its `parent_section_id` is that exercise.
+- **Exercises are not nested under their drill.** For example, the Turn and
+  Lunge's `heading_path` is `Conditioning Drills › 1. TURN AND LUNGE`, so the
+  section tree does not show that it belongs to CD2. Repeated exercises
+  (Heel Hook in CL1 and CL2) differ only by a `~2` suffix in their id.
+
+**Current impact (checked on the recursive-1000 contextual checkpoint):**
+
+| Output | Affected? |
+|---|---|
+| AFT-009 `contextual_heading_path` and embedding text | **No.** AFT-009 rebuilds drill membership: the Turn and Lunge's context line is `CONDITIONING DRILL 2 (CD2)`, and the CD1 MOD introduction's context omits the wrong parent. So the stored vectors and retrieval rankings are not affected. |
+| `heading_path` and `parent_section_id` in the segmented checkpoint and `aft.chunks` | **Yes.** They hold the wrong parent, or no drill. |
+| Citation metadata returned by retrieval (`RetrievedChunk.heading_path`) | **Yes.** It shows the wrong section path for these chunks. `contextual_heading_path` is correct. |
+
+**Potential impact:** any later use of the section tree would inherit the
+error. That includes heading- or subtree-based filters, parent-context
+expansion, section-aware chunking strategies, a change to AFT-009's
+compensation logic, and answer citations that display `heading_path`.
+
+**Not changed in AFT-015:** segmentation, contextual enrichment and the
+embeddings are unchanged. Golden evidence uses page offsets, so it is not
+affected. A fix (segmentation that knows drill and exercise headings, then a
+pipeline re-run) is AFT-029 work; a changed checkpoint needs a new golden
+dataset version.
+
+**One real extraction defect (technical debt for AFT-029).** On page 69
+(Single-Leg Push-Up), the cleaned and raw checkpoints contain two
+replacement characters (`U+FFFD`) where the PDF text layer has none. Two
+bullet glyphs were not decoded, and one bullet was merged into the previous
+line ("…in count 1. � On count 4…"). This needs a fix in extraction
+(AFT-004/005), followed by a pipeline re-run. A changed checkpoint means a new
+golden dataset version. The cleaned checkpoint is not changed in AFT-015, and
+page 69 is not used as golden evidence.
 
 ## Frontend
 

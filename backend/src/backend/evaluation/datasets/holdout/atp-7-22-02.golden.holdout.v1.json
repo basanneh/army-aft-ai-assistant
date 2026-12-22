@@ -1,0 +1,457 @@
+{
+  "schema_version": "aft-015-golden/1",
+  "dataset_id": "atp-7-22-02-golden-holdout-v1",
+  "description": "AFT-015 golden dataset v1, holdout split: 10 questions on ATP 7-22.02 for final evaluation only. Never use for retrieval tuning or configuration selection. Relevance was judged from the publication text only. Version 1 is frozen: any change to a question or its evidence requires v2. Provenance: evidence labeled by Claude, extracted and source-verified programmatically against the cleaned checkpoint; relevance reviewed with ChatGPT assistance using Claude's evidence summaries and review checklists; approved by reviewer aft-reviewer-01 on 2026-12-22.",
+  "sources": [
+    {
+      "document_id": "atp-7-22-02",
+      "edition_id": "atp-7-22-02@2020-10-01",
+      "publication_number": "ATP 7-22.02",
+      "source_pdf_sha256": "aed731b7649572b1897c9eb3d06aad2521f0508ff1d5d9213cbaf6ee78e77747",
+      "total_pages": 264,
+      "text_basis": {
+        "checkpoint": "cleaned",
+        "schema_version": "2.2",
+        "cleaning_rules_version": "1",
+        "sha256": "de72e20ef8999735c0b252131b3b47bc31f6f1327b054a7bb4fdd712cec66d9e"
+      }
+    }
+  ],
+  "queries": [
+    {
+      "query_id": "atp-h001",
+      "query": "How is the Suspension Push-Up performed with the hands suspended in the straps?",
+      "category": "direct-exercise",
+      "difficulty": "easy",
+      "split": "holdout",
+      "evidence": [
+        {
+          "requirement_id": "r1",
+          "label": "Suspension Push-Up starting position, strap angle and movement",
+          "relevance": "essential",
+          "alternatives": [
+            {
+              "edition_id": "atp-7-22-02@2020-10-01",
+              "segments": [
+                {
+                  "page_number": 149,
+                  "printed_page": "10-1",
+                  "start": 1447,
+                  "end": 2069,
+                  "text": "- The starting position for the Suspension Push-Up is the Front Leaning Rest position, with hands in the straps suspended from the ground. Elbows are fully extended and feet are no more than shoulder width apart on the ground.\n\n- The Soldier may adjust the straps that incline the Soldier’s body from 15 to 45 degrees from horizontal.\n\n- From the starting position, perform a controlled Push-Up by maintaining the suspended hand position while flexing the elbows to lower the body toward the ground.\n\n- From the down position, fully extend the elbows to return to the starting position.\n\n- Repeat this exercise 5–10 times."
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "review": {
+        "status": "reviewed",
+        "labeled_by": "claude",
+        "reviewed_by": "aft-reviewer-01",
+        "reviewed_on": "2026-12-22"
+      }
+    },
+    {
+      "query_id": "atp-h002",
+      "query": "Starting from the Straddle Stance, how do I get into the starting position for the Kneeling Side-Arm Throw, and how is the throw done?",
+      "category": "direct-exercise",
+      "difficulty": "hard",
+      "split": "holdout",
+      "evidence": [
+        {
+          "requirement_id": "r1",
+          "label": "Kneeling Side-Arm Throw starting position and throw",
+          "relevance": "essential",
+          "alternatives": [
+            {
+              "edition_id": "atp-7-22-02@2020-10-01",
+              "segments": [
+                {
+                  "page_number": 144,
+                  "printed_page": "9-6",
+                  "start": 377,
+                  "end": 935,
+                  "text": "- The starting position for the Kneeling Side-Arm Throw is the Half-Kneeling position on the left knee. The ball is held at the waist, ready to throw from right to left. The left side of the body faces the partner.\n\n- From the starting position, throw the ball to the partner from right to the left.\n\n- The catching Soldier absorbs the impact by catching it with an exaggerated rotation of the arms, shoulders, and trunk to the right.\n\n- Alternatively, the catch can be made by deliberately resisting trunk rotation, in which case the arms absorb the impact."
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "requirement_id": "r2",
+          "label": "how to assume the Half-Kneeling position",
+          "relevance": "essential",
+          "alternatives": [
+            {
+              "edition_id": "atp-7-22-02@2020-10-01",
+              "segments": [
+                {
+                  "page_number": 36,
+                  "printed_page": "2-4",
+                  "start": 268,
+                  "end": 432,
+                  "text": "2-11. From the Straddle Stance, move one foot to the rear while slowly lowering the body until the rear knee touches the ground. This is the Half-Kneeling position."
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "review": {
+        "status": "reviewed",
+        "labeled_by": "claude",
+        "reviewed_by": "aft-reviewer-01",
+        "reviewed_on": "2026-12-22"
+      }
+    },
+    {
+      "query_id": "atp-h003",
+      "query": "How can the Windmill be adapted for a Soldier who cannot do the full movement?",
+      "category": "modified-exercise",
+      "difficulty": "medium",
+      "split": "holdout",
+      "evidence": [
+        {
+          "requirement_id": "r1",
+          "label": "the two Windmill modifications and the modified count 1",
+          "relevance": "essential",
+          "alternatives": [
+            {
+              "edition_id": "atp-7-22-02@2020-10-01",
+              "segments": [
+                {
+                  "page_number": 52,
+                  "printed_page": "3-14",
+                  "start": 83,
+                  "end": 761,
+                  "text": "3-20. The modified Windmill has two alternatives. The starting position for the modified Windmill is the Straddle Stance. Figure 3-19 illustrates the first alternative with hands on hips. Figure 3-20 shows the second alternative with arms straight out to the sides at 90 degrees to the trunk. Soldiers conduct the exercise at a slow cadence:\n\n- On count 1, bend the hips and knees while rotating the trunk to the left. Reach down to touch the outside of the left foot with the right hand and look to the rear. The left arm stays in its starting position, with hand on hip. Alternatively, with arms out to the side, rotate the trunk to the left, avoiding any hip or knee flexion."
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "review": {
+        "status": "reviewed",
+        "labeled_by": "claude",
+        "reviewed_by": "aft-reviewer-01",
+        "reviewed_on": "2026-12-22"
+      }
+    },
+    {
+      "query_id": "atp-h004",
+      "query": "How do the starting position and the movement of the modified V-Up differ from those of the standard V-Up?",
+      "category": "modified-exercise",
+      "difficulty": "hard",
+      "split": "holdout",
+      "evidence": [
+        {
+          "requirement_id": "r1",
+          "label": "modified V-Up: reduced range, feet flat, knees bent toward the chest",
+          "relevance": "essential",
+          "alternatives": [
+            {
+              "edition_id": "atp-7-22-02@2020-10-01",
+              "segments": [
+                {
+                  "page_number": 70,
+                  "printed_page": "5-6",
+                  "start": 77,
+                  "end": 785,
+                  "text": "5-10. The modified V-Up replaces the second exercise in Conditioning Drill 1. This modification decreases the range of motion and limits the use of the arm, leg, and core muscles. Figure 5-7 breaks down the movement Soldiers conduct at a moderate cadence:\n\n- The starting position for the modified V-Up is the Supine position with arms on the ground at 45 degrees from the body, knees bent to 90 degrees, feet flat on the ground. The head may be on the ground or 1–2 inches off the ground.\n\n- On count 1, bend the knees, raising the legs and trunk at the same time, using the arms to balance. Keep the head aligned with the trunk—neither bent forward nor extended backwards. Bring the knees toward the chest."
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "requirement_id": "r2",
+          "label": "standard V-Up: starting position and count 1 (knees straight, V position)",
+          "relevance": "essential",
+          "alternatives": [
+            {
+              "edition_id": "atp-7-22-02@2020-10-01",
+              "segments": [
+                {
+                  "page_number": 66,
+                  "printed_page": "5-2",
+                  "start": 358,
+                  "end": 743,
+                  "text": "- The starting position for the V-Up is the Supine position with arms on the ground at 45 degrees from the body, knees bent to 90 degrees. The head is 1–2 inches off the ground.\n\n- On count 1, raise the legs and trunk at the same time into a V position, using the arms to balance. Keep the knees straight and the head aligned with the trunk—neither bent forward nor extended backwards."
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "review": {
+        "status": "reviewed",
+        "labeled_by": "claude",
+        "reviewed_by": "aft-reviewer-01",
+        "reviewed_on": "2026-12-22"
+      }
+    },
+    {
+      "query_id": "atp-h005",
+      "query": "Which exercise opens the more advanced Landmine Drill?",
+      "category": "exercise-order",
+      "difficulty": "medium",
+      "split": "holdout",
+      "evidence": [
+        {
+          "requirement_id": "r1",
+          "label": "the Diagonal Lift to Press is the first LM2 exercise",
+          "relevance": "essential",
+          "alternatives": [
+            {
+              "edition_id": "atp-7-22-02@2020-10-01",
+              "segments": [
+                {
+                  "page_number": 164,
+                  "printed_page": "11-6",
+                  "start": 430,
+                  "end": 505,
+                  "text": "11-9. The Diagonal Lift to Press is the first exercise in Landmine Drill 2."
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "requirement_id": "r2",
+          "label": "Landmine Drill 2 is the more advanced drill",
+          "relevance": "essential",
+          "alternatives": [
+            {
+              "edition_id": "atp-7-22-02@2020-10-01",
+              "segments": [
+                {
+                  "page_number": 164,
+                  "printed_page": "11-6",
+                  "start": 34,
+                  "end": 156,
+                  "text": "11-8. Landmine Drill 2 (known as LM2) is a more advanced and therefore intense set of exercises using the landmine system."
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "review": {
+        "status": "reviewed",
+        "labeled_by": "claude",
+        "reviewed_by": "aft-reviewer-01",
+        "reviewed_on": "2026-12-22"
+      }
+    },
+    {
+      "query_id": "atp-h006",
+      "query": "What exercises make up Suspension Training Drill 2?",
+      "category": "drill-group",
+      "difficulty": "medium",
+      "split": "holdout",
+      "evidence": [
+        {
+          "requirement_id": "r1",
+          "label": "the five ST2 exercises",
+          "relevance": "essential",
+          "alternatives": [
+            {
+              "edition_id": "atp-7-22-02@2020-10-01",
+              "segments": [
+                {
+                  "page_number": 152,
+                  "printed_page": "10-4",
+                  "start": 581,
+                  "end": 764,
+                  "text": "The five Suspension Training Drill 2 exercises are the Assisted Lateral Lunge, Suspension Leg-Tuck and Pike, Decline Pull-Up, Suspension Hamstring Curl, and Assisted Single-Leg Squat."
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "requirement_id": "r2",
+          "label": "the suspended Climbing Drills are illustrated, not part of ST2",
+          "relevance": "supporting",
+          "alternatives": [
+            {
+              "edition_id": "atp-7-22-02@2020-10-01",
+              "segments": [
+                {
+                  "page_number": 152,
+                  "printed_page": "10-4",
+                  "start": 765,
+                  "end": 913,
+                  "text": "This section also illustrates suspended Climbing Drills 1 and 2 for Soldiers who have access to suspension trainers but lack climbing bar apparatus."
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "review": {
+        "status": "reviewed",
+        "labeled_by": "claude",
+        "reviewed_by": "aft-reviewer-01",
+        "reviewed_on": "2026-12-22"
+      }
+    },
+    {
+      "query_id": "atp-h007",
+      "query": "What grips are used for landmine exercises?",
+      "category": "instructional-detail",
+      "difficulty": "easy",
+      "split": "holdout",
+      "evidence": [
+        {
+          "requirement_id": "r1",
+          "label": "alternating, underhand and overhand closed grips",
+          "relevance": "essential",
+          "alternatives": [
+            {
+              "edition_id": "atp-7-22-02@2020-10-01",
+              "segments": [
+                {
+                  "page_number": 159,
+                  "printed_page": "11-1",
+                  "start": 562,
+                  "end": 785,
+                  "text": "The alternating, underhand, and overhand grips are used for landmine exercises. All of these grips are closed grips. In some instances, the grip has to be adjusted during the movement and more than one grip may be required."
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "review": {
+        "status": "reviewed",
+        "labeled_by": "claude",
+        "reviewed_by": "aft-reviewer-01",
+        "reviewed_on": "2026-12-22"
+      }
+    },
+    {
+      "query_id": "atp-h008",
+      "query": "According to ATP 7-22.02, why do the falling drills describe running as resulting from gravity rather than muscular effort?",
+      "category": "instructional-detail",
+      "difficulty": "medium",
+      "split": "holdout",
+      "evidence": [
+        {
+          "requirement_id": "r1",
+          "label": "running is the result of gravity, not muscular activity",
+          "relevance": "essential",
+          "alternatives": [
+            {
+              "edition_id": "atp-7-22-02@2020-10-01",
+              "segments": [
+                {
+                  "page_number": 113,
+                  "printed_page": "7-15",
+                  "start": 85,
+                  "end": 375,
+                  "text": "7-23. Falling drills promote the notion that running is not the result of muscular activity; running is the result of gravity accelerating the runner forward. No strength is required to fall. These drills are designed to build confidence that Soldiers must fall freely to initiate movement."
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "review": {
+        "status": "reviewed",
+        "labeled_by": "claude",
+        "reviewed_by": "aft-reviewer-01",
+        "reviewed_on": "2026-12-22"
+      }
+    },
+    {
+      "query_id": "atp-h009",
+      "query": "What is a mixed grip?",
+      "category": "terminology",
+      "difficulty": "easy",
+      "split": "holdout",
+      "evidence": [
+        {
+          "requirement_id": "r1",
+          "label": "mixed grip = alternating grip: one hand supinated, one pronated",
+          "relevance": "essential",
+          "alternatives": [
+            {
+              "edition_id": "atp-7-22-02@2020-10-01",
+              "segments": [
+                {
+                  "page_number": 38,
+                  "printed_page": "2-6",
+                  "start": 285,
+                  "end": 434,
+                  "text": "2-20. The alternating grip is used with a straight bar and is sometimes referred to as a mixed grip. One hand is supinated and the other is pronated."
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "review": {
+        "status": "reviewed",
+        "labeled_by": "claude",
+        "reviewed_by": "aft-reviewer-01",
+        "reviewed_on": "2026-12-22"
+      }
+    },
+    {
+      "query_id": "atp-h010",
+      "query": "How does Medicine Ball Drill 2 differ from Medicine Ball Drill 1?",
+      "category": "comparison",
+      "difficulty": "hard",
+      "split": "holdout",
+      "evidence": [
+        {
+          "requirement_id": "r1",
+          "label": "MB1: dynamic preparation drill, light resistance, prepares for advanced drills",
+          "relevance": "essential",
+          "alternatives": [
+            {
+              "edition_id": "atp-7-22-02@2020-10-01",
+              "segments": [
+                {
+                  "page_number": 139,
+                  "printed_page": "9-1",
+                  "start": 90,
+                  "end": 466,
+                  "text": "9-1. Medicine Ball Drill 1 (known as MB1) is a dynamic preparation drill consisting of five exercises conducted in multiple planes. A medicine ball of appropriate size and weight for the session provides light resistance. Medicine Ball Drill 1 prepares the body for advanced conditioning and strengthening drills as well as more vigorous physical test events and combat tasks."
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "requirement_id": "r2",
+          "label": "MB2: advanced resistance drill, heavier balls, can substitute for advanced drills",
+          "relevance": "essential",
+          "alternatives": [
+            {
+              "edition_id": "atp-7-22-02@2020-10-01",
+              "segments": [
+                {
+                  "page_number": 143,
+                  "printed_page": "9-5",
+                  "start": 83,
+                  "end": 539,
+                  "text": "9-8. Medicine Ball Drill 2 (known as MB2) is an advanced resistance drill consisting of five medicine ball exercises conducted in multiple planes. Heavier medicine balls can be used in Medicine Ball Drill 2 to make it an alternative to Free Weight Assistive exercises. Medicine Ball Drill 2 can also substitute for or supplement advanced conditioning and strengthening drills when free weight equipment is not available or when conditions are not suitable."
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "review": {
+        "status": "reviewed",
+        "labeled_by": "claude",
+        "reviewed_by": "aft-reviewer-01",
+        "reviewed_on": "2026-12-22"
+      }
+    }
+  ]
+}
