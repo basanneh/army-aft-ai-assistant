@@ -244,3 +244,6 @@ notebooks/*.pdf.txt
 node_modules/
 coverage/
 *.tsbuildinfo
+
+# Generated evaluation reports (AFT-015)
+reports/

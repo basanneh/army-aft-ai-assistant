@@ -16,7 +16,8 @@ stages of document ingestion), an embedding service (AFT-011) and a local
 PostgreSQL 17 + pgvector development database (AFT-012), persistent,
 incremental vector ingestion (AFT-013) and exact semantic retrieval with
 citation metadata (AFT-014), and a validated golden dataset schema for
-retrieval evaluation with a 40-question v1 dataset (AFT-015, steps 1-2).
+retrieval evaluation with a 40-question v1 dataset and an evaluation harness
+(AFT-015, steps 1-3).
 Answer generation is not implemented yet.
 It also has an initialized React
 frontend that shows a landing page. Other application features are not yet
@@ -73,7 +74,7 @@ implemented.
 │   │   ├── ingestion/      # Document ingestion (extraction, enrichment, cleaning, segmentation, chunking, chunk context)
 │   │   ├── vector_store/   # Schema migrations and vector ingestion (AFT-013)
 │   │   ├── retrieval/      # Semantic retrieval over stored vectors (AFT-014)
-│   │   ├── evaluation/     # Retrieval evaluation: golden dataset schema and v1 datasets (AFT-015)
+│   │   ├── evaluation/     # Retrieval evaluation: golden dataset, v1 datasets and evaluation harness (AFT-015)
 │   │   └── database.py     # PostgreSQL connectivity check (AFT-012)
 │   ├── tests/              # Pytest suite (synthetic PDF fixtures in conftest.py)
 │   ├── pyproject.toml      # Dependencies and tool configuration (Ruff, Pytest, Coverage)
@@ -3529,6 +3530,184 @@ line ("…in count 1. � On count 4…"). This needs a fix in extraction
 (AFT-004/005), followed by a pipeline re-run. A changed checkpoint means a new
 golden dataset version. The cleaned checkpoint is not changed in AFT-015, and
 page 69 is not used as golden evidence.
+
+### Retrieval evaluation harness (AFT-015 step 3)
+
+`backend.evaluation` scores retrieval against the golden **development**
+dataset. It never uses chunk IDs as ground truth.
+
+| Module | Role |
+|---|---|
+| `metrics.py` | Pure metric functions over a ranking of `RankedChunk` (chunk id, document and edition, source spans). No database, model or retriever. |
+| `mapping.py` | Resolves the collection, checks that it is compatible with the dataset, and maps evidence to chunks. Read-only database access. |
+| `harness.py` | Ranks every query with a *ranker*, scores and classifies it, and builds the report. `semantic_ranker` adapts the AFT-014 `SemanticRetriever`; AFT-016 and AFT-017 only need another ranker. |
+| `__main__.py` | Command line. Development split only. |
+
+**Run it** from `backend/`, with the `PG*` variables set:
+
+```bash
+HF_HUB_OFFLINE=1 uv run --group embeddings python -m backend.evaluation run \
+    --checkpoint-dir ../data/processed          # optional: verify the provenance chain
+# options: --top-k 5 --depth 20 --strategy recursive --chunk-size 1000 --overlap 0
+#          --model bge-small --seq-len 512 --out ../reports/evaluation
+```
+
+It writes `reports/evaluation/<dataset>-<config>-<space>-k<K>-<time>.json` (full
+results) and `.md` (a summary). `reports/` is git-ignored. Exit codes: 0 when
+every query is scored; 1 when a query fails, evidence is missing, or the
+collection is incompatible; 2 for invalid arguments.
+
+**Collection compatibility** (all must hold, or the run stops with an
+actionable error that contains no document text):
+1. **Resolution.** The chunk set is chosen by the dataset's edition, the
+   chunking `config_id` and rules version, and vectors in the service's
+   embedding space. No `chunk_set_id` is hard-coded. None or several matches
+   is an error.
+2. **Identity.** The document, source PDF SHA-256 and page count equal the
+   dataset source's.
+3. **Provenance chain** (with `--checkpoint-dir`). The chunked checkpoint's
+   SHA-256 equals the chunk set's `chunked_source_sha256`. It names the
+   segmented checkpoint, which names the cleaned checkpoint. That checkpoint
+   must be the dataset's `text_basis` (`de72e20e…`). The database does not
+   store the cleaned SHA-256, so without the files the report says "not
+   verified".
+4. **Text agreement** (always). Wherever a chunk overlaps golden evidence, the
+   chunk's text at that place equals the golden text. Chunk text is its
+   source-span slices joined by the page separator, plus at most one trailing
+   separator.
+
+**Evidence mapping.** Each evidence alternative is mapped to the eligible
+chunks that overlap it, and is *coverable* if their union covers every
+character. An essential requirement with no coverable alternative makes the
+query `evidence_missing_from_collection`. That query is reported, not scored,
+and the run exits 1.
+
+**Metrics** (macro-averaged over scored queries). Chunk-level and
+requirement-level measures use different relevance units, so they are
+reported separately and **no F1 is computed**. A harmonic mean of chunk
+precision and requirement recall would mix units.
+
+*Chunk-level:*
+
+| Metric | Definition |
+|---|---|
+| Relevant chunk | Overlaps, by at least one character, an evidence segment of any alternative of an **essential** requirement. Chunks overlapping only supporting evidence are counted separately. |
+| Precision@K | Relevant chunks in the top K / **K**. A short ranking is not rewarded. Empty ranking: 0. |
+| Hit@K | 1 if any relevant chunk is in the top K. |
+| RR@K / MRR@K | 1 / rank of the first relevant chunk in the top K, else 0. MRR is the mean. |
+
+*Requirement-level (essential evidence), from weakest to strictest:*
+
+| Field | Definition |
+|---|---|
+| `requirement_recall` | Essential requirements **touched** (a top-K chunk overlaps any alternative, even by one character) / essential requirements. Requirement-level because chunk IDs are not comparable across chunkings and alternatives would inflate a chunk denominator. |
+| `essential_coverage` | Mean **fractional** coverage of the essential requirements. Per requirement: the best alternative's covered characters / its characters, against the **union** of top-K chunk spans, so overlapping chunks never count twice. |
+| `requirement_satisfaction` | Essential requirements **fully satisfied** (one alternative covered completely) / essential requirements. |
+| `evidence_complete` | **Binary** per query: 1 if every essential requirement is satisfied. The aggregate is the completeness rate. |
+
+- **The ordering always holds:** satisfied implies touched, so for each query
+  satisfaction ≤ coverage ≤ recall.
+- **Supporting evidence never affects these four.** Its coverage is reported
+  separately as `supporting_coverage`.
+- **Attribution:** top-K chunks whose document and edition equal the golden
+  source / chunks returned. It checks retrieved metadata, **not** generated
+  answers or citations, which are not evaluated.
+
+**Classes** (one per query, checked in this order). Each query is ranked at K
+(scored and timed) and at a diagnostic depth D (default 20). Exact search is
+deterministic, so a different top K between the two runs is recorded as a
+failure.
+
+| Class | Meaning |
+|---|---|
+| `complete` | Evidence complete in the top K. |
+| `ranking_miss` | Not complete in the top K, but **evidence complete** within the top D. Partial evidence within D does not make a ranking miss. |
+| `partial` | Some essential evidence in the top K, and still **not complete** within the top D. |
+| `no_relevant_evidence_in_top_k` | No essential evidence in the top K, and not complete within the top D. Partial evidence may appear between ranks K and D. |
+| `evidence_missing_from_collection` | Decided by **evidence mapping, not retrieval**: no eligible chunk of the collection can cover an essential requirement. |
+| `retrieval_error` | The ranker failed (sanitized message), or the two runs disagreed. |
+
+- **Retrieval misses are not collection gaps.** Evidence not retrieved within
+  D is never reported as absent from the collection. Per query, the report
+  lists `unsatisfied_essential_at_k` (retrieval) separately from
+  `not_coverable_in_collection` (collection).
+- **Classes describe outcomes, not causes.** A miss may come from chunking,
+  the contextual text, the question wording or the model.
+
+**Isolation.** `evaluate` refuses holdout queries unless
+`allow_holdout=True`, and the CLI cannot select the holdout split. Holdout
+evaluation is a separately approved final step.
+
+#### Development baseline (2026-12-22)
+
+These are local measurements on one publication with 30 questions. They are
+not acceptance thresholds and not production readiness.
+
+- **Collection:** chunk set resolved for ATP 7-22.02, recursive 1000
+  characters (`b233403c…`), 667 chunks.
+- **Embedding:** BGE Small v1.5, 384 dimensions, 512 tokens, contextual input,
+  space `d68cd128…`.
+- **Retrieval:** exact cosine distance, K = 5, D = 20, no filters.
+- **Compatibility:** provenance chain verified to `de72e20e…`; 61 text
+  overlaps checked, all equal.
+
+| Precision@5 | Hit@5 | MRR@5 | Requirement recall | Essential coverage | Requirement satisfaction | Evidence complete | Supporting coverage (5 queries) | Attribution |
+|---|---|---|---|---|---|---|---|---|
+| 0.260 | 0.867 | 0.811 | 0.797 | 0.797 | 0.797 | 0.700 (21/30) | 0.600 | 1.000 |
+
+**Classes:**
+- **complete:** 21.
+- **ranking_miss:** 7 (d015, d016, d017, d020, d025, d027, d028).
+- **partial:** 1 (d010).
+- **no_relevant_evidence_in_top_k:** 1 (d004).
+- **missing evidence or errors:** none.
+
+**Why three requirement measures are equal here.** In this run, none of the
+44 essential requirements was touched without being fully covered: with
+1000-character chunks, each evidence span arrived whole or not at all. Smaller
+or overlapping chunks can split evidence, and then the three measures diverge.
+That is why they are reported separately.
+
+**Reading Precision@5.** A query's best possible Precision@5 is min(*n*, 5) / 5,
+where *n* is the number of eligible chunks overlapping its essential evidence
+**in this collection**.
+- In this collection, 16 queries have *n* = 1, 11 have *n* = 2, and 3 have
+  *n* = 3–5. So the mean attainable Precision@5 is **0.333**, not 1.0;
+  observed: 0.260.
+- *n* depends on the chunking. An overlapping or smaller-chunk strategy can
+  raise *n*, and so the attainable precision, without covering any more
+  evidence. Compare precision across collections only together with coverage
+  and completeness.
+
+**Latency** (median / P95 ms, top-5 run, one reused connection): encoding
+28.2 / 37.2, database 8.1 / 11.4, total 37.3 / 49.4.
+
+**Cross-check with AFT-010.** For the six AFT-010 questions whose wording is
+unchanged, the top 5 equals run r07 exactly. AFT-010's chunk-id evidence
+labels agree with the source-anchored completeness in all six cases (five
+complete; q08 → d017 incomplete in both). The integration test enforces this.
+
+**What the misses show**, by top-5 content. These are observations, not
+causes:
+
+| Pattern | Queries |
+|---|---|
+| Contents and index pages fill the top 5 | d025 (all 5 results are contents or index) |
+| Near-duplicate sections (CL1/CL2 repeats) crowd out the answer | d015, d028 |
+| Same-name distractors ("Pose" exercises) | d027 |
+| A competing chapter overview and exercise sections | d017 (answer at rank 11) |
+| Multi-hop evidence: one requirement in another passage | d010 (Bend and Reach cross-reference), d016, d020, d028 |
+| Paraphrase without the exercise name | d004 ("face down" for Prone) |
+
+**Limitations:**
+- No generated answers or citations are evaluated.
+- With a single-document collection, attribution checks metadata integrity
+  only.
+- Satisfaction requires one alternative to be fully covered; coverage shows
+  partial overlap.
+- 30 questions, single run, no confidence intervals.
+- Latency is local and single-user.
+- The holdout split has not been evaluated.
 
 ## Frontend
 
