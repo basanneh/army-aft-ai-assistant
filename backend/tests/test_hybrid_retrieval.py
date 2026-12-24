@@ -12,6 +12,7 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
+import types
 from pathlib import Path
 
 import psycopg
@@ -383,7 +384,7 @@ def test_historical_check_reports_differing_rankings():
         return {
             "per_query": {"q": {"retrieved": retrieved}},
             "classes": {"complete": complete},
-            "aggregate": {"hit": 1.0},
+            "aggregate": dict.fromkeys(hc.BASELINE_METRICS, 1.0),
         }
 
     baseline = {
@@ -471,3 +472,195 @@ def test_cli_module_names_no_holdout_loader():
     source = Path(hc.__file__).read_text(encoding="utf-8")
     assert "load_development" in source
     assert "load_holdout" not in source and "load_split" not in source
+
+
+# --- C9: baseline validation before any model or database work ---------------------
+
+
+def _baseline(dataset_ids):
+    from backend.evaluation import hybrid_comparison as hc
+
+    config = {
+        "aggregate": dict.fromkeys(hc.BASELINE_METRICS, 0.5),
+        "classes": {"complete": []},
+        "per_query": {q: {"retrieved": ["c1", "c2"]} for q in dataset_ids},
+    }
+    return {
+        "generated_at": "2026-12-22T14:12:56+00:00",
+        "configurations": {f"unfiltered-k{k}": dict(config) for k in (5, 10, 20)},
+    }
+
+
+def _break(baseline, how):
+    import copy
+
+    b = copy.deepcopy(baseline)
+    k10 = b["configurations"]["unfiltered-k10"]
+    if how == "not-object":
+        return [b]
+    if how == "no-generated-at":
+        del b["generated_at"]
+    elif how == "configurations-list":
+        b["configurations"] = []
+    elif how == "missing-config":
+        del b["configurations"]["unfiltered-k20"]
+    elif how == "missing-metric":
+        del k10["aggregate"]["mrr"]
+    elif how == "bool-metric":
+        k10["aggregate"]["hit"] = True
+    elif how == "no-complete-list":
+        k10["classes"] = {"complete": "d001"}
+    elif how == "extra-query":
+        k10["per_query"]["atp-x999"] = {"retrieved": []}
+    elif how == "missing-query":
+        k10["per_query"].pop(sorted(k10["per_query"])[0])
+    elif how == "retrieved-not-ids":
+        first = sorted(k10["per_query"])[0]
+        k10["per_query"][first] = {"retrieved": [1, 2]}
+    return b
+
+
+BREAKS = [
+    "not-object", "no-generated-at", "configurations-list", "missing-config",
+    "missing-metric", "bool-metric", "no-complete-list", "extra-query",
+    "missing-query", "retrieved-not-ids",
+]  # fmt: skip
+
+
+@pytest.mark.parametrize("how", BREAKS)
+def test_malformed_baselines_are_rejected_with_bounded_messages(how):
+    from backend.evaluation import hybrid_comparison as hc
+    from backend.evaluation.metrics import EvaluationInputError
+    from backend.evaluation.splits import load_development
+
+    dataset, _ = load_development()
+    good = _baseline([q.query_id for q in dataset.queries])
+    hc.validate_baseline(good, dataset)  # the well-formed report passes
+    with pytest.raises(EvaluationInputError, match="--baseline") as raised:
+        hc.validate_baseline(_break(good, how), dataset)
+    assert len(str(raised.value)) <= 500
+
+
+def test_the_real_step_4_report_shape_is_accepted_when_present():
+    from backend.evaluation import hybrid_comparison as hc
+    from backend.evaluation.splits import load_development
+
+    reports = Path(hc.__file__).resolve().parents[4] / "reports" / "evaluation"
+    found = sorted(reports.glob("experiments-atp-7-22-02-golden-dev-v1-*.json"))
+    if not found:
+        pytest.skip("no local AFT-015 step 4 report (reports/ is git-ignored)")
+    dataset, _ = load_development()
+    hc.validate_baseline(json.loads(found[-1].read_text(encoding="utf-8")), dataset)
+
+
+# --- C10/C11: warm-up failures and configurations with no scored query -----------
+
+
+class _FakeService:
+    fingerprint = "f" * 64
+
+    def count_tokens(self, text):
+        return len(text.split())
+
+
+@pytest.fixture
+def offline_cli(monkeypatch, tmp_path):
+    """``main`` end to end on the synthetic AFT-015 test collection: no model,
+    no database; rankers come from ``make_ranker(config_name)``."""
+    from test_evaluation import CHUNKS, collection, harness_dataset
+
+    from backend.evaluation import hybrid_comparison as hc
+
+    monkeypatch.setattr(hc, "load_development", lambda: (harness_dataset(), "0" * 64))
+    monkeypatch.setattr(hc.EmbeddingService, "load", lambda *a, **k: _FakeService())
+    monkeypatch.setattr(
+        hc, "connect", lambda: contextlib.nullcontext(types.SimpleNamespace())
+    )
+    monkeypatch.setattr(hc, "resolve_collection", lambda *a, **k: collection())
+    monkeypatch.setattr(hc, "check_identity", lambda *a, **k: None)
+    monkeypatch.setattr(hc, "load_chunks", lambda *a, **k: list(CHUNKS.values()))
+    monkeypatch.setattr(
+        hc, "load_content_classes", lambda *a, **k: dict.fromkeys(CHUNKS, "exercise")
+    )
+    state = {"make": None}
+
+    def rankers(method, **kwargs):
+        return state["make"](method)
+
+    monkeypatch.setattr(hc, "rankers", rankers)
+
+    def run(make_ranker):
+        state["make"] = make_ranker
+        code = hc.main(["--out", str(tmp_path)])
+        (written,) = tmp_path.glob("hybrid-comparison-*.json")
+        markdown = written.with_suffix(".md").read_text(encoding="utf-8")
+        return code, json.loads(written.read_text(encoding="utf-8")), markdown
+
+    return run
+
+
+def _good_ranker(method):
+    from test_evaluation import RANKINGS
+    from test_evaluation import ranker as fixed
+
+    return fixed(RANKINGS)
+
+
+def test_warm_up_embedding_error_is_recorded_and_scored_run_continues(offline_cli):
+    from backend.embeddings import EmbeddingInputError
+
+    def make(method):
+        good = _good_ranker(method)
+        calls = {"n": 0}
+
+        def rank(text, top_k):
+            calls["n"] += 1
+            if calls["n"] == 1:  # first warm-up request only
+                raise EmbeddingInputError("input 0 has 900 tokens; the limit is 512")
+            return good(text, top_k)
+
+        return rank
+
+    code, report, _ = offline_cli(make)
+    for config in report["configurations"].values():
+        (failure,) = config["warmup_failures"]
+        assert (
+            failure["query_id"] == "q-1" and "EmbeddingInputError" in failure["error"]
+        )
+        assert config["queries"] == {"attempted": 5, "scored": 5, "failed": 0}
+        assert config["aggregate"] is not None
+    assert code == 0  # the scored evaluation ran cleanly
+
+
+def test_all_scored_queries_failing_writes_a_report_with_unavailable_summaries(
+    offline_cli,
+):
+    def make(method):
+        good = _good_ranker(method)
+        calls = {"n": 0}
+
+        def rank(text, top_k):
+            calls["n"] += 1
+            if calls["n"] > 2:  # warm-up succeeds, then every request fails
+                raise RetrievalDatabaseError(
+                    "database error QueryCanceled (SQLSTATE 57014)"
+                )
+            return good(text, top_k)
+
+        return rank
+
+    code, report, markdown = offline_cli(make)
+    assert code == 1
+    for config in report["configurations"].values():
+        assert config["warmup_failures"] == []
+        assert config["queries"] == {"attempted": 5, "scored": 0, "failed": 5}
+        assert config["aggregate"] is None  # unavailable, not a measured zero
+        assert config["context"]["bge_tokens"] is None
+        assert set(config["latency_ms"].values()) == {None}
+        assert len(config["classes"]["retrieval_error"]) == 5
+        assert all(
+            q["classification"] == "retrieval_error"
+            for q in config["per_query"].values()
+        )
+    assert "unavailable: 0 of 5 queries scored" in markdown
+    assert "5 of 5 queries failed (scored 0)" in markdown

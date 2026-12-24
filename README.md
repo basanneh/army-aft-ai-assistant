@@ -1741,6 +1741,17 @@ and the assertions were not changed. The markdown-normalization timing test
 joins the chunking timing test as AFT-029 technical debt: measure CPU time or
 take the minimum of several repeats.
 
+**Timing test in AFT-016 final verification (2026-12-24).** The full suite
+with `--cov` and every opt-in flag gave 1,574 passed, 1 failed, 71 skipped
+(93% coverage); the failure was
+`test_chunking.py::test_pathological_documents_are_linear[many-sections]`
+(ratio 10.41, limit `< 10`). The test also **sometimes fails in isolation**,
+without coverage: of three standalone runs of its four cases, one passed
+completely and two had one failing case (`one-long-line`, once at ratio 6.22
+against `< 6`), with a machine load average of about 3. The cause is not
+established. The assertions were not changed; it remains AFT-029 technical
+debt.
+
 ### Security
 
 - **Content is untrusted data.** It is sliced and copied, never executed,
@@ -4351,8 +4362,19 @@ sizes are BGE WordPiece estimates, not LLM tokens. The comparison CLI's
 end-to-end path is exercised by the real run, not under pytest (about 38 %
 line coverage); its safeguards have focused unit tests: development split
 only (the holdout loader and file are trapped), sanitized database errors,
-and a bad baseline failing before any model or database work. It exits 1
-when a configuration has a retrieval error or missing evidence.
+and a bad baseline failing before any model or database work. `--baseline`
+must be an AFT-015 step 4 experiments report: its structure, the
+`unfiltered-k5/10/20` configurations, their metrics and the development
+query ids are validated before the model loads (`EvaluationInputError`
+otherwise). Warm-up requests are unscored: an expected per-query failure
+there is recorded under `warmup_failures` and the scored run still happens.
+Warm-up failures are diagnostic: they do not by themselves determine the
+exit code when the scored evaluation succeeds (a transient warm-up failure
+need not recur during scoring); the exit code follows the scored queries.
+Each configuration reports attempted, scored and failed query counts; when
+no query is scored, metrics, latency and context size are `null`
+("unavailable"), never zero. It exits 1 when a configuration has a
+retrieval error or missing evidence; the report is still written.
 
 ## Frontend
 

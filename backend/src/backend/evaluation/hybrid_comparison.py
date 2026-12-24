@@ -53,6 +53,8 @@ from backend.evaluation.experiments import (
 )
 from backend.evaluation.golden import GoldenDataset
 from backend.evaluation.harness import (
+    CLASSES,
+    RANKER_ERRORS,
     EvaluationRun,
     Ranker,
     _latency,
@@ -72,6 +74,7 @@ from backend.evaluation.metrics import EvaluationInputError
 from backend.evaluation.splits import load_development
 from backend.ingestion.chunking_strategies import ChunkingConfig
 from backend.ingestion.pdf_extractor import write_json_atomic
+from backend.ingestion.schema import bounded_text
 from backend.retrieval import HybridRetriever, LexicalRetriever, SemanticRetriever
 
 logger = logging.getLogger("backend.evaluation.hybrid_comparison")
@@ -190,7 +193,80 @@ def targets(configs: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
             for name, config in configs.items()
         }
         for qid in TARGETS
+        if all(qid in c["per_query"] for c in configs.values())
     }
+
+
+BASELINE_KS = (5, 10, 20)
+BASELINE_METRICS = (
+    "precision", "hit", "mrr", "requirement_recall", "essential_coverage",
+    "requirement_satisfaction", "evidence_complete",
+)  # fmt: skip
+
+
+def _bad_baseline(problem: str) -> EvaluationInputError:
+    return EvaluationInputError(
+        bounded_text(
+            f"--baseline is not a usable AFT-015 step 4 experiments report: {problem}",
+            500,
+        )
+    )
+
+
+def _number(value: Any) -> bool:
+    return type(value) in (int, float)  # bool excluded
+
+
+def validate_baseline(baseline: Any, dataset: GoldenDataset) -> None:
+    """Check an AFT-015 step 4 report before any model or database work.
+
+    Raises:
+        EvaluationInputError: A missing field, a wrong type, a missing
+            ``unfiltered-k5/10/20`` configuration or metric, or query ids
+            that differ from the development dataset.
+    """
+    if not isinstance(baseline, dict):
+        raise _bad_baseline("the top level must be a JSON object")
+    if not isinstance(baseline.get("generated_at"), str):
+        raise _bad_baseline("'generated_at' must be a string")
+    configs = baseline.get("configurations")
+    if not isinstance(configs, dict):
+        raise _bad_baseline("'configurations' must be an object")
+    expected_ids = {q.query_id for q in dataset.queries}
+    for k in BASELINE_KS:
+        name = f"unfiltered-k{k}"
+        config = configs.get(name)
+        if not isinstance(config, dict):
+            raise _bad_baseline(f"configuration '{name}' is missing")
+        aggregate = config.get("aggregate")
+        if not isinstance(aggregate, dict):
+            raise _bad_baseline(f"'{name}.aggregate' must be an object")
+        missing = [m for m in BASELINE_METRICS if not _number(aggregate.get(m))]
+        if missing:
+            raise _bad_baseline(f"'{name}.aggregate' lacks numeric {missing}")
+        classes = config.get("classes")
+        if not isinstance(classes, dict) or not isinstance(
+            classes.get("complete"), list
+        ):
+            raise _bad_baseline(f"'{name}.classes.complete' must be a list")
+        per_query = config.get("per_query")
+        if not isinstance(per_query, dict):
+            raise _bad_baseline(f"'{name}.per_query' must be an object")
+        if set(per_query) != expected_ids:
+            extra = sorted(set(per_query) - expected_ids)[:5]
+            absent = sorted(expected_ids - set(per_query))[:5]
+            raise _bad_baseline(
+                f"'{name}' query ids differ from the development dataset "
+                f"(unexpected {extra}, missing {absent})"
+            )
+        for qid, entry in per_query.items():
+            retrieved = entry.get("retrieved") if isinstance(entry, dict) else None
+            if not isinstance(retrieved, list) or not all(
+                isinstance(c, str) for c in retrieved
+            ):
+                raise _bad_baseline(
+                    f"'{name}.per_query.{qid}.retrieved' must be a list of ids"
+                )
 
 
 def historical_check(
@@ -212,8 +288,9 @@ def historical_check(
             "differing_queries": differing,
             "complete_then": len(old["classes"]["complete"]),
             "complete_now": len(new["classes"]["complete"]),
-            "aggregate_identical": all(
-                old["aggregate"][m] == new["aggregate"][m] for m in old["aggregate"]
+            "aggregate_identical": new["aggregate"] is not None
+            and all(
+                old["aggregate"][m] == new["aggregate"][m] for m in BASELINE_METRICS
             ),
         }
     return out
@@ -240,8 +317,7 @@ def run_comparison(
             method, semantic=semantic, lexical=lexical, hybrid=hybrid,
             chunk_set_id=chunk_set_id, conn=conn,
         )  # fmt: skip
-        for query in dataset.queries[:WARMUP]:
-            ranker(query.query, k)
+        warmup_failures = warm_up(ranker, dataset, k)
         run = evaluate(dataset, ranker, evidence, k=k, depth=max(DEPTH, k))
         configs[name] = {
             "method": method,
@@ -249,7 +325,13 @@ def run_comparison(
             "depth": max(DEPTH, k),
             "candidate_k": CANDIDATE_K if method == "hybrid" else None,
             "rank_constant": RANK_CONSTANT if method == "hybrid" else None,
-            **summarize_run(run),
+            "queries": {
+                "attempted": len(run.outcomes),
+                "scored": len(run.scored),
+                "failed": len(run.outcomes) - len(run.scored),
+            },
+            "warmup_failures": warmup_failures,
+            **summarize(run),
             "returned": {
                 "fewer_than_k": sorted(
                     o.query_id for o in run.scored if len(o.retrieved) < k
@@ -257,10 +339,61 @@ def run_comparison(
                 "zero": sorted(o.query_id for o in run.scored if not o.retrieved),
             },
             "navigation": navigation(run, classes),
-            "context": context_size(run, chunk_tokens, chunk_chars),
-            "latency_ms": _latency(run),
+            "context": (
+                context_size(run, chunk_tokens, chunk_chars)
+                if run.scored
+                else {
+                    "bge_tokens": None,
+                    "characters": None,
+                    "note": "unavailable: no scored queries",
+                }
+            ),  # fmt: skip
+            "latency_ms": _latency(run),  # a stage is None without samples
         }
     return configs
+
+
+def warm_up(ranker: Ranker, dataset: GoldenDataset, k: int) -> list[dict[str, str]]:
+    """Unscored warm-up requests. An expected per-query failure (the harness's
+    ``RANKER_ERRORS``) is recorded and the scored run still happens, where
+    the same failure is classified per query; anything else propagates."""
+    failures = []
+    for query in dataset.queries[:WARMUP]:
+        try:
+            ranker(query.query, k)
+        except RANKER_ERRORS as error:
+            failures.append(
+                {
+                    "query_id": query.query_id,
+                    "error": bounded_text(f"{type(error).__name__}: {error}", 300),
+                }
+            )
+    return failures
+
+
+def summarize(run: EvaluationRun) -> dict[str, Any]:
+    """``summarize_run``, or, when no query was scored, the same shape with
+    unavailable (``None``) metrics: never a measured zero."""
+    if run.scored:
+        return summarize_run(run)
+    return {
+        "aggregate": None,
+        "by_category": {},
+        "by_difficulty": {},
+        "classes": {
+            c: [o.query_id for o in run.outcomes if o.classification == c]
+            for c in CLASSES
+        },
+        "per_query": {
+            o.query_id: {
+                "classification": o.classification,
+                "unsatisfied_essential_at_k": list(o.unsatisfied_essential_at_k),
+                "satisfied_at_rank": dict(o.satisfied_at_rank),
+                "retrieved": list(o.retrieved),
+            }
+            for o in run.outcomes
+        },
+    }
 
 
 def render(report: Mapping[str, Any]) -> str:
@@ -286,6 +419,12 @@ def render(report: Mapping[str, Any]) -> str:
     for name, c in configs.items():
         a = c["aggregate"]
         complete = len(c["classes"]["complete"])
+        if a is None:
+            lines.append(
+                f"| {name} | unavailable: 0 of {c['queries']['attempted']} queries "
+                "scored | – | – | – | – | – | – | – | – |"
+            )
+            continue
         lines.append(
             f"| {name} | {complete}/{n} ({complete / n:.1%}) | {f(a['precision'])} | "
             f"{f(a['hit'])} | {f(a['mrr'])} | {f(a['requirement_recall'])} | "
@@ -301,15 +440,29 @@ def render(report: Mapping[str, Any]) -> str:
     ]
     for name, c in configs.items():
         counts = ", ".join(f"{k} {len(v)}" for k, v in c["classes"].items() if v)
-        r, nav, t = c["returned"], c["navigation"], c["context"]["bge_tokens"]
-        lat = c["latency_ms"]
+        r, nav = c["returned"], c["navigation"]
+        tokens = c["context"]["bge_tokens"] or {}
+        total = c["latency_ms"]["total_ms"] or {}
+        database = c["latency_ms"]["database_ms"] or {}
         lines.append(
             f"| {name} | {counts} | {len(r['fewer_than_k'])} / {len(r['zero'])} | "
             f"{nav['chunks']}/{nav['retrieved_chunks']} ({len(nav['queries_affected'])}) | "
-            f"{f(t['median'])} / {f(t['p95'])} | {f(lat['total_ms']['median'])} / "
-            f"{f(lat['total_ms']['p95'])} | {f(lat['database_ms']['median'])} / "
-            f"{f(lat['database_ms']['p95'])} |"
+            f"{f(tokens.get('median'))} / {f(tokens.get('p95'))} | "
+            f"{f(total.get('median'))} / {f(total.get('p95'))} | "
+            f"{f(database.get('median'))} / {f(database.get('p95'))} |"
         )
+    failing = {
+        name: (c["queries"], len(c["warmup_failures"]))
+        for name, c in configs.items()
+        if c["queries"]["failed"] or c["warmup_failures"]
+    }
+    if failing:
+        lines += ["", "## Failures", ""]
+        for name, (q, warm) in failing.items():
+            lines.append(
+                f"- **{name}:** {q['failed']} of {q['attempted']} queries failed "
+                f"(scored {q['scored']}); {warm} warm-up failure(s)"
+            )
     lines += ["", "## Improvements and regressions (evidence complete)", ""]
     for key, v in report["comparison"].items():
         lines.append(
@@ -351,7 +504,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     logging.basicConfig(level=logging.WARNING)
     try:
         return _run(args)
-    except _EXPECTED + (json.JSONDecodeError,) as error:
+    except _EXPECTED + RANKER_ERRORS + (json.JSONDecodeError,) as error:
         # Class and SQLSTATE only for database errors: no server message,
         # parameters, connection details or document text.
         logger.error("%s: %s", type(error).__name__, _describe(error))
@@ -364,8 +517,9 @@ def _run(args: argparse.Namespace) -> int:
         if args.baseline is None
         else json.loads(args.baseline.read_text(encoding="utf-8"))
     )  # read first: a bad path fails before the model or the database
-
     dataset, dataset_sha = load_development()
+    if baseline is not None:
+        validate_baseline(baseline, dataset)  # before the model and the database
     service = EmbeddingService.load("bge-small", offline=True)
     semantic = SemanticRetriever(service)
     lexical = LexicalRetriever()
