@@ -4,8 +4,9 @@
 callable returning ranked chunks), scores it with ``metrics`` and classifies
 it. The harness knows nothing about how ranking works: ``semantic_ranker``
 adapts the AFT-014 ``SemanticRetriever``; ``lexical_ranker`` and
-``hybrid_ranker`` adapt the AFT-016 retrievers; reranking (AFT-017) only
-needs another adapter.
+``hybrid_ranker`` adapt the AFT-016 retrievers; ``reranked_ranker`` adapts
+the AFT-017 retrieve-then-rerank pipeline (its diagnostic depth D is the
+reranked candidate pool, so "ranking miss" means "in the pool, below K").
 
 Each query is ranked twice: at K (the scored run, also used for latency) and
 at a deeper diagnostic depth D, only to tell ranking misses from evidence that
@@ -65,6 +66,7 @@ from backend.retrieval import (
     HybridRetriever,
     LexicalRequest,
     LexicalRetriever,
+    RerankedRetriever,
     RetrievalError,
     RetrievalRequest,
     SemanticRetriever,
@@ -213,6 +215,37 @@ def hybrid_ranker(
         return Ranking(
             chunks=tuple(_ranked(r.rank, r.source) for r in response.results),
             timings=_timings(response.timings),
+        )
+
+    return rank
+
+
+def reranked_ranker(
+    retriever: RerankedRetriever,
+    *,
+    request: Callable[[str], RetrievalRequest | HybridRequest],
+    candidate_depth: int,
+    conn: psycopg.Connection,
+) -> Ranker:
+    """Rank with AFT-017 retrieve-then-rerank. ``request(query)`` builds the
+    base request (its ``top_k`` is the retrieval depth); the candidate pool is
+    fixed for every ``top_k``, so a deeper run's top K is the K run, and the
+    harness's diagnostic depth must not exceed ``candidate_depth`` (deeper
+    ranks do not exist: the pool is the whole reranked list)."""
+
+    def rank(query: str, top_k: int) -> Ranking:
+        response = retriever.search(
+            request(query), top_k=top_k, candidate_depth=candidate_depth, conn=conn
+        )
+        return Ranking(
+            chunks=tuple(_ranked(r.rank, r.source) for r in response.results),
+            timings={
+                "encoding_ms": response.timings.encoding_ms,
+                "database_ms": response.timings.database_ms,
+                "retrieval_ms": response.timings.retrieval_ms,
+                "rerank_ms": response.timings.rerank_ms,
+                "total_ms": response.timings.total_ms,
+            },
         )
 
     return rank
@@ -374,12 +407,20 @@ def _group(run: EvaluationRun, key: str) -> dict[str, Any]:
     return {name: aggregate(items) for name, items in sorted(groups.items())}
 
 
+RERANK_STAGES = ("retrieval_ms", "rerank_ms")
+"""Extra stages reported only by reranked rankers (AFT-017)."""
+
+
 def _latency(run: EvaluationRun) -> dict[str, Any]:
+    """Median/P95 per stage. The AFT-017 reranking stages appear only when a
+    ranker reported them, so earlier reports keep their exact shape."""
     out = {}
-    for stage in ("encoding_ms", "database_ms", "total_ms"):
+    for stage in ("encoding_ms", "database_ms", "total_ms", *RERANK_STAGES):
         samples = [
             o.timings[stage] for o in run.scored if o.timings.get(stage) is not None
         ]
+        if stage in RERANK_STAGES and not samples:
+            continue
         out[stage] = summarize(samples) if samples else None
     return out
 

@@ -4354,7 +4354,7 @@ retained. Hybrid retrieval is not the production default.
 **Deferred work** (not in AFT-016; each needs its own approval): lexical
 retrieval for natural-language questions, e.g. OR-style query construction,
 BM25-style weighting, keyword extraction or query rewriting; reranking is
-AFT-017.
+AFT-017 (see Cross-Encoder Reranking).
 
 **Limitations:** one publication; English stemming only; 30 questions (one
 question is 0.033) and a single run; local single-user latency; context
@@ -4375,6 +4375,365 @@ Each configuration reports attempted, scored and failed query counts; when
 no query is scored, metrics, latency and context size are `null`
 ("unavailable"), never zero. It exits 1 when a configuration has a
 retrieval error or missing evidence; the report is still written.
+
+## Cross-Encoder Reranking (AFT-017)
+
+A **bi-encoder** (the AFT-011 embedding model) encodes the query and each
+chunk separately and compares vectors, so chunks can be embedded once in
+advance. A **cross-encoder** reads the query and one passage together,
+`[CLS] query [SEP] passage [SEP]`, so every query token attends to every
+passage token, and outputs one relevance score for the pair. That is more
+precise, but costs a full transformer pass per candidate at query time, so
+it can only reorder a short list that a retriever already produced.
+
+| Component | Module | Role |
+| --- | --- | --- |
+| `RerankingService` | `retrieval/reranking.py` | one pinned cross-encoder, loaded once; validates, scores and orders candidates |
+| `RerankedRetriever` | `retrieval/reranked.py` | an unchanged `SemanticRetriever` or `HybridRetriever`, then reranking |
+| `reranked_ranker` | `evaluation/harness.py` | the AFT-015 harness adapter |
+| comparison CLI | `evaluation/reranking_comparison.py` | the development evaluation below |
+
+### Model configuration
+
+| Setting | Value |
+| --- | --- |
+| Model | `cross-encoder/ms-marco-MiniLM-L6-v2` (BERT, 6 layers, 384 hidden; `BertForSequenceClassification`, 1 label) |
+| Revision | `233902d25c440f23af6f7d6e94d2946bac0bee0a` (the Hub's `main` on 2026-12-24, verified through the Hub API) |
+| Base model (model card) | `cross-encoder/ms-marco-MiniLM-L12-v2`; that is why `config.json` names the L-12 model in `_name_or_path` |
+| Loading | CPU, `trust_remote_code=False`, `use_safetensors=True`, `local_files_only` (offline by default) |
+| Output | raw logit (activation `Identity`, checked at load and before every call) |
+| Effective sequence limit | 512 tokens for the **whole pair**, special tokens included (`max_length=512` = `max_position_embeddings`) |
+| Tokenizer | `BertTokenizer`, vocabulary 30,522, lower-casing, truncation side right |
+| Batch size | 16 (experimental starting value; explicit batches) |
+| Candidates per request | at most 100 |
+
+Scores are **relevance logits, not calibrated probabilities**: unbounded
+(about −11 to +10 on this data), higher means more relevant to *this*
+query, and they are comparable only within one query.
+
+**Licensing.** The model card's front matter at the pinned revision states
+`license: apache-2.0` and training on the MS MARCO Passage Ranking task
+(`sentence-transformers/msmarco`). That is the **model's stated license**.
+**Unresolved:** the MS MARCO terms say the datasets "are intended for
+non-commercial research purposes only" and are provided without any
+license or other intellectual-property rights. Whether those terms affect
+use or redistribution of a model trained on the data, and whether
+redistributing the weights (for example inside a container image) has
+other requirements, is **not settled here**. It needs qualified review
+before any production or commercial deployment (see Licensing and the
+preliminary licensing review). Nothing here is legal advice.
+
+Download once with network access (the evaluation and tests then run
+offline):
+
+```bash
+# From backend/, a separate process without HF_HUB_OFFLINE
+uv run --group embeddings python -c "from sentence_transformers import CrossEncoder; CrossEncoder('cross-encoder/ms-marco-MiniLM-L6-v2', revision='233902d25c440f23af6f7d6e94d2946bac0bee0a', device='cpu', model_kwargs={'use_safetensors': True})"
+```
+
+### How a rerank works
+
+1. **Validation** before the model runs:
+   - The query follows the lexical and hybrid rules: a non-empty string of
+     at most 1,000 characters with no NUL characters.
+   - `top_k` is between 1 and 100, and `batch_size` between 1 and 256.
+   - Candidates must be `RerankCandidate`s in retrieval order (strictly
+     increasing ranks) and from one chunk set. A duplicate
+     `(chunk_set_id, chunk_id)` is **rejected**. Empty or oversized text is
+     rejected.
+2. **Token budget.**
+   - Each `(query, passage)` pair is counted exactly with the model's own
+     tokenizer, including special tokens and without truncation.
+   - If **any pair exceeds 512 tokens, the whole request is rejected**
+     (`RerankTokenLimitError`, giving the candidate index and token count,
+     never the text). Nothing is truncated or skipped, and there is no
+     fallback to the retrieval order.
+   - At construction, a probe checks that the counter agrees with the
+     model's own preprocessing, and that a pair of exactly 512 tokens
+     reaches the model whole.
+3. **Scoring** in explicit batches. The output must contain exactly one
+   finite number per pair.
+4. **Order:** score descending, then original retrieval rank, then chunk
+   key, which is a total order. The result is at most `top_k` results.
+   - Every candidate is scored; `top_k` only limits the output.
+   - An empty candidate list returns no results without running the model.
+
+Each result keeps the **complete original result object**
+(`RetrievedChunk` or `HybridChunk`, including hybrid's per-method ranks and
+scores), the retrieval rank and score, and the `ChunkSource` citation
+metadata. `RerankedResponse.retrieval` holds the base response unchanged.
+
+`RerankedRetriever.search` validates `top_k ≤ candidate_depth ≤ request.top_k`,
+then:
+- calls the base retriever unchanged, so its SQL, filters, snapshot, space
+  checks and embeddings all apply;
+- reranks the first `candidate_depth` results;
+- verifies that every result is a unique candidate from the selected
+  collection.
+
+It never re-embeds anything or changes stored data. No migration is needed.
+
+```python
+from backend.embeddings import EmbeddingService
+from backend.retrieval import (
+    RerankedRetriever, RerankingService, RetrievalRequest, SemanticRetriever,
+)
+
+embedder = EmbeddingService.load("bge-small")             # offline, loaded once
+reranker = RerankingService.load(batch_size=16)            # offline, loaded once
+retriever = RerankedRetriever(SemanticRetriever(embedder), reranker)
+response = retriever.search(
+    RetrievalRequest(query="How is the Turn and Lunge performed?",
+                     chunk_set_id=47, space_fingerprint=embedder.fingerprint,
+                     top_k=20),             # initial retrieval depth
+    candidate_depth=20,                     # reranked pool (default: retrieval depth)
+    top_k=5,                                # final results
+)
+for r in response.results:
+    print(r.rank, round(r.rerank_score, 2), r.candidate.retrieval_rank,
+          r.source.chunk_id, [p.label for p in r.source.page_labels])
+```
+
+Hybrid works the same with a `HybridRetriever` and a `HybridRequest`, whose
+`top_k` is the number of fused candidates. **Semantic retrieval without
+reranking remains the default**; nothing calls the reranker unless asked
+to.
+
+Security: no new dependency, because `CrossEncoder` is part of the
+existing `sentence-transformers`. The model is pinned, loaded offline,
+safetensors only, with no remote code. Retrieved text is untrusted and
+only tokenized and scored. Logs and errors contain counts, indexes and
+model ids, never query or chunk text. Load errors keep only the exception
+type, with no paths or tokens.
+
+### Development evaluation (30 questions, chunk set 47, 2026-12-24)
+
+```bash
+# From backend/, PG* variables in the environment (see Semantic Retrieval)
+HF_HUB_OFFLINE=1 uv run --group embeddings python -m backend.evaluation.reranking_comparison \
+    --baseline ../reports/evaluation/<AFT-016 hybrid-comparison>.json
+```
+
+How it runs:
+- **Scope:** the development split only; the holdout file was never opened,
+  as verified by an audit hook. The AFT-015 metric definitions are
+  unchanged.
+- **Hybrid settings:** `candidate_k = 20` per method and `rank_constant = 60`.
+- **Diagnostic depth:** a reranked configuration's diagnostic depth D is its
+  candidate pool. The pool is never enlarged for the harness, so
+  `ranking_miss` means "in the pool, cut by K".
+- **Memo:** quality runs use an evaluation-only memo keyed by the query and
+  the exact candidate list (105 scorings, 72 reuses). The memo is not part
+  of the production path.
+- **Latency:** comes from a separate **uncached** pass of the real request
+  path after 2 warm-ups. Its final rankings were **identical** to the
+  memoized ones for every comparable question. Comparable means the quality
+  run actually ranked it: 19 at 10 → 5 and 10 elsewhere. Rejected questions
+  are excluded and reported. Equivalence is never claimed when nothing is
+  comparable.
+
+The historical check against the AFT-016 report compares exact ordered
+rankings at the same K, question by question, and then the aggregates. It is
+identical for semantic K = 5/10/20 and for hybrid's top 10 of 20 fused
+candidates, with 30 comparable questions each.
+
+Two kinds of comparison are marked **unavailable**, never "identical":
+- a question that either run failed, lacked evidence for or omitted;
+- an aggregate that is `null` in either report.
+
+In either case `verified` is false, and the CLI exits 1.
+
+**Summary.** Each configuration attempted all 30 development questions.
+Combined latency comes from the real request path: for semantic
+configurations the scored run, for reranked ones the separate uncached pass
+over the successfully reranked questions.
+
+| Configuration | Attempted | Scored | Token-budget rejections | Other errors | Complete (of 30) | Complete (of scored) | Combined latency ms, median / P95 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| Semantic K=5 | 30 | 30 | – | 0 | 21/30 | 21/30 | 29.6 / 39.9 |
+| Semantic K=10 | 30 | 30 | – | 0 | 25/30 | 25/30 | 30.1 / 42.9 |
+| Semantic K=20 | 30 | 30 | – | 0 | 28/30 | 28/30 | 29.2 / 40.3 |
+| Semantic + rerank 10 → 5 | 30 | 19 | 11 | 0 | 16/30 | 16/19 | 720.8 / 1,154.0 (n=19) |
+| Semantic + rerank 20 → 5 | 30 | 10 | 20 | 0 | 9/30 | 9/10 | 1,404.7 / 2,680.5 (n=10) |
+| Semantic + rerank 20 → 10 | 30 | 10 | 20 | 0 | 9/30 | 9/10 | 1,387.3 / 2,566.3 (n=10) |
+| Hybrid + rerank 20 → 10 | 30 | 10 | 20 | 0 | 9/30 | 9/10 | 1,396.9 / 2,767.8 (n=10) |
+
+How the metrics are counted:
+- **Completeness** is reported against all 30 questions (a rejected
+  question counts as not complete) and against the scored questions.
+- **Every other quality metric** in the next table (P@K, Hit@K, MRR@K,
+  recall, coverage, satisfaction, supporting coverage, attribution) is
+  calculated **only on successfully scored questions**, using the unchanged
+  AFT-015 definitions.
+
+| Configuration | Pool | K | Complete | P@K | Hit@K | MRR@K | Req. recall | Ess. coverage | Req. satisfaction | Supporting | Attribution |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Semantic | – | 5 | 21/30 | 0.260 | 0.867 | 0.811 | 0.797 | 0.797 | 0.797 | 0.600 (n=5) | 1.000 (n=30) |
+| Semantic | – | 10 | 25/30 | 0.147 | 0.900 | 0.817 | 0.867 | 0.867 | 0.867 | 0.800 (n=5) | 1.000 (n=30) |
+| Semantic | – | 20 | 28/30 | 0.078 | 0.967 | 0.822 | 0.950 | 0.950 | 0.950 | 1.000 (n=5) | 1.000 (n=30) |
+| Semantic + rerank | 10 | 5 | **16/30** (11 rejected) | 0.274 | 0.895 | 0.895 | 0.895 | 0.888 | 0.842 | 0.500 (n=2) | 1.000 (n=19) |
+| Semantic + rerank | 20 | 5 | **9/30** (20 rejected) | 0.300 | 0.900 | 0.900 | 0.900 | 0.900 | 0.900 | 0.500 (n=2) | 1.000 (n=10) |
+| Semantic + rerank | 20 | 10 | **9/30** (20 rejected) | 0.180 | 0.900 | 0.900 | 0.900 | 0.900 | 0.900 | 1.000 (n=2) | 1.000 (n=10) |
+| Hybrid + rerank | 20 fused | 10 | **9/30** (20 rejected) | 0.180 | 0.900 | 0.900 | 0.900 | 0.900 | 0.900 | 1.000 (n=2) | 1.000 (n=10) |
+
+Rejected questions are `retrieval_error`s. Every metric except
+completeness averages over **scored** questions only (19 or 10), so the
+reranked metric rows are not comparable with the 30-question rows.
+
+| Configuration | Retrieval ms (median / P95) | Reranking ms | Combined ms | Uncached samples | Context (BGE tokens, median) |
+| --- | --- | --- | --- | ---: | ---: |
+| Semantic K=5 / 10 / 20 | 29.6 / 39.9 · 30.1 / 42.9 · 29.2 / 40.3 | – | same | 30 | 913 / 1,871 / 3,709 |
+| Semantic + rerank 10 → 5 | 32.1 / 39.9 | **682.6 / 1,122.8** | 720.8 / 1,154.0 | 19 | 934 |
+| Semantic + rerank 20 → 5 | 40.3 / 46.2 | **1,368.9 / 2,638.7** | 1,404.7 / 2,680.5 | 10 | 948 |
+| Semantic + rerank 20 → 10 | 35.7 / 39.8 | 1,349.4 / 2,528.5 | 1,387.3 / 2,566.3 | 10 | 1,940 |
+| Hybrid + rerank 20 → 10 | 37.0 / 47.4 | 1,354.7 / 2,728.7 | 1,396.9 / 2,767.8 | 10 | 1,923 |
+
+Latency notes:
+- The figures are for a local CPU and a single run.
+- Reranked latency covers only the questions that were not rejected. Their
+  pools contain no table-of-contents chunks, and contents chunks are the
+  longest passages, so the true cost with those pages would be higher.
+- Rejected requests fail during validation, before inference.
+- Your notebook (5 AFT-010 questions) measured +1,044 ms median at 10 and
+  +2,429 ms at 20 candidates. That is the same order of magnitude.
+
+### Failure analysis
+
+Each essential requirement of a reranked question gets exactly one class.
+They are computed with the unchanged AFT-015 coverage logic over the whole
+candidate pool:
+- **absent from the pool:** zero coverage;
+- **partially in the pool:** some, but not full, coverage;
+- **below K:** fully covered in the pool, but only below K after reranking;
+- **in K:** fully covered within K.
+
+A question takes its worst requirement's class. A multi-evidence question
+can have requirements in different classes. "Ranked lower" counts only
+requirements that stay within K, so a requirement pushed below K is counted
+once, as "removed by cutoff".
+
+- **The token budget dominates.**
+  - The whole-request rejection (approved: no truncation, skipping or
+    fallback) refused **11/30** questions with 10 candidates and **20/30**
+    with 20. The rejected pairs were 667–887 tokens.
+  - **Cause:** all 77 chunks over 450 reranker tokens are
+    **table-of-contents** chunks. Their raw text keeps dot leaders
+    (`.........`), and every dot is a token.
+  - Every other eligible chunk has at most 382 tokens, and development
+    queries at most 26. So any pair without a contents chunk is at most 411
+    tokens, and **contents chunks are the only cause of rejection**.
+  - The embedding path does not hit this, because AFT-011 normalization-v1
+    replaces dot leaders in contents chunks before embedding. The reranker
+    is given the raw citation text, as the story specifies.
+- **The questions that were reranked improved.** Each row compares the
+  same pool in retrieval order with the reranked order, at the same K:
+
+  | Configuration | Questions reranked | Complete before → after | Improved | Regressed |
+  | --- | ---: | --- | --- | --- |
+  | 10 → 5 | 19 | 15 → 16 | d020, d028 | d008 (an essential chunk moved from rank 2 to rank 7) |
+  | 20 → 5 | 10 | 7 → 9 | d017, d020 | none |
+  | 20 → 10 | 10 | 8 → 9 | d017 | none |
+  | hybrid 20 → 10 | 10 | 8 → 9 | d017 | none |
+
+  Every other "regression" against the semantic baseline is a rejected
+  question. Rankings that got worse but stayed within K: d030, and d012 at
+  10 → 5.
+- **Depth 10 vs 20 (K=5):**
+  - 20 candidates bring d017's evidence into the pool; at 10 it is absent.
+  - But 20 candidates also include more contents pages, so 9 more questions
+    are rejected.
+  - Evidence absent from the pool (zero coverage): d004 and d017 at 10;
+    d004 at 20. No question had partial coverage within its pool.
+- **Multi-evidence (11 questions):** of those reranked, complete in
+  retrieval order → reranked was 4 → 6 of 7 at 10 → 5 (d020, d028), 3 → 4
+  of 5 at 20 → 5 (d020), and 4 → 4 of 5 at K = 10. That is a small,
+  favourable signal on very few questions.
+- **Navigation pages:** the reranked top K held no contents or index chunks
+  (semantic K=5 holds 10). This **cannot be read as a reranking benefit**:
+  every pool that contained a contents chunk was rejected, so only pools
+  without them were reranked.
+- **Distractors:** in no reranked pool did a chunk without mapped evidence
+  outscore the best evidence chunk. Distractors ranked first only where the
+  pool had no evidence at all:
+  - d004 at 10 and 20;
+  - d017 at 10.
+
+  Example: for d004 at 20 → 5, rank 1 is the Turn and Lunge chunk
+  (retrieval rank 20, logit 4.35), which has no mapped evidence for the
+  question.
+- **d004 and d010:**
+  - d004's evidence is absent from both pools, so reranking cannot help;
+    it is still a retrieval or wording problem.
+  - d010 was rejected by the token budget in every reranked configuration.
+    Its second requirement is not in semantic's top 20 either.
+- **Hybrid + rerank** gave the same completeness as semantic + rerank 20 →
+  10 on the same 10 questions.
+
+**Trade-off:**
+- Where reranking ran, it added +1 to +2 complete questions out of 10–19,
+  at about **+0.7 s median / +1.1 s P95** with 10 candidates and **+1.35 s
+  median / +2.6 s P95** with 20.
+- Retrieval itself takes about 30 ms, so that is roughly 20–45 times the
+  retrieval latency.
+- As configured, reranking also **fails for one to two thirds** of the
+  development questions.
+
+### Recommendation and limitations
+
+**Recommendation: defer.** Do not enable reranking, and do not offer it as
+an option yet.
+- As configured, it rejects 11–20 of 30 development questions, every time
+  because of table-of-contents chunks in the pool.
+- On the questions it could rerank, the gain is small (one to two
+  questions), on single-digit samples, at 20–45 times the retrieval
+  latency on CPU.
+- **Semantic retrieval without reranking stays the default.** No default
+  was changed.
+
+**Deferred work: the combined query-passage token budget.**
+- Pairs over 512 tokens reject the whole request. This is approved
+  behaviour: no truncation, no skipped candidates, no fallback.
+- As a result, any pool containing a table-of-contents chunk cannot be
+  reranked. That is 11 of 30 development questions at 10 candidates, and
+  20 of 30 at 20.
+- AFT-017 deliberately adds **no truncation, rechunking or filtering
+  policy**. Choosing one is deferred to a separately approved story.
+
+Possible follow-ups (each needs approval; none is implemented):
+1. Score the passage text with the existing, deterministic AFT-011
+   normalization-v1 dot-leader replacement, instead of the raw citation
+   text. Citations would still use the original text.
+2. Rerank pools retrieved with the existing `content_class` filter
+   (narrower retrieval, not skipping).
+3. Re-evaluate on development data after either change. Separately, review
+   the MS MARCO licensing question.
+
+Limitations:
+- **The questions:** 30 questions on one publication, in a single run (one
+  question is 0.033). The reranked subsets are 10–19 questions, and they
+  are not a random sample: they exclude pools with contents pages.
+- **The model:** trained on MS MARCO web-search queries, which is a domain
+  shift for Army doctrine. English only. 512-token pair limit.
+- **Latency:** measured on local CPU only.
+- **Licensing:** the training-data and redistribution questions above are
+  unresolved.
+- **Test coverage:** the CLI's end-to-end path is exercised by the real
+  run. Its analysis functions, the memo and its safeguards have unit tests.
+  Full suite (database and real-model tests enabled): 1,672 passed,
+  0 failed, 71 skipped (no sample PDF), 91% coverage.
+- **Fresh vs replayed results:** the evaluation above is the fresh
+  real-model run of 2026-12-24.
+  - Code-review corrections C9–C13 changed only the CLI's analysis
+    (comparable-only equivalence, four requirement classes, exact
+    historical comparison, null aggregates).
+  - They were verified by **replaying** the corrected analysis on that
+    run's saved rankings, pools and scores. No model was rerun.
+  - The replay left every quality metric and ranking unchanged. Its one
+    changed count: d008 is now only "removed by cutoff".
+  - The memoized-versus-uncached equivalence was **not** independently
+    recomputed after the corrections. The fresh run's comparison found no
+    differences, and the replay re-applies the comparable-only rule to that
+    result.
 
 ## Frontend
 
@@ -4418,6 +4777,12 @@ What this means:
   includes PyMuPDF, the exact deployed version's source must be available.
 - **Already applied before this change.** AFT-003 already depended on PyMuPDF, so
   adopting PyMuPDF4LLM does not change the license situation.
+- **Models (AFT-010, AFT-011, AFT-017).** The model cards at the pinned
+  revisions state MIT for BGE Small, and Apache-2.0 for all-MiniLM-L6-v2
+  and `cross-encoder/ms-marco-MiniLM-L6-v2`. The cross-encoder was trained
+  on MS MARCO, whose terms say "non-commercial research purposes only".
+  Whether that affects use or redistribution of the trained model is
+  **unresolved** (see Cross-Encoder Reranking).
 - **The publication.** ATP 7-22.02 is marked "Approved for public release;
   distribution is unlimited". Publications and generated data are still kept out
   of Git.
