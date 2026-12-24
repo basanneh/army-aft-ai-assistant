@@ -265,6 +265,40 @@ def _ms(seconds: float) -> float:
     return seconds * 1000.0
 
 
+def _require_idle(conn: psycopg.Connection) -> None:
+    if conn.closed or conn.info.transaction_status != psycopg.pq.TransactionStatus.IDLE:
+        raise RetrievalError(
+            "the connection must be open and idle (no transaction in progress)"
+        )
+
+
+def semantic_rows(
+    cur: psycopg.Cursor,
+    request: RetrievalRequest,
+    query_vector: str,
+    service_fingerprint: str,
+) -> tuple[RetrievalCollection, list[dict[str, Any]]]:
+    """Schema, collection and space checks, then the exact search, inside the
+    caller's read-only transaction (AFT-016 reuses it for hybrid search)."""
+    _check_schema(cur)
+    cur.execute(
+        COLLECTION_SQL,
+        {
+            "chunk_set_id": request.chunk_set_id,
+            "fingerprint": request.space_fingerprint,
+        },
+        prepare=False,
+    )
+    collection = _check_collection(cur.fetchone(), request, service_fingerprint)
+    # Never server-side prepared (as every statement here): a prepared
+    # search can switch to a generic plan, which cannot drop the
+    # "IS NULL OR" filters and was measured at 12-70 ms (nested loop)
+    # instead of about 3 ms (hash join) on a reused connection.
+    # Values stay bound parameters.
+    cur.execute(SEARCH_SQL, search_parameters(request, query_vector), prepare=False)
+    return collection, cur.fetchall()
+
+
 class SemanticRetriever:
     """Exact cosine-distance retrieval with one reused embedding service.
 
@@ -317,13 +351,8 @@ class SemanticRetriever:
                 f"requested {request.space_fingerprint}; vectors from different "
                 "spaces are not comparable, even with equal dimensions"
             )
-        if conn is not None and (
-            conn.closed
-            or conn.info.transaction_status != psycopg.pq.TransactionStatus.IDLE
-        ):
-            raise RetrievalError(
-                "the connection must be open and idle (no transaction in progress)"
-            )
+        if conn is not None:
+            _require_idle(conn)
 
         t = time.perf_counter()
         query_vector = _vector_literal(self._service.embed_query(request.query))
@@ -376,25 +405,7 @@ class SemanticRetriever:
     ) -> tuple[RetrievalCollection, list[dict[str, Any]], float]:
         t = time.perf_counter()
         with _sanitized(RetrievalDatabaseError), read_only_transaction(conn) as cur:
-            _check_schema(cur)
-            cur.execute(
-                COLLECTION_SQL,
-                {
-                    "chunk_set_id": request.chunk_set_id,
-                    "fingerprint": request.space_fingerprint,
-                },
-                prepare=False,
+            collection, rows = semantic_rows(
+                cur, request, query_vector, self._service.fingerprint
             )
-            collection = _check_collection(
-                cur.fetchone(), request, self._service.fingerprint
-            )
-            # Never server-side prepared (as every statement here): a prepared
-            # search can switch to a generic plan, which cannot drop the
-            # "IS NULL OR" filters and was measured at 12-70 ms (nested loop)
-            # instead of about 3 ms (hash join) on a reused connection.
-            # Values stay bound parameters.
-            cur.execute(
-                SEARCH_SQL, search_parameters(request, query_vector), prepare=False
-            )
-            rows = cur.fetchall()
         return collection, rows, _ms(time.perf_counter() - t)

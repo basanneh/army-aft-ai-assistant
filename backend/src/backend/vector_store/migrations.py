@@ -158,8 +158,21 @@ CREATE TABLE aft.chunk_embeddings (
 )
 """
 
+_V2_LEXICAL_SEARCH = """
+-- AFT-016: PostgreSQL full-text search over the original chunk text. The
+-- column is derived from ``text`` with the explicit English configuration
+-- (the two-argument form is immutable); ``text``, the embedding input and the
+-- vectors are unchanged. Stored, so ranking never re-parses the text.
+ALTER TABLE aft.chunks
+    ADD COLUMN search_vector tsvector
+    GENERATED ALWAYS AS (to_tsvector('english'::regconfig, text)) STORED;
+
+CREATE INDEX chunks_search_vector_gin ON aft.chunks USING gin (search_vector)
+"""
+
 MIGRATIONS: tuple[tuple[int, str, str], ...] = (
     (1, "vector storage", _V1_VECTOR_STORAGE),
+    (2, "lexical search", _V2_LEXICAL_SEARCH),
 )
 CURRENT_VERSION = MIGRATIONS[-1][0]
 

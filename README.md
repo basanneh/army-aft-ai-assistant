@@ -2827,7 +2827,7 @@ existing, embedded, inserted) and timings. It contains no document text.
 Exit codes: 0 success; 1 invalid input, conflict, database or model error; 2
 bad arguments.
 
-### Tables (schema `aft`, migration 1)
+### Tables (schema `aft`, migration 1; migration 2 adds `chunks.search_vector`, see Hybrid Retrieval)
 
 | Table | Holds | Key |
 | --- | --- | --- |
@@ -4182,6 +4182,177 @@ observations, not proven causes:
 - No answer or citation evaluation.
 - The cleaned checkpoint is pinned: re-extraction needs a new dataset version.
 - The heading-nesting and page-69 extraction issues are AFT-029 technical debt.
+
+## Hybrid Retrieval (AFT-016)
+
+Three retrievers in `backend.retrieval`, all over one explicitly selected
+chunk set and only its **eligible** chunks:
+
+| Retriever | Module | Ranks by | Needs |
+| --- | --- | --- | --- |
+| `SemanticRetriever` (AFT-014, unchanged) | `semantic.py` | exact cosine distance | the embedding model and the pinned space |
+| `LexicalRetriever` | `lexical.py` | PostgreSQL full-text search, `ts_rank_cd` | the database only |
+| `HybridRetriever` | `hybrid.py` | Reciprocal Rank Fusion of both | both |
+
+**Lexical search.** Migration 2 adds a stored, generated column
+`aft.chunks.search_vector = to_tsvector('english'::regconfig, text)` with a
+GIN index. It is derived from the **original chunk text**; the text, the
+contextual embedding input and the vectors are unchanged (verified by
+digests of every pre-existing column before and after the migration). The
+query is parsed with `plainto_tsquery('english', …)` (plain words, no
+operators: punctuation and `& | ! <->` are only text), matched with `@@`,
+and ranked with `ts_rank_cd` (cover density: how many query terms occur and
+how close together), ties in document order. **This is not BM25**: there is
+no inverse document frequency and no length saturation, and scores are
+comparable only within one query. Fewer than K matches, or none, is a valid
+result (a query of stop words only matches nothing).
+
+Run the migration once per database before using any retriever (retrieval
+refuses an outdated schema):
+
+```bash
+# From backend/, with the PG* variables in the environment
+uv run python -m backend.vector_store migrate     # "Schema at version 2"
+```
+
+**Reciprocal Rank Fusion** (`fusion.py`, a pure function):
+`score = Σ 1 / (rank_constant + rank)` over the rankings that contain a chunk,
+with ranks starting at 1 and `rank_constant = 60`. Only ranks are used, never
+cosine or lexical scores (different scales). A chunk in both rankings
+collects both terms; a chunk in one keeps its single term. Example: ranks 1
+and 3 give `1/61 + 1/63 ≈ 0.0323`; rank 1 in one list only gives `≈ 0.0164`.
+Chunks are keyed by `(chunk_set_id, chunk_id)`; a key repeated within one
+ranking is rejected. Order: score, then best rank, then semantic rank, then
+the key. **An RRF score orders results; it is not a probability or a
+confidence.**
+
+**Hybrid search** validates the request, checks the embedding space, encodes
+the query **once**, then runs the AFT-014 schema, collection, space and
+coverage checks, the semantic search and the lexical search in **one
+`REPEATABLE READ, READ ONLY` transaction** (one snapshot), with the same
+chunk set, chapter and content-class filters, `candidate_k` candidates each.
+It returns at most `top_k` unique chunks with both original ranks and
+scores (`None` where a method did not find the chunk). An empty lexical list
+is normal; any failure in either method raises (no silent fallback).
+`top_k = 10`, `candidate_k = 20` and `rank_constant = 60` are
+**experimental starting values, not approved production defaults**;
+semantic retrieval keeps `top_k = 5`. Hybrid retrieval is not the
+production default.
+
+Security is unchanged from AFT-014: constant SQL with bound parameters,
+statements never server-side prepared, read-only transactions with a
+statement timeout, sanitized database errors, a caller's connection left
+idle and unchanged, logs with ids, counts and timings only, and retrieved
+text treated as untrusted content.
+
+### Performance (chunk set 47, 667 chunks; informational)
+
+`EXPLAIN ANALYZE`, 7 runs per query, medians, planner defaults (sequential
+scans were never disabled):
+
+| Plan | "turn and lunge" | "exercise" (broad) | Planner choice |
+| --- | ---: | ---: | --- |
+| Before migration: `to_tsvector(text)` per row | 62.3 ms | 109.1 ms | Seq Scan |
+| Stored `search_vector`, index not usable | 1.9 ms | 2.5 ms | Seq Scan |
+| Stored `search_vector`, GIN index (as deployed) | 0.10 ms | 1.3 ms | Bitmap Index Scan |
+
+The stored vector removes per-row parsing (about 60 ms); the index then
+saves about 1–2 ms. For 667 chunks either would do, and the planner chose
+the index on its own. ("Index not usable" was measured with the
+non-indexable predicate `search_vector || ''::tsvector @@ q`, not by changing
+planner settings.)
+
+### Development comparison
+
+`python -m backend.evaluation.hybrid_comparison` runs seven configurations
+on the **frozen 30-question development dataset only** (the holdout file is
+never opened: checked with a file-open audit hook), with the AFT-015 harness,
+evidence mapping and metric definitions, real searches, depth `max(20, K)`:
+
+```bash
+# From backend/, PG* variables in the environment
+HF_HUB_OFFLINE=1 uv run --group embeddings python -m backend.evaluation.hybrid_comparison \
+    --baseline ../reports/evaluation/<AFT-015 step-4 experiments report>.json
+```
+
+| Config | Complete | P@K | Hit@K | MRR@K | Ess. coverage | Supporting cov. (n=5) | Attribution | BGE tokens median | Total ms median / P95 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Semantic K=5 | 21/30 (70.0%) | 0.260 | 0.867 | 0.811 | 0.797 | 0.600 | 1.000 (n=30) | 913 | 35.4 / 41.6 |
+| Semantic K=10 | 25/30 (83.3%) | 0.147 | 0.900 | 0.817 | 0.867 | 0.800 | 1.000 (n=30) | 1871 | 33.4 / 42.4 |
+| Semantic K=20 | 28/30 (93.3%) | 0.078 | 0.967 | 0.822 | 0.950 | 1.000 | 1.000 (n=30) | 3709 | 34.1 / 46.5 |
+| Lexical K=5 | 2/30 (6.7%) | 0.027 | 0.133 | 0.133 | 0.108 | 0.200 | 1.000 (n=7) | 0 | 2.9 / 4.2 |
+| Lexical K=10 | 3/30 (10.0%) | 0.017 | 0.167 | 0.139 | 0.142 | 0.400 | 1.000 (n=7) | 0 | 2.5 / 3.4 |
+| Hybrid K=5 (20 + 20) | 21/30 (70.0%) | 0.260 | 0.867 | 0.783 | 0.797 | 0.600 | 1.000 (n=30) | 910.5 | 33.9 / 47.7 |
+| Hybrid K=10 (20 + 20) | 25/30 (83.3%) | 0.147 | 0.900 | 0.788 | 0.867 | 0.800 | 1.000 (n=30) | 1873 | 37.1 / 57.3 |
+
+Requirement recall and requirement satisfaction equal essential coverage in
+every semantic and hybrid row (lexical: recall 0.117 / 0.150, satisfaction
+0.083 / 0.117). Denominators: Precision@K divides by K even when fewer than
+K chunks are returned (no padding); attribution averages over queries with a
+non-empty ranking (7 for lexical); supporting coverage over the 5 queries
+with supporting evidence; every other metric over all 30. Latency is the
+real top-K request after 2 warm-ups (local, single user, single run).
+
+**Historical check.** The semantic rows reproduce the AFT-015 step 4 report
+(an independent run, 2026-12-22) **exactly**: identical top-K rankings for
+every question at K = 5, 10 and 20, identical aggregates, 21/25/28 complete.
+A second run of the comparison reproduced every quality number (current-run
+consistency); only latencies differ.
+
+**Findings.**
+- **Lexical search returns nothing for 23 of 30 questions.**
+  `plainto_tsquery` ANDs every content word, and no chunk contains all the
+  words of a full question (median 7 lexemes for those questions, 5 for the
+  matched ones; e.g. "many" in "How many exercises are in the Preparation
+  Drill?"). With OR semantics every question would match 18–534 chunks.
+  This was measured, not changed: query construction is a design decision
+  for a later story.
+- **Hybrid improves no question and regresses none** at K = 5 or 10 (raw
+  counts: 21 → 21, 25 → 25). Lexical candidates change the order for 5
+  questions (d002, d003, d013, d021, d027); for d002 and d021 the first
+  relevant chunk moves down (1 → 3, 2 → 3), which is the small MRR drop.
+- **Lexical alone improves no question** and regresses 19 (K = 5) and 22
+  (K = 10) against semantic.
+- **d004** (paraphrase without the exercise name) and **d010**
+  (cross-referenced passage) stay unresolved in every configuration:
+  d004 has no lexical match; d010's second requirement is not retrieved.
+- **Navigation pages:** semantic 10/150 (K=5) and 26/300 (K=10) retrieved
+  chunks are contents or index pages; hybrid adds 2 index chunks at K=10
+  (d003, d027) because index pages repeat exercise names (28/300).
+- **Terminology** (d025–d027): complete 1 / 2 at K = 5 / 10 for semantic and
+  hybrid alike. **Abbreviations:** only d025 ("ATP 7-22.02") contains one
+  (stated regex proxy; the dataset has no abbreviation category), so the
+  data cannot assess abbreviation handling.
+- **Multi-evidence** (11 questions with ≥ 2 **essential** requirements,
+  the Golden Dataset definition; 14 questions have ≥ 2 requirements when
+  supporting ones are counted too: d021, d023 and d027 add one supporting
+  requirement each): complete 5 / 8 at K = 5 / 10 for semantic and hybrid
+  alike.
+
+**Result: on the development dataset, hybrid retrieval did not improve
+evidence completeness (21/30 at K = 5 and 25/30 at K = 10, identical to
+semantic) and reduced MRR@K (0.811 → 0.783 at K = 5, 0.817 → 0.788 at
+K = 10).**
+
+**Decisions (approved):** semantic retrieval stays the default retrieval
+strategy and unfiltered semantic K = 10 the provisional evaluation
+reference. Lexical and hybrid retrieval remain implemented for
+experimentation, with migration 2 (stored search vector and GIN index)
+retained. Hybrid retrieval is not the production default.
+
+**Deferred work** (not in AFT-016; each needs its own approval): lexical
+retrieval for natural-language questions, e.g. OR-style query construction,
+BM25-style weighting, keyword extraction or query rewriting; reranking is
+AFT-017.
+
+**Limitations:** one publication; English stemming only; 30 questions (one
+question is 0.033) and a single run; local single-user latency; context
+sizes are BGE WordPiece estimates, not LLM tokens. The comparison CLI's
+end-to-end path is exercised by the real run, not under pytest (about 38 %
+line coverage); its safeguards have focused unit tests: development split
+only (the holdout loader and file are trapped), sanitized database errors,
+and a bad baseline failing before any model or database work. It exits 1
+when a configuration has a retrieval error or missing evidence.
 
 ## Frontend
 
