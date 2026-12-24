@@ -292,8 +292,9 @@ def test_changed_migration_sql_is_refused():
     migrations._check_recorded({version: migrations._sha256(sql)})  # unchanged: ok
     with pytest.raises(migrations.MigrationError, match="different SQL"):
         migrations._check_recorded({version: "0" * 64})
+    unknown = migrations.CURRENT_VERSION + 1  # newer than any migration in the code
     with pytest.raises(migrations.MigrationError, match="does not know"):
-        migrations._check_recorded({version + 1: "0" * 64})
+        migrations._check_recorded({unknown: "0" * 64})
 
 
 # --- C17: sanitized migration errors -------------------------------------------
@@ -361,3 +362,17 @@ def test_nul_characters_are_refused_by_location_before_inference(
     assert location in str(info.value)
     assert CANARY not in str(info.value)
     assert encoder.calls == []
+
+
+def test_migration_1_is_unchanged_and_migration_2_adds_lexical_search():
+    """AFT-016: migration 1 keeps the SHA-256 recorded in existing databases."""
+    (v1, _, sql1), (v2, name2, sql2) = migrations.MIGRATIONS
+    assert (v1, v2, migrations.CURRENT_VERSION) == (1, 2, 2)
+    assert migrations._sha256(sql1) == (
+        "02a718a4e668f2bcbad844148ed58b539aeca433c29d5f809309ea989ff037cd"
+    )
+    assert name2 == "lexical search"
+    assert (
+        "GENERATED ALWAYS AS (to_tsvector('english'::regconfig, text)) STORED" in sql2
+    )
+    assert "USING gin (search_vector)" in sql2

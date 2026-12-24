@@ -3,8 +3,9 @@
 ``evaluate`` runs every query of a golden dataset through a *ranker* (any
 callable returning ranked chunks), scores it with ``metrics`` and classifies
 it. The harness knows nothing about how ranking works: ``semantic_ranker``
-adapts the AFT-014 ``SemanticRetriever``; hybrid retrieval (AFT-016) or
-reranking (AFT-017) only need another adapter.
+adapts the AFT-014 ``SemanticRetriever``; ``lexical_ranker`` and
+``hybrid_ranker`` adapt the AFT-016 retrievers; reranking (AFT-017) only
+needs another adapter.
 
 Each query is ranked twice: at K (the scored run, also used for latency) and
 at a deeper diagnostic depth D, only to tell ranking misses from evidence that
@@ -59,8 +60,17 @@ from backend.evaluation.metrics import (
     evaluate_query,
 )
 from backend.ingestion.schema import bounded_text
-from backend.retrieval import RetrievalError, RetrievalRequest, SemanticRetriever
+from backend.retrieval import (
+    HybridRequest,
+    HybridRetriever,
+    LexicalRequest,
+    LexicalRetriever,
+    RetrievalError,
+    RetrievalRequest,
+    SemanticRetriever,
+)
 from backend.retrieval.__main__ import summarize
+from backend.retrieval.models import ChunkSource
 
 DEFAULT_K = 5
 DEFAULT_DEPTH = 20
@@ -131,6 +141,78 @@ def semantic_ranker(
                 "database_ms": response.timings.database_ms,
                 "total_ms": response.timings.total_ms,
             },
+        )
+
+    return rank
+
+
+def _ranked(rank: int, source: ChunkSource) -> RankedChunk:
+    return RankedChunk(
+        rank=rank,
+        chunk_id=source.chunk_id,
+        document_id=source.document_id,
+        edition_id=source.edition_id,
+        spans=tuple(
+            Interval(s.page_number, s.start, s.end) for s in source.source_spans
+        ),
+    )
+
+
+def _timings(timings) -> dict[str, float | None]:
+    return {
+        "encoding_ms": timings.encoding_ms,
+        "database_ms": timings.database_ms,
+        "total_ms": timings.total_ms,
+    }
+
+
+def lexical_ranker(
+    retriever: LexicalRetriever, *, chunk_set_id: int, conn: psycopg.Connection
+) -> Ranker:
+    """Rank with AFT-016 full-text search. Fewer than ``top_k`` matches, or
+    none, is passed through as is: never padded (metrics still divide
+    precision by K)."""
+
+    def rank(query: str, top_k: int) -> Ranking:
+        response = retriever.search(
+            LexicalRequest(query=query, chunk_set_id=chunk_set_id, top_k=top_k),
+            conn=conn,
+        )
+        return Ranking(
+            chunks=tuple(_ranked(r.rank, r.source) for r in response.results),
+            timings=_timings(response.timings),
+        )
+
+    return rank
+
+
+def hybrid_ranker(
+    retriever: HybridRetriever,
+    *,
+    chunk_set_id: int,
+    conn: psycopg.Connection,
+    candidate_k: int,
+    rank_constant: int,
+) -> Ranker:
+    """Rank with AFT-016 RRF fusion. ``candidate_k`` is fixed for every
+    ``top_k`` (including the diagnostic depth, which must not exceed it), so
+    the top K of a deeper run is the K run."""
+
+    def rank(query: str, top_k: int) -> Ranking:
+        response = retriever.search(
+            HybridRequest(
+                query=query,
+                chunk_set_id=chunk_set_id,
+                space_fingerprint=retriever.service.fingerprint,
+                top_k=top_k,
+                candidate_k=candidate_k,
+                rank_constant=rank_constant,
+            ),
+            conn=conn,
+        )
+        return Ranking(
+            chunks=tuple(_ranked(r.rank, r.source) for r in response.results),
+            timings=_timings(response.timings),
         )
 
     return rank

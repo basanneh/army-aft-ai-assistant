@@ -1,19 +1,39 @@
-"""Semantic retrieval over stored pgvector embeddings (AFT-014).
+"""Retrieval over stored chunks (AFT-014, AFT-016).
 
 - :mod:`~backend.retrieval.models`: request, result and error types.
 - :mod:`~backend.retrieval.semantic`: :class:`SemanticRetriever`, exact
   cosine-distance search in one explicitly selected collection.
+- :mod:`~backend.retrieval.lexical`: :class:`LexicalRetriever`, PostgreSQL
+  full-text search (``ts_rank_cd``; not BM25) over the original chunk text.
+- :mod:`~backend.retrieval.fusion`: pure Reciprocal Rank Fusion.
+- :mod:`~backend.retrieval.hybrid`: :class:`HybridRetriever`, both methods in
+  one snapshot, fused by RRF.
 
-Hybrid search (AFT-016) and reranking (AFT-017) are not implemented.
+Reranking (AFT-017) is not implemented.
 """
 
+from backend.retrieval.fusion import FusedItem, reciprocal_rank_fusion
+from backend.retrieval.hybrid import HybridRetriever
+from backend.retrieval.lexical import LexicalRetriever
 from backend.retrieval.models import (
+    DEFAULT_CANDIDATE_K,
+    DEFAULT_HYBRID_TOP_K,
+    DEFAULT_RANK_CONSTANT,
     DEFAULT_TOP_K,
+    MAX_QUERY_CHARS,
     MAX_TOP_K,
+    ChunkSource,
     CollectionNotFoundError,
+    HybridChunk,
+    HybridRequest,
+    HybridResponse,
     IncompatibleEmbeddingSpaceError,
     IncompleteCollectionError,
     InvalidRetrievalRequestError,
+    LexicalChunk,
+    LexicalCollection,
+    LexicalRequest,
+    LexicalResponse,
     RetrievalCollection,
     RetrievalDatabaseError,
     RetrievalError,
@@ -25,8 +45,23 @@ from backend.retrieval.models import (
 from backend.retrieval.semantic import SemanticRetriever
 
 __all__ = [
+    "DEFAULT_CANDIDATE_K",
+    "DEFAULT_HYBRID_TOP_K",
+    "DEFAULT_RANK_CONSTANT",
     "DEFAULT_TOP_K",
+    "MAX_QUERY_CHARS",
     "MAX_TOP_K",
+    "ChunkSource",
+    "FusedItem",
+    "HybridChunk",
+    "HybridRequest",
+    "HybridResponse",
+    "HybridRetriever",
+    "LexicalChunk",
+    "LexicalCollection",
+    "LexicalRequest",
+    "LexicalResponse",
+    "LexicalRetriever",
     "CollectionNotFoundError",
     "IncompatibleEmbeddingSpaceError",
     "IncompleteCollectionError",
@@ -39,4 +74,5 @@ __all__ = [
     "RetrievalTimings",
     "RetrievedChunk",
     "SemanticRetriever",
+    "reciprocal_rank_fusion",
 ]
