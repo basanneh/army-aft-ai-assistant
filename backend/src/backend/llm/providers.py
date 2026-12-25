@@ -63,6 +63,15 @@ class ProviderRateLimitError(ProviderError):
     """The provider refused the request because a rate or quota limit was hit."""
 
 
+class ProviderRequestError(ProviderError):
+    """The request is invalid or unsupported for this provider or model.
+
+    Raised for requests the provider rejects (for example HTTP 400, 413, 422)
+    and for options an adapter refuses before any network call. Added in
+    AFT-019.
+    """
+
+
 class ProviderResponseError(ProviderError):
     """The provider returned a malformed, invalid or unusable response."""
 
