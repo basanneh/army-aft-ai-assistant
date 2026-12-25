@@ -5,14 +5,21 @@
   common :class:`ProviderError` hierarchy.
 - :mod:`~backend.llm.mock`: :class:`MockProvider`, simulated and deterministic,
   for tests and offline development only.
+- :mod:`~backend.llm.claude`: :class:`ClaudeProvider`, synchronous generation
+  with the Anthropic Messages API (AFT-019). Standalone generation, not RAG.
 
 Supported: synchronous, single-response text generation with a separate system
 prompt, ``max_tokens`` and ``temperature`` (0-1). Not supported yet:
 streaming, tool calling, structured output, multimodal input, retries,
-fallback, routing and caching. Real providers arrive in later stories
-(Claude: AFT-019; Ollama: AFT-039).
+fallback, routing and caching. Ollama follows in AFT-039.
 """
 
+from backend.llm.claude import (
+    CLAUDE_MODELS,
+    DEFAULT_CLAUDE_MODEL,
+    ClaudeModelCapabilities,
+    ClaudeProvider,
+)
 from backend.llm.mock import MockProvider
 from backend.llm.models import (
     DEFAULT_MAX_TOKENS,
@@ -32,17 +39,22 @@ from backend.llm.providers import (
     ProviderConfigurationError,
     ProviderError,
     ProviderRateLimitError,
+    ProviderRequestError,
     ProviderResponseError,
     ProviderTimeoutError,
     ProviderUnavailableError,
 )
 
 __all__ = [
+    "CLAUDE_MODELS",
+    "DEFAULT_CLAUDE_MODEL",
     "DEFAULT_MAX_TOKENS",
     "DEFAULT_TEMPERATURE",
     "MAX_TEMPERATURE",
     "MIN_TEMPERATURE",
     "ChatMessage",
+    "ClaudeModelCapabilities",
+    "ClaudeProvider",
     "FinishReason",
     "GenerationRequest",
     "GenerationResponse",
@@ -52,6 +64,7 @@ __all__ = [
     "ProviderConfigurationError",
     "ProviderError",
     "ProviderRateLimitError",
+    "ProviderRequestError",
     "ProviderResponseError",
     "ProviderTimeoutError",
     "ProviderUnavailableError",

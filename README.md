@@ -4789,6 +4789,7 @@ ProviderError                      base class; optional .provider attribute
 ├── ProviderAuthenticationError    rejected credentials or missing permission
 ├── ProviderTimeoutError           did not complete in time
 ├── ProviderRateLimitError         rate or quota limit reached
+├── ProviderRequestError           request invalid or unsupported (added in AFT-019)
 ├── ProviderResponseError          malformed or unusable response
 └── ProviderUnavailableError       unreachable, overloaded or down
 ```
@@ -4833,7 +4834,7 @@ From `backend/`: `uv run python -c "..."`, or run `uv run pytest tests/test_llm_
 
 ### Next: the Claude provider (AFT-019)
 
-AFT-019 adds a `ClaudeProvider` that implements `generate` with the Anthropic SDK:
+Implemented in AFT-019; see [Claude Provider (AFT-019)](#claude-provider-aft-019). The original plan was for AFT-019 to add a `ClaudeProvider` that implements `generate` with the Anthropic SDK:
 
 - it maps `GenerationRequest` to a Messages API call, with the system prompt in the separate `system` parameter;
 - it normalizes `stop_reason`: `end_turn` and `stop_sequence` become `stop`, `max_tokens` becomes `length`, anything else becomes `other`;
@@ -4842,6 +4843,174 @@ AFT-019 adds a `ClaudeProvider` that implements `generate` with the Anthropic SD
 - it reads the API key from the environment, never from code.
 
 Application code that depends on `LLMProvider` won't change.
+
+## Claude Provider (AFT-019)
+
+`backend.llm.claude.ClaudeProvider` is the first real provider behind the AFT-018 interface. It calls the Anthropic Messages API through the official SDK (`anthropic` 2.25, a runtime dependency) and returns the provider-independent `GenerationResponse`. **This is standalone generation, not RAG yet.** Prompt templates, retrieved context and citations come in later stories.
+
+### Architecture and dependency injection
+
+```
+application code ──► LLMProvider (Protocol) ◄── ClaudeProvider ──► anthropic.Anthropic ──► Messages API
+                                            ◄── MockProvider (offline)
+```
+
+- **Structural Protocol:** `ClaudeProvider` satisfies `LLMProvider` without inheriting from it. No SDK type crosses the interface.
+- **Injected client:** the constructor takes an `anthropic.Anthropic` client and reuses it for every call. Tests inject a client whose HTTP transport is a local mock.
+- **Endpoint check:** the injected client's `base_url` must be exactly the official `https://api.anthropic.com`; a trailing slash and letter case don't matter. Any other host, an `http` scheme, a port, path, userinfo, query or fragment raises `ProviderConfigurationError` before any request, including a client that picked up `ANTHROPIC_BASE_URL`.
+- **`ClaudeProvider.from_env()`** is the standard configuration path. It reads `ANTHROPIC_API_KEY` and builds the client with:
+  - `api_key=` the key, passed explicitly, so the SDK consults no other credential source (auth token, profiles or federation);
+  - `ANTHROPIC_CUSTOM_HEADERS` is **refused**: if it is set in the process environment or in the `environ` mapping, `from_env` raises `ProviderConfigurationError`. The SDK reads it from the process environment, merges it after the auth header (so it could replace `Authorization` or add headers) and offers no setting to turn it off. The process environment is never modified;
+  - `base_url="https://api.anthropic.com"`, pinned: the SDK would otherwise honour `ANTHROPIC_BASE_URL` and could send the key to another endpoint;
+  - `max_retries=0`: no automatic retries. The constructor rejects any injected client with retries enabled;
+  - `timeout=30.0` seconds by default, configurable, and required to be positive and finite. It is also sent with each request.
+- **No network activity** happens on import or during construction.
+
+### Model selection and capability restrictions
+
+The model is a constructor argument, but only models in `CLAUDE_MODELS` are accepted; any other raises `ProviderConfigurationError`. That table is read-only and holds only scalar values, so it can't be changed by accident. A model is added only after its documented request parameters have been checked.
+
+| Model | Max output | Temperature | Thinking sent |
+| --- | --- | --- | --- |
+| `claude-haiku-5-5` (default) | 128,000 tokens | not sent; only the default 0.0 is accepted | `{"type": "disabled"}` |
+
+Haiku 5.5 rules, enforced **before any network call**. Each violation raises `ProviderRequestError`:
+
+- **Temperature:** sampling parameters can't be set. A non-default `temperature` returns a 400 from the API, so any value other than AFT-018's default 0.0 is rejected. A request at 0.0 is sent **without** `temperature`, so the API uses its default sampling. **Output is not deterministic**: identical requests can produce different text.
+- **Output limit:** `max_tokens` above 128,000 is rejected.
+- **No prefill:** the last message must be a user turn. A final assistant turn returns a 400 from the API.
+
+Thinking is turned off explicitly. Haiku 5.5 enables adaptive thinking by default, and turning it off is valid at its default effort (`medium`, which isn't sent). The SDK sends API version `2026-10-21`.
+
+### Secure API key setup
+
+- **Get a key** from the Claude Console. `from_env` reads only `ANTHROPIC_API_KEY`; an `ant auth login` profile is not used, by design.
+- **Set it** in your shell (`export ANTHROPIC_API_KEY=...`) or in the git-ignored `.env`. `.env.example` has an empty placeholder.
+- **Missing or blank keys fail early:** they raise `ProviderConfigurationError("ANTHROPIC_API_KEY is not set")`.
+- **Supported credential sources:** with `from_env`, `ANTHROPIC_API_KEY` is the only one; it is sent as `Authorization: Bearer <key>` to `https://api.anthropic.com` only. With an injected client, the credential is whatever that client was built with.
+- **Trust boundary:** a client or HTTP transport you inject is a trusted dependency. The endpoint check catches a misconfigured endpoint, but it doesn't vouch for the client's credential, custom headers, proxy or transport behaviour. Proxy environment variables honoured by the HTTP library (`HTTPS_PROXY` and similar) can route traffic through a proxy; HTTPS stays end-to-end unless that proxy is trusted to intercept TLS.
+- **Never** commit, print or log the key. Never put it in notebooks or test fixtures.
+
+### Request and response conversion
+
+| `GenerationRequest` | Messages API |
+| --- | --- |
+| `messages` | `messages=[{"role": ..., "content": ...}]`, in order, with content unchanged |
+| `system_prompt` | `system=...`, sent only when not `None` |
+| `max_tokens` | `max_tokens` |
+| `temperature` | not sent (see above) |
+
+```python
+# outbound JSON for GenerationRequest(system_prompt="Cite sources.", messages=(user "How many events?",), max_tokens=256)
+{"model": "claude-haiku-5-5", "max_tokens": 256,
+ "messages": [{"role": "user", "content": "How many events?"}],
+ "system": "Cite sources.", "thinking": {"type": "disabled"}}
+```
+
+| Response field | Mapping |
+| --- | --- |
+| `text` | `text` blocks joined in their original order, unchanged. `thinking` and `redacted_thinking` blocks are skipped. **Any other block (such as `tool_use`) raises `ProviderResponseError`**, so a tool call is never treated as an answer. |
+| `model` | The model ID the API returned. |
+| `provider` | `"claude"` |
+| `usage` | `TokenUsage(input_tokens, output_tokens)`, or `None` if the response has no usage. |
+| `finish_reason` | See the stop-reason table below. |
+| `latency_ms` | Measured with `perf_counter` around the API call. |
+
+- **Valid empty output:** an empty or truncated answer is still a valid response, for example `max_tokens` with no text.
+- **Malformed responses:** the SDK doesn't strictly validate responses, so the provider checks every field it reads. A missing or non-list `content`, a text block without text, an unsupported block, a missing stop reason, a blank model, or invalid token counts all raise `ProviderResponseError`.
+
+### Token accounting
+
+- **`input_tokens` excludes cached tokens:** it is the API's `usage.input_tokens`, which **excludes** `cache_read_input_tokens` and `cache_creation_input_tokens`. Neither is part of `TokenUsage`, and this story doesn't use prompt caching.
+- **`total_tokens`** is `input_tokens + output_tokens`.
+- **Not a billing figure:** this is not an exact billing calculation. Cache reads and writes, long-prompt rate cards, service tiers and server-tool usage are not represented, and no cost field is added to `GenerationResponse`. Detailed billing accounting is deferred.
+
+### Stop-reason normalization
+
+| Claude `stop_reason` | `finish_reason` |
+| --- | --- |
+| `end_turn`, `stop_sequence` | `stop` |
+| `max_tokens` | `length` |
+| `refusal`, `pause_turn`, `model_context_window_exceeded` and any other value | `other` |
+| missing, or `tool_use` | `ProviderResponseError` |
+
+### Error handling
+
+The SDK's exceptions are translated from most to least specific. This matters for two reasons: `APITimeoutError` is a subclass of `APIConnectionError`, and the 504 and 529 errors are subclasses of `InternalServerError`.
+
+| SDK exception | Provider error |
+| --- | --- |
+| `APITimeoutError` (transport timeout), `RequestTimeoutError` (408) | `ProviderTimeoutError` |
+| `APIConnectionError` | `ProviderUnavailableError` |
+| `AuthenticationError` (401), `PermissionDeniedError` (403) | `ProviderAuthenticationError` |
+| `RateLimitError` (429) | `ProviderRateLimitError` |
+| `GatewayTimeoutError` (504) | `ProviderTimeoutError` |
+| `OverloadedError` (529), `InternalServerError` (5xx) | `ProviderUnavailableError` |
+| `PaymentRequiredError` (402 `billing_error`) | `ProviderConfigurationError`, with a fixed billing message |
+| `NotFoundError` (404, for example a wrong model) | `ProviderConfigurationError` |
+| `BadRequestError` (400), `ContentTooLargeError` (413), `UnprocessableEntityError` (422), `RequestHeaderFieldsTooLargeError` (431) | `ProviderRequestError` |
+| `APIResponseValidationError`; a 200 body that isn't valid JSON (`json.JSONDecodeError`, which the SDK doesn't wrap) | `ProviderResponseError` |
+| `ConflictError` (409) and any other API error | `ProviderError` |
+
+The API documents **409** (`conflict_error`) as a conflict with a resource's current state. That applies to stateful resources, not a stateless `messages.create`, and no existing category describes it accurately, so it stays a generic `ProviderError`. Only `json.JSONDecodeError` is caught besides SDK errors; the raw exception, whose `.doc` holds the whole response body, is never attached.
+
+- **Fixed messages:** errors carry fixed text, at most including the HTTP status, and never the key, messages, system prompt or vendor response body.
+- **No vendor exception attached:** a translated error is raised outside the `except` block with `from None`, so it has neither a `__cause__` nor a `__context__`. (`from None` by itself only hides `__context__`; it doesn't remove it.)
+- **No recovery:** there are no retries and no fallback to `MockProvider`, and a response is never invented.
+- **Only SDK errors are translated:** exceptions that aren't from the SDK, which would be programming errors, propagate unchanged.
+
+**Logging.** The `backend.llm.claude` logger records only provider, model, latency, token counts, finish reason, or the error category. **Limitation:** the SDK's own `anthropic` logger, at DEBUG level, writes complete request options, including messages and the system prompt. In production, keep the `anthropic` logger at INFO or above and leave `ANTHROPIC_LOG` unset. A test documents this behaviour.
+
+**Deferred security hardening.** Enforcing that logging setting belongs to application startup, deployment and observability configuration, not to `ClaudeProvider`, which deliberately leaves global logging alone. Until that work is done, the risk is documented and tested but not enforced in code. When the FastAPI app and the deployment configuration are built, add one of these:
+
+- a startup check that the `anthropic` logger level is INFO or higher;
+- a redaction filter;
+- a log-level policy in deployment.
+
+### Offline and live testing
+
+**Verification status.**
+
+- **Offline only:** the production adapter has been verified offline, with the real SDK over a simulated HTTP transport.
+- **Real API access shown separately:** the AFT-019 notebook exercises called the real API and confirmed that credentials and inference work, but they did not use this adapter.
+- **Live smoke test not yet run:** the adapter's optional live test, `tests/test_claude_provider_live.py`, has **not** been run. It needs explicit approval because it is a paid call.
+
+- **`tests/test_claude_provider.py` (default, offline):**
+  - It runs the real SDK over an `httpx2.MockTransport`, so the outbound JSON, headers, parsing and SDK exception classes are all genuine.
+  - A fixture makes every real socket connection fail.
+  - No key, no network and no cost.
+- **`tests/test_claude_provider_live.py` (opt-in):** it is skipped unless `AFT_CLAUDE_LIVE=1` and `ANTHROPIC_API_KEY` are set. It makes one paid request with `max_tokens=32`:
+  ```bash
+  AFT_CLAUDE_LIVE=1 uv run pytest tests/test_claude_provider_live.py   # paid API call
+  ```
+
+### Example
+
+```python
+from backend.llm import ChatMessage, ClaudeProvider, GenerationRequest, LLMProvider
+
+
+def ask(provider: LLMProvider, question: str) -> str:
+    return provider.generate(
+        GenerationRequest(
+            system_prompt="Answer briefly.",
+            messages=(ChatMessage(role="user", content=question),),
+            max_tokens=256,
+        )
+    ).text
+
+
+provider = ClaudeProvider.from_env()  # needs ANTHROPIC_API_KEY; one paid request below
+print(ask(provider, "In one sentence, what is a provider abstraction?"))
+```
+
+For offline runs, swap in `MockProvider()`. `ask` doesn't change.
+
+### What builds on this
+
+- **AFT-020, prompt templates:** builds `system_prompt` and `messages` for a `GenerationRequest`; the provider is unchanged.
+- **AFT-022, RAG answer generation:** takes an `LLMProvider`, so it runs with `ClaudeProvider` in production and `MockProvider` in tests.
+- **AFT-039, Ollama:** a second adapter, `OllamaProvider`, implementing the same Protocol and exception mapping. Application code doesn't change.
 
 ## Frontend
 
