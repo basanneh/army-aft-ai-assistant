@@ -4735,6 +4735,114 @@ Limitations:
     differences, and the replay re-applies the comparable-only rule to that
     result.
 
+## LLM Provider Interface (AFT-018)
+
+`backend.llm` lets application code generate text without depending on a vendor SDK. It is made of four parts:
+
+| Module | Contents |
+| --- | --- |
+| `backend/llm/models.py` | Request and response models: `ChatMessage`, `GenerationRequest`, `TokenUsage`, `GenerationResponse`. |
+| `backend/llm/providers.py` | The `LLMProvider` Protocol and the `ProviderError` exception hierarchy. |
+| `backend/llm/mock.py` | `MockProvider`, a simulated provider for tests and offline work. |
+| `backend/llm/__init__.py` | Public exports. |
+
+Application code takes an `LLMProvider` as a parameter (dependency injection). Concrete providers satisfy it **structurally**: any class with a matching `generate(request) -> GenerationResponse` method conforms, with no inheritance. Vendor SDK types stay inside each adapter and never cross the interface. No real provider exists yet: AFT-019 adds Claude.
+
+### Request and response contracts
+
+Every model is strict, frozen and closed. That means no type coercion, no changes after construction, and an error for any unknown field. NaN and infinity are rejected everywhere.
+
+| Model | Field | Rule |
+| --- | --- | --- |
+| `ChatMessage` | `role` | `"user"` or `"assistant"`. There is no system role. |
+| | `content` | A string with at least one non-whitespace character, **stored unchanged** (no stripping, so newlines and Markdown are kept). |
+| `GenerationRequest` | `messages` | A non-empty tuple **or list** of `ChatMessage` (or message dicts) as input; **always stored as a tuple**. |
+| | `system_prompt` | `None` or a non-blank string. It is kept separate from `messages`. |
+| | `max_tokens` | A strictly positive `int`, default 512. `True`, `1.0` and `"5"` are rejected. |
+| | `temperature` | A finite number from 0 to 1, default 0.0. Bools and strings are rejected. 0–1 is a common subset the project supports, not a limit of every provider. |
+| `TokenUsage` | `input_tokens`, `output_tokens` | Non-negative `int`. |
+| | `total_tokens` | Derived (input plus output). See [Token usage](#token-usage-accounting). |
+| `GenerationResponse` | `text` | A string, possibly empty (for example when `max_tokens` is reached immediately). |
+| | `model`, `provider` | Non-blank identifiers. |
+| | `usage` | A `TokenUsage`, or `None` when the provider did not report usage. |
+| | `finish_reason` | Normalized: `"stop"` (natural end or stop sequence), `"length"` (`max_tokens` reached) or `"other"` (anything else, such as a refusal). |
+| | `latency_ms` | A finite number ≥ 0. |
+
+Validation notes:
+
+- **Input collections and stored type:** `messages` accepts a tuple or a list. Lists are what `json.loads` and FastAPI request bodies produce, so `model_validate(json.loads(body))`, `model_validate_json(body)` and a FastAPI parameter of type `GenerationRequest` all validate. A field-level `BeforeValidator` turns a list into a tuple, so the stored value is always an immutable tuple inside a frozen model. Every other collection type (set, generator, dict, string) is rejected. Each element is still validated strictly as a `ChatMessage`, with a nested dict checked under the same rules. Strict mode still applies to every other field.
+- **When validation applies:** the guarantees above hold for normal validated construction, meaning the constructor, `model_validate` and `model_validate_json`. Pydantic's explicit bypasses, such as `model_construct`, skip validation and can build invalid objects, so don't use them with these models.
+- **Error privacy:** the models set `hide_input_in_errors=True`, so the rendered `ValidationError` message leaves out input values. This is **not** full sanitization, because structured error details can still contain input. Never log raw validation errors or request content.
+- **Invalid requests never reach a provider:** an invalid request fails when it is constructed, before `generate` can run.
+
+### Token usage accounting
+
+`total_tokens` is a computed field. It is always `input_tokens + output_tokens` and appears in `model_dump()` output. It is **not** an accepted input: passing it is rejected as an extra field, so a conflicting total can't be supplied. The cost of that rule is that a dumped `TokenUsage` doesn't validate back unchanged; remove `total_tokens` first.
+
+`usage=None` means the provider reported no token counts. Missing usage is never shown as a measured zero.
+
+### Provider exceptions
+
+```
+ProviderError                      base class; optional .provider attribute
+├── ProviderConfigurationError     missing key, unknown model, invalid option
+├── ProviderAuthenticationError    rejected credentials or missing permission
+├── ProviderTimeoutError           did not complete in time
+├── ProviderRateLimitError         rate or quota limit reached
+├── ProviderResponseError          malformed or unusable response
+└── ProviderUnavailableError       unreachable, overloaded or down
+```
+
+Adapters translate vendor exceptions into these classes, so callers handle one set of errors whatever the provider. An unrecognized vendor failure becomes a plain `ProviderError`. Messages are fixed text written by the adapter. They never include credentials, request content or raw vendor responses. Prefer `raise ... from None`; if a vendor exception is chained for debugging, it is never logged raw. This story adds no retries, fallback chains or provider routing.
+
+### Mock provider
+
+`MockProvider` returns one configured response, or raises one configured `ProviderError`, on every call.
+
+- **Simulated output:** the text, token counts and latency are configured values, **not** inference or measurements. Its `provider` identifier is always `"mock"`.
+- **Offline:** no network access, no API key and no model download.
+- **Call recording:** `call_count` and `requests` record every call, including failed ones. The request history lives in memory only and exists for controlled tests and debugging. Real providers must not keep or persist prompts this way.
+- **Never a fallback:** nothing selects the mock automatically, and it must never stand in for a real provider after a production failure.
+
+### Example (runs offline)
+
+```python
+from backend.llm import ChatMessage, GenerationRequest, LLMProvider, MockProvider, TokenUsage
+
+
+def ask(provider: LLMProvider, question: str) -> str:
+    request = GenerationRequest(
+        system_prompt="Answer briefly and cite the publication.",
+        messages=(ChatMessage(role="user", content=question),),  # tuple or list; stored as a tuple
+        max_tokens=256,
+    )
+    return provider.generate(request).text
+
+
+mock = MockProvider(text="Simulated answer.", usage=TokenUsage(input_tokens=12, output_tokens=3))
+print(ask(mock, "How many events are in the AFT?"))  # Simulated answer.
+print(mock.call_count, mock.requests[0].max_tokens)  # 1 256
+```
+
+From `backend/`: `uv run python -c "..."`, or run `uv run pytest tests/test_llm_provider.py`. The tests include a substitution check: the same application function runs against `MockProvider` and against a separate provider class that doesn't inherit from the Protocol, and a failing provider's error propagates unchanged.
+
+### Supported and not yet supported
+
+- **Supported:** synchronous generation of a single response, with a separate system prompt, `max_tokens` and `temperature` from 0 to 1.
+- **Not supported yet:** streaming, tool calling, structured output and repair, multimodal input, stop sequences, retries, fallback, routing, caching and asynchronous calls.
+
+### Next: the Claude provider (AFT-019)
+
+AFT-019 adds a `ClaudeProvider` that implements `generate` with the Anthropic SDK:
+
+- it maps `GenerationRequest` to a Messages API call, with the system prompt in the separate `system` parameter;
+- it normalizes `stop_reason`: `end_turn` and `stop_sequence` become `stop`, `max_tokens` becomes `length`, anything else becomes `other`;
+- it fills `TokenUsage` from the reported usage and measures latency;
+- it translates SDK exceptions into the hierarchy above;
+- it reads the API key from the environment, never from code.
+
+Application code that depends on `LLMProvider` won't change.
+
 ## Frontend
 
 The browser client lives in [`frontend/`](frontend/). Setup, commands,
