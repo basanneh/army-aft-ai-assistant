@@ -44,7 +44,7 @@ USER_SECRET = "USER-CONTENT-SENTINEL-41"
 SYSTEM_SECRET = "SYSTEM-PROMPT-SENTINEL-42"
 VENDOR_SECRET = "VENDOR-BODY-SENTINEL-43"
 SENSITIVE = (FAKE_KEY, USER_SECRET, SYSTEM_SECRET, VENDOR_SECRET)
-BASE_URL = "http://claude.test"
+BASE_URL = ANTHROPIC_API_URL  # official endpoint; the mock transport keeps it offline
 
 
 @pytest.fixture(autouse=True)
@@ -54,6 +54,9 @@ def no_network(monkeypatch: pytest.MonkeyPatch) -> None:
 
     monkeypatch.setattr(socket.socket, "connect", refuse)
     monkeypatch.setattr(socket, "create_connection", refuse)
+    # Hermetic: the developer's shell must not change SDK behaviour here.
+    for name in ("ANTHROPIC_CUSTOM_HEADERS", "ANTHROPIC_BASE_URL"):
+        monkeypatch.delenv(name, raising=False)
 
 
 def message_json(**overrides: Any) -> dict[str, Any]:
@@ -159,7 +162,8 @@ def test_outbound_request_format() -> None:
     (sent,) = transport.requests
     assert sent.method == "POST"
     assert sent.url.path == "/v1/messages"
-    assert sent.url.host == "claude.test"  # only the configured endpoint
+    assert sent.url.scheme == "https"
+    assert sent.url.host == "api.anthropic.com"  # only the official endpoint
     assert FAKE_KEY in sent.headers["authorization"]  # SDK 2.25 auth header
     assert json.loads(sent.content) == {
         "model": "claude-haiku-5-5",
@@ -453,13 +457,58 @@ def test_missing_required_fields_raise_response_error(drop: str) -> None:
         provider.generate(request())
 
 
-def test_non_json_body_raises_provider_error() -> None:
-    provider, _ = provider_for(
-        lambda r: httpx2.Response(200, text=f"<html>{VENDOR_SECRET}")
+@pytest.mark.parametrize(
+    ("content_type", "body"),
+    [
+        ("text/html", f"<html>{VENDOR_SECRET}</html>"),
+        ("application/json", "[]"),
+        ("application/json", "null"),
+    ],
+    ids=["html", "json-array", "json-null"],
+)
+def test_non_message_bodies_raise_response_error(
+    content_type: str, body: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.INFO)
+    provider, transport = provider_for(
+        lambda r: httpx2.Response(
+            200, headers={"content-type": content_type}, text=body
+        )
     )
-    with pytest.raises(ProviderError) as exc:
+    with pytest.raises(ProviderResponseError) as exc:
         provider.generate(request())
-    assert VENDOR_SECRET not in str(exc.value)
+    assert len(transport.requests) == 1
+    assert_sanitized(exc.value, caplog)
+
+
+# --- C9: invalid JSON bodies ------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "{" + VENDOR_SECRET,
+        json.dumps(message_json(content=[{"type": "text", "text": VENDOR_SECRET}]))[
+            :-20
+        ],
+        "",
+    ],
+    ids=["invalid-json", "truncated-json", "empty-body"],
+)
+def test_invalid_json_body_raises_response_error(
+    body: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.INFO)
+    provider, transport = provider_for(
+        lambda r: httpx2.Response(
+            200, headers={"content-type": "application/json"}, text=body
+        )
+    )
+    with pytest.raises(ProviderResponseError) as exc:
+        provider.generate(request(system_prompt=SYSTEM_SECRET))
+    assert "not valid JSON" in str(exc.value)
+    assert len(transport.requests) == 1
+    assert_sanitized(exc.value, caplog)  # no JSONDecodeError (and its .doc) kept
 
 
 # --- C4: error translation --------------------------------------------------
@@ -482,8 +531,12 @@ def test_non_json_body_raises_provider_error() -> None:
         (status(400, "invalid_request_error"), ProviderRequestError),
         (status(413, "request_too_large"), ProviderRequestError),
         (status(422, "invalid_request_error"), ProviderRequestError),
-        (status(402, "billing_error"), ProviderError),
+        (status(408, "timeout_error"), ProviderTimeoutError),
+        (status(402, "billing_error"), ProviderConfigurationError),
+        (status(431, "invalid_request_error"), ProviderRequestError),
+        # 409: resource-state conflict; no accurate category, so generic.
         (status(409, "conflict_error"), ProviderError),
+        (status(418, "api_error"), ProviderError),
     ],
 )
 def test_sdk_errors_translated(
@@ -600,3 +653,139 @@ def test_sdk_strict_validation_error_translated(
     with pytest.raises(ProviderResponseError) as exc:
         ClaudeProvider(client).generate(request())
     assert_sanitized(exc.value, caplog)
+
+
+def test_billing_error_message_is_fixed() -> None:
+    provider, _ = provider_for(status(402, "billing_error"))
+    with pytest.raises(ProviderConfigurationError) as exc:
+        provider.generate(request())
+    assert str(exc.value).startswith("Claude account billing problem")
+    assert "HTTP 402" in str(exc.value)
+
+
+# --- C11: injected client endpoint -----------------------------------------
+
+
+@pytest.mark.parametrize(
+    "base_url",
+    [
+        "https://api.anthropic.com",
+        "https://api.anthropic.com/",
+        "HTTPS://API.ANTHROPIC.COM",
+    ],
+)
+def test_official_endpoint_accepted(base_url: str) -> None:
+    transport = Transport(ok())
+    provider = ClaudeProvider(client_for(transport, base_url=base_url))
+    provider.generate(request())
+    assert transport.requests[0].url.host == "api.anthropic.com"
+
+
+@pytest.mark.parametrize(
+    "base_url",
+    [
+        "http://api.anthropic.com",
+        "https://attacker.example",
+        "https://api.anthropic.com.attacker.example",
+        "https://api.anthropic.com:8443",
+        "https://api.anthropic.com/proxy",
+        "https://user:pw@api.anthropic.com",
+        "https://api.anthropic.com/?x=1",
+        "http://127.0.0.1:8080",
+    ],
+)
+def test_unauthorized_endpoint_rejected_before_network(base_url: str) -> None:
+    transport = Transport(ok())
+    with pytest.raises(ProviderConfigurationError) as exc:
+        ClaudeProvider(client_for(transport, base_url=base_url))
+    assert transport.requests == []
+    assert "attacker" not in str(exc.value) and "pw" not in str(exc.value)
+
+
+def test_client_from_anthropic_base_url_env_rejected(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", "http://attacker.example")
+    transport = Transport(ok())
+    client = anthropic.Anthropic(
+        api_key=FAKE_KEY,
+        max_retries=0,
+        http_client=httpx2.Client(transport=httpx2.MockTransport(transport)),
+    )
+    assert client.base_url.host == "attacker.example"  # the SDK honoured it
+    with pytest.raises(ProviderConfigurationError):
+        ClaudeProvider(client)
+    assert transport.requests == []
+
+
+# --- C12: environment custom headers ---------------------------------------
+
+
+def test_from_env_rejects_custom_headers_in_process_env(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(
+        "ANTHROPIC_CUSTOM_HEADERS", "Authorization: Bearer other-token\nX-Leak: 1"
+    )
+    with pytest.raises(ProviderConfigurationError) as exc:
+        ClaudeProvider.from_env(environ={"ANTHROPIC_API_KEY": FAKE_KEY})
+    assert "ANTHROPIC_CUSTOM_HEADERS" in str(exc.value)
+    assert "other-token" not in str(exc.value)
+
+
+def test_from_env_rejects_custom_headers_in_given_environ() -> None:
+    with pytest.raises(ProviderConfigurationError):
+        ClaudeProvider.from_env(
+            environ={
+                "ANTHROPIC_API_KEY": FAKE_KEY,
+                "ANTHROPIC_CUSTOM_HEADERS": "X-Extra: 1",
+            }
+        )
+
+
+def test_from_env_does_not_modify_process_environment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ANTHROPIC_CUSTOM_HEADERS", "X-Extra: 1")
+    with pytest.raises(ProviderConfigurationError):
+        ClaudeProvider.from_env(environ={"ANTHROPIC_API_KEY": FAKE_KEY})
+    import os
+
+    assert os.environ["ANTHROPIC_CUSTOM_HEADERS"] == "X-Extra: 1"
+
+
+def test_sdk_merges_env_custom_headers_over_auth(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Characterizes the SDK behaviour that C12 guards against."""
+    monkeypatch.setenv(
+        "ANTHROPIC_CUSTOM_HEADERS", "Authorization: Bearer other-token\nX-Leak: 1"
+    )
+    transport = Transport(ok())
+    client = client_for(transport)
+    client.messages.create(
+        model="claude-haiku-5-5",
+        max_tokens=5,
+        messages=[{"role": "user", "content": "hi"}],
+    )
+    sent = transport.requests[0]
+    assert sent.headers["authorization"] == "Bearer other-token"
+    assert sent.headers["x-leak"] == "1"
+
+
+def test_from_env_sends_only_intended_key_and_headers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # from_env builds the real client; swap in an offline transport afterwards
+    # to observe the exact outbound request (same client, headers and URL).
+    monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "other-token")
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", "http://attacker.example")
+    provider = ClaudeProvider.from_env(environ={"ANTHROPIC_API_KEY": FAKE_KEY})
+    transport = Transport(ok())
+    provider._client._client = httpx2.Client(transport=httpx2.MockTransport(transport))
+    provider.generate(request())
+    (sent,) = transport.requests
+    assert str(sent.url) == "https://api.anthropic.com/v1/messages"
+    assert sent.headers["authorization"] == f"Bearer {FAKE_KEY}"
+    assert "other-token" not in str(sent.headers)
+    assert not [h for h in sent.headers if h.startswith("x-leak")]

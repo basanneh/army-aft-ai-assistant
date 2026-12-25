@@ -4857,8 +4857,10 @@ application code ──► LLMProvider (Protocol) ◄── ClaudeProvider ─�
 
 - **Structural Protocol:** `ClaudeProvider` satisfies `LLMProvider` without inheriting from it. No SDK type crosses the interface.
 - **Injected client:** the constructor takes an `anthropic.Anthropic` client and reuses it for every call. Tests inject a client whose HTTP transport is a local mock.
+- **Endpoint check:** the injected client's `base_url` must be exactly the official `https://api.anthropic.com`; a trailing slash and letter case don't matter. Any other host, an `http` scheme, a port, path, userinfo, query or fragment raises `ProviderConfigurationError` before any request, including a client that picked up `ANTHROPIC_BASE_URL`.
 - **`ClaudeProvider.from_env()`** is the standard configuration path. It reads `ANTHROPIC_API_KEY` and builds the client with:
   - `api_key=` the key, passed explicitly, so the SDK consults no other credential source (auth token, profiles or federation);
+  - `ANTHROPIC_CUSTOM_HEADERS` is **refused**: if it is set in the process environment or in the `environ` mapping, `from_env` raises `ProviderConfigurationError`. The SDK reads it from the process environment, merges it after the auth header (so it could replace `Authorization` or add headers) and offers no setting to turn it off. The process environment is never modified;
   - `base_url="https://api.anthropic.com"`, pinned: the SDK would otherwise honour `ANTHROPIC_BASE_URL` and could send the key to another endpoint;
   - `max_retries=0`: no automatic retries. The constructor rejects any injected client with retries enabled;
   - `timeout=30.0` seconds by default, configurable, and required to be positive and finite. It is also sent with each request.
@@ -4885,6 +4887,8 @@ Thinking is turned off explicitly. Haiku 5.5 enables adaptive thinking by defaul
 - **Get a key** from the Claude Console. `from_env` reads only `ANTHROPIC_API_KEY`; an `ant auth login` profile is not used, by design.
 - **Set it** in your shell (`export ANTHROPIC_API_KEY=...`) or in the git-ignored `.env`. `.env.example` has an empty placeholder.
 - **Missing or blank keys fail early:** they raise `ProviderConfigurationError("ANTHROPIC_API_KEY is not set")`.
+- **Supported credential sources:** with `from_env`, `ANTHROPIC_API_KEY` is the only one; it is sent as `Authorization: Bearer <key>` to `https://api.anthropic.com` only. With an injected client, the credential is whatever that client was built with.
+- **Trust boundary:** a client or HTTP transport you inject is a trusted dependency. The endpoint check catches a misconfigured endpoint, but it doesn't vouch for the client's credential, custom headers, proxy or transport behaviour. Proxy environment variables honoured by the HTTP library (`HTTPS_PROXY` and similar) can route traffic through a proxy; HTTPS stays end-to-end unless that proxy is trusted to intercept TLS.
 - **Never** commit, print or log the key. Never put it in notebooks or test fixtures.
 
 ### Request and response conversion
@@ -4936,16 +4940,19 @@ The SDK's exceptions are translated from most to least specific. This matters fo
 
 | SDK exception | Provider error |
 | --- | --- |
-| `APITimeoutError` (transport timeout) | `ProviderTimeoutError` |
+| `APITimeoutError` (transport timeout), `RequestTimeoutError` (408) | `ProviderTimeoutError` |
 | `APIConnectionError` | `ProviderUnavailableError` |
 | `AuthenticationError` (401), `PermissionDeniedError` (403) | `ProviderAuthenticationError` |
 | `RateLimitError` (429) | `ProviderRateLimitError` |
 | `GatewayTimeoutError` (504) | `ProviderTimeoutError` |
 | `OverloadedError` (529), `InternalServerError` (5xx) | `ProviderUnavailableError` |
+| `PaymentRequiredError` (402 `billing_error`) | `ProviderConfigurationError`, with a fixed billing message |
 | `NotFoundError` (404, for example a wrong model) | `ProviderConfigurationError` |
-| `BadRequestError` (400), `ContentTooLargeError` (413), `UnprocessableEntityError` (422) | `ProviderRequestError` |
-| `APIResponseValidationError` | `ProviderResponseError` |
-| any other API error (for example 402 billing, 409) | `ProviderError` |
+| `BadRequestError` (400), `ContentTooLargeError` (413), `UnprocessableEntityError` (422), `RequestHeaderFieldsTooLargeError` (431) | `ProviderRequestError` |
+| `APIResponseValidationError`; a 200 body that isn't valid JSON (`json.JSONDecodeError`, which the SDK doesn't wrap) | `ProviderResponseError` |
+| `ConflictError` (409) and any other API error | `ProviderError` |
+
+The API documents **409** (`conflict_error`) as a conflict with a resource's current state. That applies to stateful resources, not a stateless `messages.create`, and no existing category describes it accurately, so it stays a generic `ProviderError`. Only `json.JSONDecodeError` is caught besides SDK errors; the raw exception, whose `.doc` holds the whole response body, is never attached.
 
 - **Fixed messages:** errors carry fixed text, at most including the HTTP status, and never the key, messages, system prompt or vendor response body.
 - **No vendor exception attached:** a translated error is raised outside the `except` block with `from None`, so it has neither a `__cause__` nor a `__context__`. (`from None` by itself only hides `__context__`; it doesn't remove it.)

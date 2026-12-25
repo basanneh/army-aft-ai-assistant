@@ -21,6 +21,7 @@ errors have fixed messages and are raised outside the ``except`` block with
 
 from __future__ import annotations
 
+import json
 import logging
 import math
 import os
@@ -59,6 +60,11 @@ ANTHROPIC_API_URL = "https://api.anthropic.com"
 """Pinned in :meth:`ClaudeProvider.from_env`, so ``ANTHROPIC_BASE_URL`` in the
 environment cannot redirect the API key to another endpoint."""
 API_KEY_ENV = "ANTHROPIC_API_KEY"
+CUSTOM_HEADERS_ENV = "ANTHROPIC_CUSTOM_HEADERS"
+"""Read by the SDK from the process environment and merged after the auth
+header, so it could replace ``Authorization`` or add headers. The SDK offers no
+switch to disable it, so :meth:`ClaudeProvider.from_env` refuses to run while it
+is set."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -96,9 +102,16 @@ _SKIPPED_BLOCKS = frozenset({"thinking", "redacted_thinking"})
 class ClaudeProvider:
     """Synchronous text generation with Claude.
 
-    ``client`` is an injected ``anthropic.Anthropic`` (reused for every call)
-    and must have ``max_retries == 0``. Use :meth:`from_env` for the standard
-    environment-based configuration. Construction makes no network request.
+    ``client`` is an injected ``anthropic.Anthropic`` (reused for every call).
+    It must have ``max_retries == 0`` and the official endpoint
+    ``https://api.anthropic.com`` as its ``base_url``. Use :meth:`from_env`
+    for the standard environment-based configuration. Construction makes no
+    network request.
+
+    Trust boundary: an injected client and its HTTP transport are trusted
+    dependencies. The ``base_url`` check stops an endpoint misconfiguration
+    (for example ``ANTHROPIC_BASE_URL``); it does not authenticate what a
+    custom transport, credential or header configuration does.
     """
 
     def __init__(
@@ -116,6 +129,14 @@ class ClaudeProvider:
         if client.max_retries != 0:
             raise ProviderConfigurationError(
                 "client must be configured with max_retries=0",
+                provider=CLAUDE_PROVIDER_ID,
+            )
+        # httpx2 normalizes the URL (lowercase scheme and host, trailing slash);
+        # anything but the official HTTPS origin (other host, scheme, port,
+        # path, userinfo, query or fragment) changes the string and is refused.
+        if str(client.base_url).rstrip("/") != ANTHROPIC_API_URL:
+            raise ProviderConfigurationError(
+                "client base_url must be the official Anthropic API endpoint",
                 provider=CLAUDE_PROVIDER_ID,
             )
         capabilities = CLAUDE_MODELS.get(model) if isinstance(model, str) else None
@@ -140,9 +161,17 @@ class ClaudeProvider:
 
         The key and endpoint are passed explicitly, so the SDK consults no
         other credential source (auth token, profiles, federation) and ignores
-        ``ANTHROPIC_BASE_URL``. Retries are disabled.
+        ``ANTHROPIC_BASE_URL``. ``ANTHROPIC_CUSTOM_HEADERS`` cannot be disabled
+        in the SDK (it is read from the process environment even when
+        ``environ`` is given), so its presence in either is a configuration
+        error. Retries are disabled. The process environment is never modified.
         """
         env = os.environ if environ is None else environ
+        if CUSTOM_HEADERS_ENV in os.environ or CUSTOM_HEADERS_ENV in env:
+            raise ProviderConfigurationError(
+                f"{CUSTOM_HEADERS_ENV} is not supported; unset it",
+                provider=CLAUDE_PROVIDER_ID,
+            )
         api_key = env.get(API_KEY_ENV, "")
         if not api_key.strip():
             raise ProviderConfigurationError(
@@ -172,6 +201,10 @@ class ClaudeProvider:
             message = self._client.messages.create(**params)
         except anthropic.AnthropicError as exc:
             error = _translate(exc)
+        except json.JSONDecodeError:
+            # The SDK does not wrap a JSON body that fails to parse; the raw
+            # exception holds the whole vendor body in ``.doc``. Not attached.
+            error = _malformed("response body is not valid JSON")
         latency_ms = (perf_counter() - start) * 1000.0
         if error is not None:
             # Raised outside the except block: no __context__, no __cause__.
@@ -255,6 +288,8 @@ def _translate(exc: anthropic.AnthropicError) -> ProviderError:
     # APITimeoutError subclasses APIConnectionError: check it first.
     if isinstance(exc, anthropic.APITimeoutError):
         return ProviderTimeoutError("Claude request timed out", provider=p)
+    if isinstance(exc, anthropic.RequestTimeoutError):  # 408
+        return ProviderTimeoutError(f"Claude request timed out{suffix}", provider=p)
     if isinstance(exc, anthropic.APIConnectionError):
         return ProviderUnavailableError("Could not connect to Claude", provider=p)
     if isinstance(exc, anthropic.AuthenticationError | anthropic.PermissionDeniedError):
@@ -270,6 +305,11 @@ def _translate(exc: anthropic.AnthropicError) -> ProviderError:
         return ProviderUnavailableError(
             f"Claude is unavailable or overloaded{suffix}", provider=p
         )
+    if isinstance(exc, anthropic.PaymentRequiredError):  # 402 billing_error
+        return ProviderConfigurationError(
+            f"Claude account billing problem; check the account's credits or plan{suffix}",
+            provider=p,
+        )
     if isinstance(exc, anthropic.NotFoundError):
         return ProviderConfigurationError(
             f"Claude model or endpoint not found{suffix}", provider=p
@@ -278,11 +318,16 @@ def _translate(exc: anthropic.AnthropicError) -> ProviderError:
         exc,
         anthropic.BadRequestError
         | anthropic.ContentTooLargeError
-        | anthropic.UnprocessableEntityError,
+        | anthropic.UnprocessableEntityError
+        | anthropic.RequestHeaderFieldsTooLargeError,
     ):
         return ProviderRequestError(f"Claude rejected the request{suffix}", provider=p)
     if isinstance(exc, anthropic.APIResponseValidationError):
         return ProviderResponseError("Claude returned an invalid response", provider=p)
+    # 409 conflict_error ("conflicts with a resource's current state") concerns
+    # stateful resources, not a stateless messages.create; no existing category
+    # describes it accurately, so it stays a generic ProviderError (as do other
+    # undocumented statuses).
     return ProviderError(f"Claude request failed{suffix}", provider=p)
 
 
