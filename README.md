@@ -5108,7 +5108,9 @@ PromptError
 └── PromptVariableError     missing, unexpected, non-string or blank variables
 ```
 
-Messages name only developer-controlled identifiers. Caller-supplied names and versions are shown only when they are short (at most 64 characters) and contain only letters, digits, `_`, `.` and `-`; otherwise only their length or type is reported. At most five unexpected variable names are listed. Variable values never appear in messages. Invalid `max_tokens` or `temperature` raise the existing AFT-018 `pydantic.ValidationError`.
+Messages name only developer-controlled identifiers. Caller-supplied names and versions are shown only when they are short (at most 64 characters) and contain only letters, digits, `_`, `.` and `-`; otherwise only their length or type is reported. At most five unexpected variable names are listed. Variable values never appear in messages. Every caller-supplied string is first copied to an exact built-in `str` (checked with `type()`, copied with `str.__str__`). A `str` subclass's own `__repr__`, `__str__`, `__len__`, `__eq__`, `__hash__` or `strip` therefore doesn't affect the prompt package's lookups, checks or error messages, and a non-string's type is named only if it is a built-in type (C9).
+
+This is input normalization for the prompt package, **not a sandbox for arbitrary Python objects and not a complete security guarantee.** The package still calls the `variables` mapping's own methods (such as `items()`), and an exception raised by caller code propagates unchanged. Callers should pass plain `dict` and `str` values, and logs should record prompt errors as operational metadata, not raw caller input. Invalid `max_tokens` or `temperature` raise the existing AFT-018 `pydantic.ValidationError`.
 
 ### GenerationRequest integration
 
@@ -5167,7 +5169,13 @@ With `ClaudeProvider.from_env()` in place of `MockProvider`, the same `built.req
 
 `tests/test_prompt_templates.py` and `tests/test_prompt_builder.py` are offline rendering tests. They prove the prompts are selected, validated, escaped and packaged correctly, and they pin the exact text. They say nothing about **answer quality**: whether a model's answers are faithful, complete or correctly abstain needs LLM evaluations against real questions and evidence, which these tests don't run. That is AFT-040 (RAG Evaluation).
 
-**Verification status (AFT-020):** verified offline only. 140 prompt tests passed with 100% coverage of `backend.prompts`, and the 235 existing LLM tests passed. The full default suite gave 1,936 passed, 1 failed and 182 skipped, with 88% overall coverage. The single failure was the AFT-029 chunking timing test (`test_pathological_documents_are_linear[many-sections]`), whose runtime ratio was 10.12 against a limit of 10. It is consistent with earlier timing instability in that test, but its cause has not been established. No paid API calls were made.
+**Verification status (AFT-020):** verified offline only.
+
+- **Prompt tests:** 173 passed (140 originally, plus 33 C9 regression tests), with 100% statement and branch coverage of `backend.prompts`.
+- **Existing LLM tests (AFT-018, AFT-019):** 235 passed.
+- **Full default suite,** run once before C9: 1,936 passed, 1 failed and 182 skipped, with 88% overall coverage. The single failure was the AFT-029 chunking timing test (`test_pathological_documents_are_linear[many-sections]`), whose runtime ratio was 10.12 against a limit of 10. It is consistent with earlier timing instability in that test, but its cause has not been established.
+- **The full suite was not rerun after C9.** C9 changed only the prompt package and its tests.
+- **No paid API calls were made.**
 
 ### What builds on this
 

@@ -9,6 +9,7 @@ from backend.prompts.errors import (
     PromptDefinitionError,
     PromptNotFoundError,
     PromptVersionError,
+    as_plain_str,
     describe,
 )
 from backend.prompts.templates import PromptTemplate
@@ -38,7 +39,7 @@ class PromptRegistry:
     ) -> None:
         by_task: dict[str, dict[str, PromptTemplate]] = {}
         for template in templates:
-            if not isinstance(template, PromptTemplate):
+            if not issubclass(type(template), PromptTemplate):
                 raise PromptDefinitionError(
                     "registry entries must be PromptTemplate instances"
                 )
@@ -52,17 +53,20 @@ class PromptRegistry:
 
         if not isinstance(defaults, Mapping):
             raise PromptDefinitionError("prompt defaults must be a mapping")
-        chosen = dict(defaults)
-        for task, version in chosen.items():
-            if task not in by_task:
+        chosen: dict[str, str] = {}
+        for raw_task, raw_version in defaults.items():
+            task = as_plain_str(raw_task)
+            if task is None or task not in by_task:
                 raise PromptDefinitionError(
-                    f"default configured for unregistered prompt {describe(task)}"
+                    f"default configured for unregistered prompt {describe(raw_task)}"
                 )
-            if not isinstance(version, str) or version not in by_task[task]:
+            version = as_plain_str(raw_version)
+            if version is None or version not in by_task[task]:
                 raise PromptDefinitionError(
-                    f"default version {describe(version)} of prompt {task!r} "
+                    f"default version {describe(raw_version)} of prompt {task!r} "
                     "is not registered"
                 )
+            chosen[task] = version
         without_default = sorted(set(by_task) - set(chosen))
         if without_default:
             raise PromptDefinitionError(
@@ -87,33 +91,36 @@ class PromptRegistry:
     def get(self, name: str, version: str | None = None) -> PromptTemplate:
         """Return the exact version requested, or the task's default when
         ``version`` is ``None``. Never falls back to another version."""
-        versions = self._versions(name)
+        task, versions = self._resolve(name)
         if version is None:
-            return versions[self._defaults[name]]
-        if not isinstance(version, str):
+            return versions[self._defaults[task]]
+        plain_version = as_plain_str(version)
+        if plain_version is None:
             raise PromptVersionError("prompt version must be a string or None")
-        if not version.strip():
+        if not plain_version.strip():
             raise PromptVersionError(
-                f"explicit version for prompt {name!r} must not be empty"
+                f"explicit version for prompt {task!r} must not be empty"
             )
-        if version not in versions:
+        if plain_version not in versions:
             raise PromptVersionError(
-                f"prompt {name!r} has no version {describe(version)}"
+                f"prompt {task!r} has no version {describe(plain_version)}"
             )
-        return versions[version]
+        return versions[plain_version]
 
     def tasks(self) -> tuple[str, ...]:
         return tuple(sorted(self._templates))
 
     def versions(self, name: str) -> tuple[str, ...]:
         """Registered versions of a task, in ascending version order."""
-        return tuple(sorted(self._versions(name), key=_version_key))
+        return tuple(sorted(self._resolve(name)[1], key=_version_key))
 
     def default_version(self, name: str) -> str:
-        self._versions(name)
-        return self._defaults[name]
+        return self._defaults[self._resolve(name)[0]]
 
-    def _versions(self, name: object) -> Mapping[str, PromptTemplate]:
-        if not isinstance(name, str) or name not in self._templates:
+    def _resolve(self, name: object) -> tuple[str, Mapping[str, PromptTemplate]]:
+        # Normalize first: messages and lookups use the plain registered name,
+        # never the caller's object.
+        task = as_plain_str(name)
+        if task is None or task not in self._templates:
             raise PromptNotFoundError(f"unknown prompt template {describe(name)}")
-        return self._templates[name]
+        return task, self._templates[task]

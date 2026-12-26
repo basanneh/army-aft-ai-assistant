@@ -615,3 +615,220 @@ def test_variable_values_never_appear_in_errors() -> None:
     with pytest.raises(PromptVariableError) as info:
         render_grounded(question=SECRET, context=CONTEXT, unexpected=SECRET)
     assert SECRET not in str(info.value)
+
+
+# --------------------------------------------------------------------------
+# C9: caller-defined methods never reach error messages
+# --------------------------------------------------------------------------
+
+INJECTED = "INJECTED-SENTINEL-99"
+
+
+class HostileStr(str):
+    """A str subclass whose every text-producing method returns injected text."""
+
+    def __repr__(self) -> str:
+        return f"{INJECTED}\nforged line"
+
+    def __str__(self) -> str:
+        return f"{INJECTED}\nforged line"
+
+    def __format__(self, spec: str) -> str:
+        return f"{INJECTED}\nforged line"
+
+    def __len__(self) -> int:
+        return 999_999
+
+
+class FakeStr:
+    """Not a str, but claims to be one through ``__class__``."""
+
+    @property  # type: ignore[misc]
+    def __class__(self) -> type:  # type: ignore[override]
+        return str
+
+    def __repr__(self) -> str:
+        return f"{INJECTED}\nforged line"
+
+
+EVIL_TYPE = type(f"{INJECTED}\nForged", (), {})
+
+
+def plain_id(value: object) -> str:
+    # pytest would otherwise build IDs from these objects as if they were strs.
+    return type(value).__name__ if type(value).__name__.isidentifier() else "EVIL"
+
+
+def assert_clean(error: BaseException) -> None:
+    message = str(error)
+    assert INJECTED not in message
+    assert "\n" not in message
+    assert "forged" not in message
+    assert "999999" not in message
+
+
+def test_fake_str_really_passes_isinstance() -> None:
+    # Guards the premise of the FakeStr tests below.
+    assert isinstance(FakeStr(), str)
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        HostileStr("unknown_task"),
+        HostileStr("has space"),
+        HostileStr(""),
+        FakeStr(),
+        EVIL_TYPE(),
+    ],
+    ids=plain_id,
+)
+def test_hostile_unknown_names_are_sanitized(name: object) -> None:
+    for call in (
+        DEFAULT_PROMPT_REGISTRY.get,
+        DEFAULT_PROMPT_REGISTRY.versions,
+        DEFAULT_PROMPT_REGISTRY.default_version,
+    ):
+        with pytest.raises(PromptNotFoundError) as info:
+            call(name)  # type: ignore[operator]
+        assert_clean(info.value)
+
+
+@pytest.mark.parametrize("version", ["9.9.9", "", "  "])
+def test_hostile_valid_name_cannot_inject_through_later_messages(
+    version: str,
+) -> None:
+    # HostileStr("grounded_answer") equals the registered name, so it passes
+    # the name check; the version error must still use the plain name.
+    with pytest.raises(PromptVersionError) as info:
+        DEFAULT_PROMPT_REGISTRY.get(HostileStr(GROUNDED_ANSWER), version)
+    assert_clean(info.value)
+    assert "'grounded_answer'" in str(info.value)
+
+
+@pytest.mark.parametrize(
+    "version",
+    [
+        HostileStr("9.9.9"),
+        HostileStr("not a version"),
+        HostileStr(""),
+        HostileStr("   "),
+        FakeStr(),
+        EVIL_TYPE(),
+    ],
+    ids=plain_id,
+)
+def test_hostile_versions_are_sanitized(version: object) -> None:
+    with pytest.raises(PromptVersionError) as info:
+        DEFAULT_PROMPT_REGISTRY.get(GROUNDED_ANSWER, version)  # type: ignore[arg-type]
+    assert_clean(info.value)
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [HostileStr("extra"), HostileStr("bad name"), FakeStr(), EVIL_TYPE()],
+    ids=plain_id,
+)
+def test_hostile_unexpected_variable_names_are_sanitized(extra: object) -> None:
+    variables: dict[object, object] = {
+        "question": QUESTION,
+        "context": CONTEXT,
+        extra: "v",
+    }
+    with pytest.raises(PromptVariableError, match="unexpected variables") as info:
+        render_prompt(GROUNDED_ANSWER_V1_1_0, variables)  # type: ignore[arg-type]
+    assert_clean(info.value)
+
+
+@pytest.mark.parametrize("value", [FakeStr(), EVIL_TYPE()], ids=plain_id)
+def test_hostile_non_string_values_are_sanitized(value: object) -> None:
+    with pytest.raises(PromptVariableError, match="must be a string") as info:
+        render_grounded(question=QUESTION, context=value)
+    assert_clean(info.value)
+
+
+def test_hostile_values_cannot_bypass_the_blank_check() -> None:
+    class LooksFull(str):
+        def strip(self, chars: str | None = None) -> str:
+            return "not blank"
+
+    with pytest.raises(PromptVariableError, match="must not be empty"):
+        render_grounded(question=QUESTION, context=LooksFull("   "))
+
+
+def test_hostile_str_names_still_match_like_plain_names() -> None:
+    # Ordinary identifiers keep their behaviour: equal subclasses still select.
+    assert DEFAULT_PROMPT_REGISTRY.get(HostileStr(GROUNDED_ANSWER)) is (
+        GROUNDED_ANSWER_V1_1_0
+    )
+    assert DEFAULT_PROMPT_REGISTRY.get(
+        HostileStr(GROUNDED_ANSWER), HostileStr("1.0.0")
+    ) is (GROUNDED_ANSWER_V1_0_0)
+    rendered = render_prompt(
+        GROUNDED_ANSWER_V1_1_0,
+        {HostileStr("question"): QUESTION, HostileStr("context"): CONTEXT},
+    )
+    assert evidence_of(rendered) == CONTEXT
+
+
+def test_same_variable_supplied_twice_is_rejected() -> None:
+    class OtherHash(str):
+        def __hash__(self) -> int:
+            return 7
+
+        def __eq__(self, other: object) -> bool:
+            return other is self
+
+    with pytest.raises(PromptVariableError, match="supplied twice") as info:
+        render_prompt(
+            GROUNDED_ANSWER_V1_1_0,
+            {"question": QUESTION, "context": CONTEXT, OtherHash("context"): "x"},
+        )
+    assert_clean(info.value)
+
+
+def test_hostile_defaults_are_sanitized() -> None:
+    for defaults in (
+        {"demo": "1.0.0", HostileStr("other task"): "1.0.0"},
+        {"demo": HostileStr("2.0.0")},
+        {"demo": FakeStr()},
+        {"demo": "1.0.0", EVIL_TYPE(): "1.0.0"},
+    ):
+        with pytest.raises(PromptDefinitionError) as info:
+            registry((make(),), defaults)  # type: ignore[arg-type]
+        assert_clean(info.value)
+
+
+def test_definition_fields_are_stored_as_plain_strings() -> None:
+    template = make(name=HostileStr("demo"), version=HostileStr("1.0.0"))
+    for f in ("name", "version", "system_template", "user_template"):
+        assert type(getattr(template, f)) is str
+    assert repr(template.name) == "'demo'"
+
+
+def test_fake_template_rejected() -> None:
+    class FakeTemplate:
+        @property  # type: ignore[misc]
+        def __class__(self) -> type:  # type: ignore[override]
+            return PromptTemplate
+
+    with pytest.raises(PromptDefinitionError):
+        registry((FakeTemplate(),), {})  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        render_prompt(FakeTemplate(), {})  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        (HostileStr("grounded_answer"), "'grounded_answer'"),
+        (HostileStr("bad name"), "<unprintable string of length 8>"),
+        (FakeStr(), "<non-string value>"),
+        (EVIL_TYPE(), "<non-string value>"),
+        (b"x", "<bytes>"),
+        (1.5, "<float>"),
+    ],
+    ids=plain_id,
+)
+def test_describe_never_calls_caller_code(value: object, expected: str) -> None:
+    assert describe(value) == expected

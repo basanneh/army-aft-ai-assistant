@@ -13,7 +13,7 @@ import re
 from dataclasses import dataclass, field
 from string import Template
 
-from backend.prompts.errors import PromptDefinitionError
+from backend.prompts.errors import PromptDefinitionError, as_plain_str
 
 _NAME = re.compile(r"[a-z][a-z0-9_]{0,63}")
 _VERSION = re.compile(r"(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})")
@@ -48,8 +48,11 @@ class PromptTemplate:
 
     def __post_init__(self) -> None:
         for attr in ("name", "version", "system_template", "user_template"):
-            if not isinstance(getattr(self, attr), str):
+            plain = as_plain_str(getattr(self, attr))
+            if plain is None:
                 raise PromptDefinitionError(f"prompt {attr} must be a string")
+            # Store exact str copies: no subclass state or methods survive.
+            object.__setattr__(self, attr, plain)
         if not _NAME.fullmatch(self.name):
             raise PromptDefinitionError(
                 "prompt name must be lowercase letters, digits and underscores, "

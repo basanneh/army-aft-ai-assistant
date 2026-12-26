@@ -21,7 +21,7 @@ from dataclasses import dataclass
 from string import Template
 from xml.sax.saxutils import escape
 
-from backend.prompts.errors import PromptVariableError, describe
+from backend.prompts.errors import PromptVariableError, as_plain_str, describe
 from backend.prompts.templates import PromptIdentity, PromptTemplate
 
 _MAX_LISTED = 5
@@ -40,19 +40,31 @@ def render_prompt(
     template: PromptTemplate, variables: Mapping[str, object]
 ) -> RenderedPrompt:
     """Render ``template`` with ``variables``. Performs no I/O."""
-    if not isinstance(template, PromptTemplate):
+    if not issubclass(type(template), PromptTemplate):
         raise TypeError("template must be a PromptTemplate")
     if not isinstance(variables, Mapping):
         raise PromptVariableError("prompt variables must be a mapping")
 
     required = template.required_variables
-    supplied = set(variables)
     label = f"prompt {template.name!r} version {template.version!r}"
+
+    # Normalize names to exact strs, so caller-defined __eq__/__hash__/__repr__
+    # never influence matching or messages.
+    supplied: dict[str, object] = {}
+    unexpected: list[object] = []
+    for raw_name, value in variables.items():
+        name = as_plain_str(raw_name)
+        if name is None or name not in required:
+            unexpected.append(raw_name if name is None else name)
+        elif name in supplied:
+            raise PromptVariableError(f"{label}: variable {name!r} supplied twice")
+        else:
+            supplied[name] = value
+
     problems = []
-    missing = required - supplied
+    missing = required - set(supplied)
     if missing:
         problems.append(f"missing variables {sorted(missing)}")
-    unexpected = supplied - required
     if unexpected:
         problems.append(f"unexpected variables {_describe_all(unexpected)}")
     if problems:
@@ -60,14 +72,14 @@ def render_prompt(
 
     escaped: dict[str, str] = {}
     for name in sorted(required):
-        value = variables[name]
-        if not isinstance(value, str):
+        value = as_plain_str(supplied[name])
+        if value is None:
             raise PromptVariableError(f"{label}: variable {name!r} must be a string")
         if not value.strip():
             raise PromptVariableError(
                 f"{label}: variable {name!r} must not be empty or whitespace-only"
             )
-        escaped[name] = escape(str.__str__(value))
+        escaped[name] = escape(value)
 
     return RenderedPrompt(
         identity=template.identity,
@@ -77,7 +89,7 @@ def render_prompt(
     )
 
 
-def _describe_all(names: set[object]) -> str:
+def _describe_all(names: list[object]) -> str:
     described = sorted(describe(name) for name in names)
     shown = ", ".join(described[:_MAX_LISTED])
     extra = len(described) - _MAX_LISTED
