@@ -5184,6 +5184,198 @@ With `ClaudeProvider.from_env()` in place of `MockProvider`, the same `built.req
 - **AFT-027, OpenTelemetry:** attaches `PromptedRequest.prompt` (name and version) to traces and logs as attributes, without sending them to the model and without recording prompt text.
 - **AFT-040, RAG Evaluation:** runs evaluation sets per prompt version and records `PromptedRequest.prompt` with each result, so versions can be compared before promotion.
 
+## Context Assembly (AFT-021)
+
+`backend.context` turns a ranked retrieval response into **deterministic, budget-controlled evidence** for the AFT-020 `grounded_answer` prompt, plus a **structured source mapping** for citations. It is pure and offline: no database access, retrieval, embedding, score calculation or LLM call. It adds no dependencies and doesn't change any existing interface.
+
+### Architecture and public interface
+
+```
+SemanticRetriever.search ──▶ RetrievalResponse ─┐   (production default)
+HybridRetriever.search   ──▶ HybridResponse   ──┤
+                                               ▼
+              assemble_context(response, max_chars=…) ──▶ AssembledContext
+                                                             ├── context ──▶ build_generation_request(GROUNDED_ANSWER, {"context": …, "question": …})
+                                                             └── sources ──▶ citations (AFT-023)
+```
+
+| Name | What it is |
+|---|---|
+| `assemble_context(response, *, max_chars)` (signature) | Accepts a `RetrievalResponse` (semantic) or `HybridResponse`. `max_chars` is **required**, **keyword-only** and has no default: call it as `assemble_context(response, max_chars=8_000)`. |
+| `AssembledContext` | `context`, `sources`, `collection`, `input_chunks`, `unique_chunks`, `duplicates_removed`, `included_chunks`, `excluded_chunks`, `context_chars`, `max_chars`, and an `is_empty` property. Frozen. |
+| `ContextSource` | `source_id`, `rank`, `chunk` (`ChunkSource`), `collection` (`RetrievalCollection`) and `result` (the original `RetrievedChunk` or `HybridChunk`), plus convenience properties: `chunk_id`, `chunk_set_id`, `document_id`, `edition_id`, `text`, `chapter`, `pages`, `page_labels`, `source_spans`, `publication_number`, `publication_title`. Frozen. |
+| `ContextAssemblyError` | The base error, with subclasses `InvalidContextBudgetError` (also a `ValueError`), `InvalidRetrievalInputError`, `SourceMetadataMismatchError` and `ConflictingDuplicateError`. |
+
+`AssembledContext` checks these relationships when it's built, so they always hold:
+
+- `input_chunks = unique_chunks + duplicates_removed`
+- `unique_chunks = included_chunks + excluded_chunks`
+- `included_chunks = len(sources)`
+- `context_chars = len(context) ≤ max_chars`
+- source ids run 1..n
+
+`RerankedResponse` (AFT-017, still experimental) and `LexicalResponse` are not accepted.
+
+### Source metadata and provenance
+
+The existing models are reused; there is no new publication model and no new query:
+
+- **Chunk provenance:** the stored `ChunkSource`. For hybrid results it's `HybridChunk.source` itself; for semantic results it's built field by field from the `RetrievedChunk`. It carries the ids, the original `text` and its `text_sha256`, `chapter`, the physical `pages`, the printed `page_labels`, `source_spans`, headings and so on.
+- **Publication metadata:** the response's `RetrievalCollection`, which the retriever already reads from the database (`publication_number`, `title`, `publication_date`, `verification`, `pdf_fingerprint_verified`).
+  - `verification` and `pdf_fingerprint_verified` are passed through exactly as recorded and make no stronger claim. For example, chunk set 47 records `chunked-source` and `pdf_fingerprint_verified = False`.
+- **The original result** is kept whole in `ContextSource.result`, so its score and the score's meaning are preserved: cosine `similarity` and `distance` for semantic results, and the RRF `rrf_score` with per-method ranks for hybrid results.
+
+Every result's `chunk_set_id`, `document_id` and `edition_id` must equal the collection's; otherwise `SourceMetadataMismatchError` is raised. **Embedding space:** each semantic result's `space_fingerprint` must equal the collection's. It's compared as stored, never recomputed, for every result before deduplication and budgeting; a mismatch raises `SourceMetadataMismatchError`, because a similarity from another embedding space isn't comparable. Hybrid results carry no per-result fingerprint, so there is nothing to compare: `HybridRetriever` checks the requested space against the collection when it searches, and the collection's fingerprint is passed through. Malformed metadata raises `InvalidRetrievalInputError`, with only the result position in the message. The checks follow the ingestion contracts (`ChapterRefModel`, `PageLabelModel`, `ChunkSpanModel`):
+
+- **Collection** (checked even when there are no results): `chunk_set_id` is a positive int, the ids are strings, and the publication fields are each a string or `None`.
+- **Each result:**
+  - `chapter` is `None` or a `ChapterRef` with a positive number and a title that is a string or `None`;
+  - `pages` is a tuple of positive ints;
+  - `page_labels` is a tuple of `PageLabel` (positive page number, label a string or `None`);
+  - `source_spans` is a tuple of `ChunkSpan` (positive page, non-negative offsets).
+
+Optional metadata stays optional: front matter without a chapter, pages without a printed label, and empty tuples are all valid. A publication is never guessed from chunk text or hardcoded, and nothing is written back to the database. **The RAG orchestration layer (AFT-022)** is responsible for choosing the collection, calling the retriever and passing its response here unchanged. If a later source needs metadata the response doesn't carry, it should come in as an explicit typed input rather than a lookup inside assembly.
+
+### Deduplication and ordering
+
+- **Order:** results are processed in the order the retriever supplied them. Nothing is sorted, reranked or rescored.
+- **Duplicates:** the identity is `(chunk_set_id, chunk_id)`. The first occurrence is kept, together with its original rank.
+  - Equal text under different identities, and neighbouring chunks from the same section, are separate sources.
+  - A repeated identity whose `ChunkSource` differs in any way (text, hash, pages, labels, spans, chapter, section, ordinal…) raises `ConflictingDuplicateError`.
+- **Rank versus source id:** `rank` is the original retrieval rank and never changes. `source_id` is the `[Source N]` label, assigned 1..n after deduplication and budgeting. They differ when duplicates were removed (ranks 1, 3 can become sources 1, 2).
+
+### Evidence format
+
+The publication, chapter and page values in this example are illustrative, not hardcoded data:
+
+```
+[Source 1]
+Publication: ATP 7-22.02
+Chapter: 5, Conditioning Drills
+Page: 5-9
+Content:
+<original chunk text, exactly as stored>
+
+[Source 2]
+…
+```
+
+- **Separator:** blocks are joined with a blank line (`SEPARATOR = "\n\n"`).
+- **Content:** the chunk text is included without stripping or truncation.
+- **Pages:**
+  - several printed labels appear as `Pages: 5-9, 5-10`;
+  - a page without a printed label appears as `PDF page 110 (no printed label)`;
+  - without any labels, the physical pages are used.
+- **Missing values** are shown as `not recorded`. No label is ever invented, and no Python `repr` is used for display.
+- **Line breaks in metadata** (publication number, chapter title, page label) are collapsed to spaces **in the display only**, so a metadata value can't start a forged line. The structured records keep the original values.
+
+### Context budgeting
+
+`max_chars` is a strictly positive `int` (`bool` is rejected). It limits `len(context)` of the **complete** formatted string: source labels, metadata lines, chunk text and separators. Whole blocks are added in order while the total still fits. At the **first** block that doesn't fit, selection stops: no truncation, no skipping ahead to a smaller lower-ranked chunk. `excluded_chunks` counts every unique chunk not included.
+
+The tests and examples use 8,000 characters as an **illustrative value, not a tuned production setting**. Against chunk set 47, the query "How many exercises are in Conditioning Drill 2?" (default `top_k`=5) assembled all 5 sources in 2,465 characters; at 2,000 characters, 4 were included and 1 excluded.
+
+Limitations:
+
+- **Characters are not LLM tokens.** English averages about 4 characters per token, and tables and numbers vary.
+- **This is a raw evidence budget, not a request budget.** The prompt instructions, the question, AFT-020's XML escaping (each `&`, `<` or `>` grows to 4–5 characters) and the output tokens all add size.
+- **BGE's tokenizer doesn't give Claude token counts.**
+- **Model-specific token budgeting is deferred** to the orchestration layer. No tokenizer dependency or token-counting API call is used.
+
+### Empty context
+
+When retrieval returns nothing, or the first unique block doesn't fit the budget, the result is a valid `AssembledContext` with `context == ""`, no sources, `is_empty == True` and accurate counts. No placeholder evidence is created and no LLM is called. AFT-020's builder rejects a blank `context` (`PromptVariableError`). **AFT-022** decides what to do instead, for example returning a standard insufficient-evidence response without generation.
+
+### Security considerations
+
+- **Retrieved text and metadata are untrusted data.**
+  - `context` is passed **raw** to `build_generation_request`, and AFT-020 XML-escapes it exactly once. Assembly never pre-escapes, so nothing is escaped twice.
+  - Evidence stays in the user message, apart from the system instructions.
+- **`[Source N]` text inside a chunk is just text.** `AssembledContext.sources` is the authoritative mapping; citations must be resolved from it, never by parsing the rendered string.
+- **These measures are structural, not complete prompt-injection defenses.** Source delimiters, metadata line collapsing and XML escaping can't stop a persuasive instruction inside a retrieved passage from influencing the model.
+- **Errors and logs carry no content.** Error messages give result positions only. The single INFO log line has counts, sizes and `chunk_set_id`: never chunk text, metadata values, questions, prompts or credentials.
+
+### Usage
+
+Offline, with any response object:
+
+```python
+from backend.context import assemble_context
+from backend.prompts import GROUNDED_ANSWER, build_generation_request
+
+assembled = assemble_context(response, max_chars=8_000)  # illustrative budget
+if assembled.is_empty:
+    ...  # AFT-022: insufficient-evidence handling; do not call the LLM
+else:
+    built = build_generation_request(
+        GROUNDED_ANSWER, {"context": assembled.context, "question": question}
+    )
+    # provider.generate(built.request); cite via assembled.sources[i].source_id
+```
+
+With the real semantic retriever (read-only):
+
+```python
+from backend.embeddings import EmbeddingService
+from backend.retrieval import RetrievalRequest, SemanticRetriever
+
+retriever = SemanticRetriever(EmbeddingService.load("bge-small", offline=True))
+response = retriever.search(RetrievalRequest(question, chunk_set_id, space_fingerprint))
+assembled = assemble_context(response, max_chars=8_000)
+```
+
+### Tests
+
+```bash
+# From backend/: offline (no database, model, network or API key)
+uv run pytest tests/test_context_assembly.py --cov=backend.context --cov-report=term-missing
+
+# Opt-in, read-only: real retrieval -> context -> AFT-020 builder (stored r07 collection, cached BGE).
+# The PG* settings are read literally from ../.env (no shell evaluation), only for this command.
+python3 -c '
+import os, sys
+env = dict(os.environ)
+for line in open("../.env", encoding="utf-8"):
+    key, sep, value = line.rstrip("\n").partition("=")
+    if sep and key.startswith("PG"):
+        env[key] = value
+os.execvpe(sys.argv[1], sys.argv[1:], env)
+' env AFT_DB_TESTS=1 AFT_EMBEDDING_MODELS=1 HF_HUB_OFFLINE=1 \
+  uv run --group embeddings pytest -m integration tests/test_context_assembly_real.py
+```
+
+**Loading the database settings.** Sourcing `.env` (for example `set -a; . <(grep '^PG' ../.env)`) runs those lines as shell code, so a value containing `$(…)` or backticks would be executed, even without `eval`. The literal loader above (the approach used in AFT-016) only splits each `PG*` line at the first `=`. It never interprets quotes, `$` or escapes, so values must be written unquoted. It sets the variables for the one command it starts, and prints nothing. It doesn't make `.env` itself trustworthy: anyone who can edit `.env` still controls the connection settings.
+
+These tests check assembly and prompt integration. They don't measure answer quality, which is AFT-040's job.
+
+**Documentation debt (AFT-029):** the older database sections of this README (*Database → Connecting and verifying*, and *Vector Ingestion*) still load settings with `set -a; . <(grep '^PG' ../.env)`, which runs `.env` lines as shell code. They should switch to the literal loader shown above. This is deferred to AFT-029 cleanup and wasn't changed in AFT-021.
+
+### Review corrections and verification status
+
+Review corrections (C9 to C12):
+
+- **C9:** the usage examples call `assemble_context(response, max_chars=8_000)`; the `*` appears only in the documented signature. The example was run as written.
+- **C10:** the opt-in test command reads the `PG*` settings literally instead of sourcing `.env`, which would run it as shell code. Older sections are recorded above as AFT-029 documentation debt.
+- **C11:** malformed collection or citation metadata raises a typed `InvalidRetrievalInputError` (position only), while valid optional metadata stays accepted.
+- **C12:** every semantic result's `space_fingerprint` must match the collection's, checked before deduplication and budgeting. Hybrid results carry no per-result fingerprint (see *Source metadata and provenance*).
+
+Verification, all offline except the opt-in test (no paid API calls):
+
+| Run | When | Result |
+|---|---|---|
+| Context assembly tests | latest (after C12) | **114 passed**, `backend.context` coverage **100%** |
+| Affected tests (semantic, hybrid, RRF, reranking, prompts, LLM) | latest (after C12) | **510 passed** |
+| Opt-in real test (read-only, cached BGE, chunk set 47) | latest (after C12) | **2 passed** |
+| Ruff lint and format, `git diff --check` | latest (after C12) | passed |
+| Full default suite | **earlier, before C9 to C12**; not rerun afterwards | 2,048 passed, 0 failed, 184 skipped; 88% overall coverage |
+
+The C9 to C12 corrections were checked with the targeted runs above, not with a new full-suite run.
+
+### Relationship to AFT-022 and AFT-023
+
+- **AFT-022 (RAG Answer Generation):** runs retrieval, calls `assemble_context` with a configured budget, handles `is_empty`, builds the request and calls the `LLMProvider`. It's also where model-specific token budgeting belongs.
+- **AFT-023 (structured citations):** resolves a cited `source_id` through `AssembledContext.sources` to its chunk, publication, chapter, pages, printed labels and source spans, without parsing the evidence string.
+
 ## Frontend
 
 The browser client lives in [`frontend/`](frontend/). Setup, commands,
