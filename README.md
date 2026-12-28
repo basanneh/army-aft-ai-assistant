@@ -5376,6 +5376,221 @@ The C9 to C12 corrections were checked with the targeted runs above, not with a 
 - **AFT-022 (RAG Answer Generation):** runs retrieval, calls `assemble_context` with a configured budget, handles `is_empty`, builds the request and calls the `LLMProvider`. It's also where model-specific token budgeting belongs.
 - **AFT-023 (structured citations):** resolves a cited `source_id` through `AssembledContext.sources` to its chunk, publication, chapter, pages, printed labels and source spans, without parsing the evidence string.
 
+## Grounded RAG Answer Generation (AFT-022)
+
+`backend.rag` answers one question from one explicitly selected collection. It coordinates the existing components and reimplements none of them: semantic retrieval (AFT-014), context assembly (AFT-021), the versioned `grounded_answer` prompt (AFT-020) and one injected LLM provider (AFT-018, AFT-019).
+
+**A working pipeline is not an evaluated one.** A successful run means each stage completed. It does not mean the answer is correct, grounded in the evidence, or properly cited. Answer quality is measured formally in AFT-040, and citations are added in AFT-023.
+
+### Architecture
+
+```
+RetrievalRequest + RagOptions
+        │
+        ▼
+1. resolve the grounded_answer prompt version in the injected registry  ── unknown version: PromptVersionError (no retrieval)
+2. retriever.search(request)        SemanticRetriever; opens and closes its own connection
+3. check the response against the request (type, chunk set, embedding space, top_k, filters)
+4. assemble_context(response, max_chars=options.max_context_chars)
+5. context empty? ── yes ──► RagResult(status="insufficient_evidence")   no prompt, no provider call
+        │ no
+        ▼
+6. build_generation_request(GROUNDED_ANSWER, {question, raw context}, version=<resolved>, registry=<same>)
+7. provider.generate(request)       exactly one call: no retry, no fallback
+8. RagResult(status = generated | incomplete | empty_output)
+```
+
+### Public interface
+
+```python
+from backend.rag import RagOptions, RagResult, RagService
+
+service = RagService(retriever, provider)            # registry=DEFAULT_PROMPT_REGISTRY
+result: RagResult = service.answer(request, options) # request: RetrievalRequest
+```
+
+- **`RetrievalRequest`** (existing, unchanged) carries the question (`query`), `chunk_set_id`, the complete embedding-space fingerprint, `top_k` (default unchanged) and optional `chapter` and `content_class` filters. It rejects a blank or non-string question when it's created.
+- **`RagOptions`** (frozen):
+  - `max_context_chars` is **required** and has no default. A bool or a value below 1 raises the existing `InvalidContextBudgetError`.
+  - `max_output_tokens` defaults to the AFT-018 `DEFAULT_MAX_TOKENS` (512). A bool or a value below 1 raises `InvalidRagOptionsError`.
+  - `prompt_version`: `None` means the registry's configured default for `grounded_answer` (currently 1.1.0). An explicit version is used exactly or rejected, never replaced.
+- **`RagService(retriever, provider, *, registry=DEFAULT_PROMPT_REGISTRY)`**: all three are injected.
+
+The 8,000-character budget and 256 output tokens in the examples are illustrative, not tuned production settings.
+
+### Dependency injection
+
+- **Retriever:** any object with `search(request) -> RetrievalResponse` (the `Retriever` protocol). In production that's `SemanticRetriever`. Hybrid, lexical and reranked responses are rejected: semantic retrieval stays the only production path, and nothing activates BM25-style or reranked retrieval automatically.
+- **Provider:** any `LLMProvider`. `backend.rag` never imports the Anthropic SDK. There's no provider factory, no default provider, no routing, no retry and no fallback, and `MockProvider` is never used unless you pass it in.
+- **Registry:** the same injected `PromptRegistry` resolves the version before retrieval and renders the prompt. The resolved version is passed to the builder explicitly, so a version can't be resolved in one registry and rendered from another.
+
+### Retrieval, connections and context
+
+- **Connections:** the service calls `retriever.search(request)` without a connection. `SemanticRetriever` opens its own connection, runs its read-only transaction and closes the connection before `search` returns. So no transaction is open, and no connection is held, during the LLM call. The opt-in integration test checks this. Caller-supplied connections aren't supported in this story, and there's no pooling.
+- **Response checks:** before assembly, the service checks that the response is a `RetrievalResponse` for the requested chunk set and embedding space (`IncompatibleEmbeddingSpaceError` for a different space), has at most `top_k` results, and matches the chapter and content-class filters. Anything else raises `InvalidRetrievalInputError`. The response doesn't record the query text, so that can't be compared.
+- **Unchanged:** retrieval SQL and search behaviour. There are no similarity thresholds: a low similarity score isn't treated as proof that evidence is missing.
+- **Budget:** `max_context_chars` limits only the raw assembled evidence (AFT-021). The full prompt is larger: system text, the question, the evidence tags and XML escaping. The service doesn't enforce Claude input tokens exactly, and it makes no token-counting calls.
+
+### Prompt identity
+
+`result.prompt` is the `PromptIdentity` the registry actually resolved, for example `grounded_answer@1.1.0`. The context is passed raw, and AFT-020 escapes it exactly once. No prompt versions were added or changed, and no citation instructions were added.
+
+### Response model: `RagResult`
+
+`RagResult` is frozen, and it checks its invariants when it's created. It's an internal record, not a public API payload: AFT-024 decides what an API exposes.
+
+| Field | Meaning |
+|---|---|
+| `question` | The validated question (`request.query`) |
+| `status` | One of the four statuses below |
+| `answer` | Provider text exactly, `""` for `empty_output`, or the fixed abstention message |
+| `retrieval` | The original `RetrievalResponse`: collection identity, embedding fingerprint, ranks, distances and similarities, retriever timings |
+| `context` | The `AssembledContext`: evidence string, `sources` mapping and accounting |
+| `prompt` | The resolved `PromptIdentity`, or `None` |
+| `generation` | The provider's original `GenerationResponse`, or `None` |
+| `timings` | `RagTimings` (below) |
+
+Convenience properties: `sources` (always a tuple; empty for abstention), `collection`, `provider`, `model` (the model the provider reported), `finish_reason`, `usage` and `generation_attempted`.
+
+**Statuses describe what happened, not answer quality:**
+
+| Status | When | `answer` | Prompt and generation |
+|---|---|---|---|
+| `generated` | `finish_reason == "stop"` and the text isn't blank | Provider text, unchanged | Present |
+| `incomplete` | `finish_reason` is `length` (output token limit) or `other` (for example a refusal) | Provider text, possibly partial or empty | Present |
+| `empty_output` | `finish_reason == "stop"` and the text is empty or whitespace | `""`; the original whitespace stays in `generation.text` | Present |
+| `insufficient_evidence` | The assembled context is empty | `The supplied evidence does not answer this question.` | Both `None`; no generation timing |
+
+### Application-level and model-level abstention
+
+- **Application-level** (`insufficient_evidence`): the retriever returned nothing, or no complete chunk fit the budget. The service builds no prompt and doesn't call the provider. It reports no provider, model, usage or generation latency, and the retrieval and context accounting are kept.
+- **Model-level:** the context wasn't empty, and the model may still reply that the evidence doesn't answer the question, as the `grounded_answer` prompt instructs. That result's status is `generated`, because the service doesn't parse answers. Non-empty context doesn't guarantee the question is answerable, and a successful LLM call isn't proof of a correct or grounded answer.
+
+### Technical failures
+
+Errors propagate with their existing types and are never converted into an abstention:
+
+| Failure | Error | Provider called? |
+|---|---|---|
+| Invalid question or request | `InvalidRetrievalRequestError` (when `RetrievalRequest` is created), `TypeError` | No |
+| Invalid budget or output tokens | `InvalidContextBudgetError`, `InvalidRagOptionsError` (when `RagOptions` is created) | No |
+| Unknown or invalid prompt version | `PromptVersionError` (before retrieval) | No |
+| Database or retrieval failure | `RetrievalError` subclasses, `DatabaseConfigError`, `DatabaseConnectionError` | No |
+| Embedding-space incompatibility | `IncompatibleEmbeddingSpaceError`, or `SourceMetadataMismatchError` for a single result | No |
+| Malformed or mismatched response, context assembly failure | `ContextAssemblyError` subclasses | No |
+| Prompt rendering failure | `PromptError` subclasses | No |
+| Provider authentication, timeout, rate limit, malformed response | `ProviderAuthenticationError`, `ProviderTimeoutError`, `ProviderRateLimitError`, `ProviderResponseError` | Once, never retried |
+
+Incomplete generation and empty output are statuses, not errors: the provider call succeeded. The service adds only one exception type, `InvalidRagOptionsError` (a `RagError` and `ValueError`). It also raises the existing `ProviderResponseError` if an injected provider returns something other than a `GenerationResponse`.
+
+### Timing and token usage
+
+`RagTimings` holds `retrieval_ms`, `assembly_ms`, `prompt_ms`, `generation_ms` and `total_ms`. The service measures each one with `time.perf_counter` (a monotonic clock), and each must be finite and non-negative. `prompt_ms` and `generation_ms` are `None` when generation wasn't attempted.
+
+The provider's own `generation.latency_ms` is kept separately and is never added to `generation_ms` or `total_ms`. The retriever's internal breakdown stays in `result.retrieval.timings`.
+
+Token usage is the provider's `TokenUsage`, or `None` when it reported none: unknown usage is never shown as 0. There's no pricing, cost estimation, caching or OpenTelemetry instrumentation in this story.
+
+### Security and privacy
+
+- **Untrusted data:** questions, evidence and answers are treated as untrusted. The service logs one INFO line per answer containing only explicitly trusted values: the status, the chunk set id, counts, stage timings, token counts, the normalized finish reason, and the prompt version if it is numeric `MAJOR.MINOR.PATCH` (otherwise `<invalid>`).
+- **Provider identifiers aren't logged:** provider and model strings are never logged, because they come from outside the application. A safe-character pattern would stop log injection, but a string made only of permitted characters can still be confidential (for example an internal deployment name). The full values stay in `result.provider`, `result.model` and `result.generation`.
+- **Not logged:** the question, the evidence, the prompt and the answer. Error messages name positions and fields only.
+- **SDK debug logs:** the Anthropic SDK's own `DEBUG` logging (`anthropic._base_client`) includes complete request bodies. Keep that logger above `DEBUG` in production.
+- **Prompt instructions are not a guarantee:** they don't eliminate hallucination or prompt injection. The XML escaping and source delimiters are structural measures only.
+- **No agents or tools:** there's no tool calling and no web retrieval.
+
+### Usage
+
+With `MockProvider` (offline, no API key):
+
+```python
+from backend.embeddings import EmbeddingService
+from backend.llm import MockProvider
+from backend.rag import RagOptions, RagService
+from backend.retrieval import RetrievalRequest, SemanticRetriever
+
+retriever = SemanticRetriever(EmbeddingService.load("bge-small", offline=True))
+service = RagService(retriever, MockProvider(text="Mock answer."))
+result = service.answer(
+    RetrievalRequest(question, chunk_set_id, space_fingerprint),
+    RagOptions(max_context_chars=8_000, max_output_tokens=256),  # illustrative
+)
+if result.status == "insufficient_evidence":
+    ...  # no LLM call was made
+```
+
+With Claude (a paid call; the API key comes from the environment, never from code):
+
+```python
+from backend.llm import ClaudeProvider
+
+service = RagService(retriever, ClaudeProvider.from_env())
+result = service.answer(request, RagOptions(max_context_chars=8_000, max_output_tokens=256))
+print(result.status, result.model, result.usage, result.prompt)
+for source in result.sources:   # authoritative mapping for AFT-023 citations
+    print(source.source_id, source.rank, source.publication_number, source.page_labels)
+```
+
+### Tests
+
+```bash
+# From backend/: offline (no database, model, network or API key)
+uv run pytest tests/test_rag_service.py --cov=backend.rag --cov-branch --cov-report=term-missing
+
+# Opt-in, read-only: real SemanticRetriever + cached BGE + MockProvider (no paid calls).
+# Literal PG* loader, as in AFT-021 (no shell evaluation of .env).
+python3 -c '
+import os, sys
+env = dict(os.environ)
+for line in open("../.env", encoding="utf-8"):
+    key, sep, value = line.rstrip("\n").partition("=")
+    if sep and key.startswith("PG"):
+        env[key] = value
+os.execvpe(sys.argv[1], sys.argv[1:], env)
+' env AFT_DB_TESTS=1 AFT_EMBEDDING_MODELS=1 HF_HUB_OFFLINE=1 \
+  uv run --group embeddings pytest -m integration tests/test_rag_service_real.py
+```
+
+What the tests cover:
+
+- **Offline tests:** stage order; the exact `GenerationRequest`; evidence escaped once; prompt versions and the registry consistency checks; provider metadata and usage; source mapping; timings; both abstention cases with zero provider calls; validation; mismatched responses; every failure category with no provider call or retry; empty and truncated output; `RagResult` invariants; and log privacy.
+- **Both providers:** the same path runs with `MockProvider` and with `ClaudeProvider` over an `httpx2.MockTransport`.
+- **Opt-in test:** checks that the retriever's own connections are closed when generation starts.
+
+### Verification
+
+All runs offline except the opt-in tests. No paid API calls, no database writes, no embedding changes.
+
+| Run | Result |
+|---|---|
+| RAG tests (`tests/test_rag_service.py`), after C11 | **109 passed**; `backend.rag` coverage **100%** (173 statements, 50 branches) |
+| Affected tests (RAG, context, prompts, LLM, Claude, semantic, hybrid, RRF, reranking), after C11 | **845 passed** |
+| Opt-in real RAG test with `MockProvider` (read-only, cached BGE, chunk set 47), after C11 | **2 passed** |
+| Opt-in real tests, RAG plus AFT-021, before C11 | **4 passed** |
+| Full default suite, run once **before C11** and not rerun | **2,188 passed, 1 failed, 186 skipped**; 89% overall coverage |
+| Ruff lint and format, `git diff --check` | passed (after C11) |
+
+**C11 (logging hardening, final review):** the service no longer logs provider or model strings, even ones made only of permitted characters (regression tests use such sentinels). `RagResult` also now requires a `grounded_answer` prompt identity. These are localized changes, checked with the focused and affected runs above, so **the full suite did not completely pass**: its one failure is described below.
+
+The one full-suite failure was the AFT-029 timing test `tests/test_chunking.py::test_pathological_documents_are_linear[many-sections]`. Its absolute limit `large < 10` failed: chunking 1,000,000 characters took 10.97 s while the whole suite was running. Rerun once in isolation, it passed (36.0 s for the whole test). The test is unchanged, its assertions weren't weakened, and its cause hasn't been established. AFT-022 doesn't touch chunking.
+
+### Limitations
+
+- **Budget:** `max_context_chars` limits only the raw evidence. Exact Claude input tokens aren't enforced or counted.
+- **Model-level abstention** isn't detected: such answers have status `generated`.
+- **Query text:** the retrieval response doesn't record the query, so the service can't check that a response answers the same question text.
+- **Connections:** callers can't supply a connection, and there's no pooling.
+- **Question length:** `RetrievalRequest` doesn't limit it, and the retrieval models were left unchanged.
+- **Output token cap (F3):** a `max_output_tokens` above the provider's own limit (for example more than 128,000 with `ClaudeProvider`) is detected only after retrieval and assembly. The provider then raises `ProviderRequestError` before any network call, so only retrieval work is wasted. There's no provider-capabilities interface in this story; AFT-024 configuration validation should check it.
+- **Failure logging (F4):** the service writes a log line only for completed answers (including abstentions). Technical failures propagate without a service log line, and AFT-024 should log the error category when it maps errors to HTTP responses.
+
+### Relationship to later stories
+
+- **AFT-023 (structured citations):** resolves cited `source_id`s through `result.sources`, without parsing the evidence string. No citation instructions or validation were added here.
+- **AFT-024 (API):** chooses what a FastAPI response exposes from `RagResult`, and maps the error types above to HTTP responses. `insufficient_evidence` is a normal result, not an error.
+- **AFT-040 (RAG evaluation):** measures answer quality, groundedness and model-level abstention. `status` is not such a measure.
+
 ## Frontend
 
 The browser client lives in [`frontend/`](frontend/). Setup, commands,
