@@ -10,8 +10,9 @@
 3. Check the response against the request (type, chunk set, embedding
    space, ``top_k`` and filters).
 4. AFT-021 :func:`~backend.context.assemble_context`.
-5. Application-level abstention when the context is empty: no prompt, no
-   provider call.
+5. No generation when the context is empty: ``insufficient_evidence`` when
+   retrieval returned no chunks, ``context_budget_exhausted`` when chunks were
+   retrieved but none fit the budget. No prompt, no provider call.
 6. AFT-020 :func:`~backend.prompts.build_generation_request` with the raw
    context and the version resolved in step 1, from the same registry.
 7. One call to the injected :class:`~backend.llm.LLMProvider`.
@@ -39,6 +40,7 @@ from backend.prompts import (
     build_generation_request,
 )
 from backend.rag.models import (
+    CONTEXT_BUDGET_EXHAUSTED_ANSWER,
     INSUFFICIENT_EVIDENCE_ANSWER,
     RagOptions,
     RagResult,
@@ -182,10 +184,20 @@ class RagService:
         assembly_ms = _ms(stage)
 
         if context.is_empty:
+            # No retrieved chunks, or none fit the budget: two different
+            # outcomes, neither of which calls the provider. The budget is never
+            # raised, no chunk is truncated and retrieval is not retried.
+            exhausted = context.unique_chunks > 0
             result = RagResult(
                 question=request.query,
-                status="insufficient_evidence",
-                answer=INSUFFICIENT_EVIDENCE_ANSWER,
+                status="context_budget_exhausted"
+                if exhausted
+                else "insufficient_evidence",
+                answer=(
+                    CONTEXT_BUDGET_EXHAUSTED_ANSWER
+                    if exhausted
+                    else INSUFFICIENT_EVIDENCE_ANSWER
+                ),
                 retrieval=response,
                 context=context,
                 prompt=None,

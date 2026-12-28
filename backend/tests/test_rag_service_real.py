@@ -22,8 +22,14 @@ from test_vector_ingestion_real_model import GOLDEN_SPACE
 from backend.database import connect
 from backend.embeddings import EmbeddingService
 from backend.llm import GenerationRequest, GenerationResponse, MockProvider
-from backend.rag import INSUFFICIENT_EVIDENCE_ANSWER, RagOptions, RagService
+from backend.rag import (
+    CONTEXT_BUDGET_EXHAUSTED_ANSWER,
+    INSUFFICIENT_EVIDENCE_ANSWER,
+    RagOptions,
+    RagService,
+)
 from backend.retrieval import RetrievalRequest, SemanticRetriever
+from backend.retrieval.models import MAX_CHAPTER
 
 pytestmark = pytest.mark.integration
 
@@ -113,13 +119,33 @@ def test_real_rag_with_mock_provider(chunk_set_id: int, service_parts) -> None:
     assert t.generation_ms is not None and t.total_ms >= t.retrieval_ms
 
 
-def test_real_rag_abstains_when_nothing_fits(chunk_set_id: int, service_parts) -> None:
+def test_real_rag_budget_exhausted_when_nothing_fits(
+    chunk_set_id: int, service_parts
+) -> None:
     service, provider = make_service(service_parts)
     result = service.answer(
         RetrievalRequest(QUERY, chunk_set_id, GOLDEN_SPACE),
         RagOptions(max_context_chars=1),
     )
+    assert result.status == "context_budget_exhausted"
+    assert result.answer == CONTEXT_BUDGET_EXHAUSTED_ANSWER
+    assert provider.calls == 0
+    assert result.context.unique_chunks > 0
+    assert result.context.excluded_chunks == result.context.unique_chunks
+    assert result.sources == () and result.prompt is None
+
+
+def test_real_rag_insufficient_evidence_when_nothing_is_retrieved(
+    chunk_set_id: int, service_parts
+) -> None:
+    service, provider = make_service(service_parts)
+    # A chapter number no document has: a valid search with an empty result.
+    result = service.answer(
+        RetrievalRequest(QUERY, chunk_set_id, GOLDEN_SPACE, chapter=MAX_CHAPTER),
+        OPTIONS,
+    )
     assert result.status == "insufficient_evidence"
     assert result.answer == INSUFFICIENT_EVIDENCE_ANSWER
     assert provider.calls == 0
-    assert result.context.input_chunks > 0 and result.sources == ()
+    assert result.retrieval.results == () and result.context.input_chunks == 0
+    assert result.collection.chunk_set_id == chunk_set_id

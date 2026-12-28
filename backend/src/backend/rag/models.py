@@ -22,15 +22,25 @@ from backend.llm import (
 from backend.prompts import GROUNDED_ANSWER, PromptIdentity
 from backend.retrieval import RetrievalCollection, RetrievalResponse
 
-RagStatus = Literal["generated", "incomplete", "empty_output", "insufficient_evidence"]
+RagStatus = Literal[
+    "generated",
+    "incomplete",
+    "empty_output",
+    "insufficient_evidence",
+    "context_budget_exhausted",
+]
 """What happened, not how good the answer is.
 
 - ``generated``: the provider finished normally (``stop``) with non-blank text.
 - ``incomplete``: the provider stopped early: ``length`` (the output token
   limit) or ``other`` (for example a refusal). The text may be partial or empty.
 - ``empty_output``: the provider finished normally but returned only whitespace.
-- ``insufficient_evidence``: application-level abstention. No usable context
-  was assembled, so no prompt was built and no provider was called.
+- ``insufficient_evidence``: application-level abstention. Retrieval returned
+  no chunks, so no prompt was built and no provider was called.
+- ``context_budget_exhausted``: retrieval returned chunks, but not one complete
+  chunk fit ``max_context_chars``. This is a configuration outcome, not
+  missing evidence: no prompt was built and no provider was called. It must
+  not be counted as a correct abstention (AFT-040).
 """
 
 STATUSES: tuple[RagStatus, ...] = (
@@ -38,10 +48,21 @@ STATUSES: tuple[RagStatus, ...] = (
     "incomplete",
     "empty_output",
     "insufficient_evidence",
+    "context_budget_exhausted",
 )
 
+NOT_GENERATED: frozenset[RagStatus] = frozenset(
+    {"insufficient_evidence", "context_budget_exhausted"}
+)
+"""Outcomes where no prompt was built and no provider was called."""
+
 INSUFFICIENT_EVIDENCE_ANSWER = "The supplied evidence does not answer this question."
-"""The fixed answer for application-level abstention."""
+"""The fixed answer when retrieval returned no chunks."""
+
+CONTEXT_BUDGET_EXHAUSTED_ANSWER = (
+    "Retrieved evidence could not fit within the configured context budget."
+)
+"""The fixed answer when retrieved chunks were all excluded by the budget."""
 
 
 class RagError(Exception):
@@ -142,8 +163,9 @@ class RagResult:
     It is not a public API payload: what is exposed is decided in AFT-024.
 
     ``answer`` is the provider's text exactly, except for ``empty_output``
-    (``""``; the original whitespace stays in ``generation.text``) and
-    ``insufficient_evidence`` (:data:`INSUFFICIENT_EVIDENCE_ANSWER`).
+    (``""``; the original whitespace stays in ``generation.text``),
+    ``insufficient_evidence`` (:data:`INSUFFICIENT_EVIDENCE_ANSWER`) and
+    ``context_budget_exhausted`` (:data:`CONTEXT_BUDGET_EXHAUSTED_ANSWER`).
     """
 
     question: str
@@ -168,13 +190,25 @@ class RagResult:
             and self.context.input_chunks == len(self.retrieval.results)
         ):
             raise ValueError("rag result is inconsistent")
-        if self.status == "insufficient_evidence":
+        c = self.context
+        if self.status in NOT_GENERATED:
+            if self.status == "insufficient_evidence":
+                specific = (
+                    c.unique_chunks == 0 and self.answer == INSUFFICIENT_EVIDENCE_ANSWER
+                )
+            else:
+                specific = (
+                    c.unique_chunks > 0
+                    and c.excluded_chunks == c.unique_chunks
+                    and self.answer == CONTEXT_BUDGET_EXHAUSTED_ANSWER
+                )
             consistent = (
-                self.context.is_empty
+                specific
+                and c.is_empty
+                and c.included_chunks == 0
                 and self.prompt is None
                 and self.generation is None
                 and not self.timings.generation_attempted
-                and self.answer == INSUFFICIENT_EVIDENCE_ANSWER
             )
         else:
             consistent = (

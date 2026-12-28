@@ -13,8 +13,9 @@ falls back to :class:`~backend.llm.mock.MockProvider`.
 
 Security: the API key comes only from ``ANTHROPIC_API_KEY`` (or the caller's
 injected client) and is never logged. Logs carry operational metadata only:
-provider, model, latency, token counts, finish reason and error category. They
-never include prompts, messages, system prompts or response text. Translated
+provider, latency, token counts, finish reason and error category. They never
+include prompts, messages, system prompts, response text or model strings (the
+model is kept in ``GenerationResponse.model``; AFT-022 C13). Translated
 errors have fixed messages and are raised outside the ``except`` block with
 ``from None``, so they carry neither a ``__cause__`` nor a ``__context__``.
 """
@@ -212,7 +213,6 @@ class ClaudeProvider:
                 "claude generation failed",
                 extra={
                     "provider": CLAUDE_PROVIDER_ID,
-                    "model": self._model,
                     "error_category": type(error).__name__,
                     "latency_ms": round(latency_ms, 1),
                 },
@@ -225,7 +225,6 @@ class ClaudeProvider:
             "claude generation completed",
             extra={
                 "provider": CLAUDE_PROVIDER_ID,
-                "model": response.model,
                 "latency_ms": round(latency_ms, 1),
                 "input_tokens": usage.input_tokens if usage else None,
                 "output_tokens": usage.output_tokens if usage else None,

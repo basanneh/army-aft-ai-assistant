@@ -57,7 +57,9 @@ from backend.prompts import (
     build_generation_request,
 )
 from backend.rag import (
+    CONTEXT_BUDGET_EXHAUSTED_ANSWER,
     INSUFFICIENT_EVIDENCE_ANSWER,
+    NOT_GENERATED,
     InvalidRagOptionsError,
     RagOptions,
     RagResult,
@@ -180,6 +182,16 @@ def pipeline(
     retriever = FakeRetriever(result, events)
     provider = RecordingProvider(inner or MockProvider(text=ANSWER), events, retriever)
     return RagService(retriever, provider, **service), retriever, provider
+
+
+def backend_log_fields(caplog: pytest.LogCaptureFixture) -> str:
+    """Formatted message plus every record attribute (structured ``extra``
+    fields included) for the application's own loggers."""
+    return "".join(
+        r.getMessage() + repr(vars(r))
+        for r in caplog.records
+        if r.name.startswith("backend")
+    )
 
 
 def assert_no_sensitive(text: str) -> None:
@@ -320,9 +332,9 @@ def test_mock_and_claude_providers_share_the_same_path() -> None:
 # ---------------------------------------------------------------- abstention
 
 
-def assert_abstained(result: RagResult) -> None:
-    assert result.status == "insufficient_evidence"
-    assert result.answer == INSUFFICIENT_EVIDENCE_ANSWER
+def assert_not_generated(result: RagResult, status: str, answer: str) -> None:
+    assert result.status == status and status in NOT_GENERATED
+    assert result.answer == answer
     assert result.sources == ()
     assert result.context.is_empty and result.context.context == ""
     assert result.prompt is None and result.generation is None
@@ -339,21 +351,30 @@ def test_abstains_when_retrieval_returns_nothing() -> None:
     service, retriever, provider = pipeline(resp)
     result = service.answer(question(), OPTIONS)
 
-    assert_abstained(result)
+    assert_not_generated(result, "insufficient_evidence", INSUFFICIENT_EVIDENCE_ANSWER)
     assert provider.calls == 0 and retriever.events == ["search"]
     assert result.retrieval is resp
     assert result.context.input_chunks == 0 == result.context.unique_chunks
 
 
-def test_abstains_when_no_chunk_fits_the_budget() -> None:
-    service, _, provider = pipeline(response(chunk(1), chunk(2), chunk(3)))
+def test_budget_exhaustion_is_not_reported_as_missing_evidence() -> None:
+    resp = response(chunk(1), chunk(2), chunk(3), chunk(1))  # one duplicate
+    service, retriever, provider = pipeline(resp)
     result = service.answer(question(), RagOptions(max_context_chars=10))
 
-    assert_abstained(result)
-    assert provider.calls == 0
-    assert result.context.input_chunks == 3
+    assert_not_generated(
+        result, "context_budget_exhausted", CONTEXT_BUDGET_EXHAUSTED_ANSWER
+    )
+    assert result.answer != INSUFFICIENT_EVIDENCE_ANSWER
+    assert provider.calls == 0 and retriever.events == ["search"]  # no retry
+    assert result.retrieval is resp and len(result.retrieval.results) == 4
+    assert result.context.input_chunks == 4
+    assert result.context.duplicates_removed == 1
+    assert result.context.unique_chunks == 3
     assert result.context.included_chunks == 0
     assert result.context.excluded_chunks == 3
+    assert result.context.max_chars == 10  # the budget was not raised
+    assert result.timings.retrieval_ms >= 0 and result.timings.assembly_ms >= 0
 
 
 def test_partial_budget_still_generates() -> None:
@@ -596,10 +617,7 @@ def test_claude_failures_stay_distinguishable(
     assert len(transport.requests) == 1  # no retry
     # Our loggers only: the Anthropic SDK's own DEBUG logging includes request
     # bodies (documented; keep that logger above DEBUG in production).
-    ours = "".join(
-        r.getMessage() for r in caplog.records if r.name.startswith("backend")
-    )
-    assert_no_sensitive(str(info.value) + repr(info.value) + ours)
+    assert_no_sensitive(str(info.value) + repr(info.value) + backend_log_fields(caplog))
 
 
 def test_claude_max_tokens_stop_is_incomplete() -> None:
@@ -754,6 +772,67 @@ def test_inconsistent_abstentions_are_rejected(overrides: dict[str, Any]) -> Non
         RagResult(**abstained_result(**overrides))
 
 
+def exhausted_result(**overrides: Any) -> dict[str, Any]:
+    resp = response(chunk(1), chunk(2))
+    values = abstained_result(
+        status="context_budget_exhausted",
+        answer=CONTEXT_BUDGET_EXHAUSTED_ANSWER,
+        retrieval=resp,
+        context=assemble_context(resp, max_chars=10),
+    )
+    values.update(overrides)
+    return values
+
+
+def test_valid_budget_exhausted_result_constructs() -> None:
+    result = RagResult(**exhausted_result())
+    assert result.sources == () and result.context.unique_chunks == 2
+
+
+def test_insufficient_evidence_requires_empty_retrieval() -> None:
+    # Chunks were retrieved and all excluded: that is budget exhaustion.
+    with pytest.raises(ValueError, match="inconsistent"):
+        RagResult(**exhausted_result(status="insufficient_evidence"))
+    with pytest.raises(ValueError, match="inconsistent"):
+        RagResult(
+            **exhausted_result(
+                status="insufficient_evidence", answer=INSUFFICIENT_EVIDENCE_ANSWER
+            )
+        )
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"answer": INSUFFICIENT_EVIDENCE_ANSWER},
+        {"answer": "made up"},
+        {"prompt": PromptIdentity(GROUNDED_ANSWER, "1.1.0")},
+        {"timings": RagTimings(1.0, 1.0, 1.0, 1.0, 5.0)},
+        {"status": "generated"},
+    ],
+)
+def test_inconsistent_budget_exhaustion_is_rejected(overrides: dict[str, Any]) -> None:
+    with pytest.raises(ValueError, match="inconsistent"):
+        RagResult(**exhausted_result(**overrides))
+
+
+def test_budget_exhaustion_requires_retrieved_and_fully_excluded_chunks() -> None:
+    empty = response()
+    with pytest.raises(ValueError, match="inconsistent"):  # nothing was retrieved
+        RagResult(
+            **exhausted_result(
+                retrieval=empty, context=assemble_context(empty, max_chars=10)
+            )
+        )
+    fits = response(chunk(1))
+    with pytest.raises(ValueError, match="inconsistent"):  # evidence was included
+        RagResult(
+            **exhausted_result(
+                retrieval=fits, context=assemble_context(fits, max_chars=8_000)
+            )
+        )
+
+
 def test_abstention_requires_empty_context() -> None:
     resp = response(chunk(1))
     with pytest.raises(ValueError, match="inconsistent"):
@@ -815,15 +894,20 @@ def test_logs_hold_counts_and_ids_only(caplog: pytest.LogCaptureFixture) -> None
     service, _, _ = pipeline(response(chunk(1), chunk(2)))
     service.answer(question(), OPTIONS)
     service.answer(question(), RagOptions(max_context_chars=10))
+    pipeline(response())[0].answer(question(), OPTIONS)
 
     records = [r for r in caplog.records if r.name == "backend.rag.service"]
-    assert len(records) == 2
+    assert len(records) == 3
     assert "rag generated: chunk_set=47 results=2 included=2" in records[0].getMessage()
     assert "prompt_version=1.1.0 finish=stop" in records[0].getMessage()
-    assert "rag insufficient_evidence" in records[1].getMessage()
+    assert "rag context_budget_exhausted" in records[1].getMessage()
     assert "prompt_version=- finish=-" in records[1].getMessage()
-    assert "mock" not in caplog.text  # provider and model are never logged
-    assert_no_sensitive(caplog.text)
+    assert (
+        "rag insufficient_evidence: chunk_set=47 results=0" in records[2].getMessage()
+    )
+    fields = backend_log_fields(caplog)
+    assert "mock" not in fields  # provider and model are never logged
+    assert_no_sensitive(caplog.text + fields)
 
 
 @pytest.mark.parametrize(
@@ -843,9 +927,7 @@ def test_provider_identifiers_are_never_logged(
     result = service.answer(question(), OPTIONS)
     assert result.model == identifier  # preserved in the result
     assert result.generation is not None and result.generation.model == identifier
-    ours = "".join(
-        r.getMessage() for r in caplog.records if r.name.startswith("backend")
-    )
+    ours = backend_log_fields(caplog)
     assert "SENTINEL-64" not in ours and "FORGED" not in ours
     assert "rag generated:" in ours
 
@@ -867,7 +949,60 @@ def test_provider_name_is_never_logged(caplog: pytest.LogCaptureFixture) -> None
         question(), OPTIONS
     )
     assert result.provider == "tenant-PROVIDER-SENTINEL-65"
-    assert "SENTINEL-65" not in caplog.text
+    assert "SENTINEL-65" not in caplog.text + backend_log_fields(caplog)
+
+
+CONFIDENTIAL_MODEL = "acct-7731.internal-deployment/CONFIDENTIAL-MODEL-SENTINEL-68"
+
+
+@pytest.mark.parametrize(
+    ("body", "error"),
+    [
+        (message_json(model=CONFIDENTIAL_MODEL), None),
+        (
+            message_json(model=CONFIDENTIAL_MODEL, stop_reason=None),
+            ProviderResponseError,
+        ),
+    ],
+    ids=["success", "malformed-response"],
+)
+def test_claude_confidential_model_is_absent_from_all_log_fields(
+    body: dict[str, Any],
+    error: type[Exception] | None,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.DEBUG, logger="backend")
+    service = RagService(
+        FakeRetriever(response(chunk(1))),
+        ClaudeProvider(client_for(Transport(ok(body)))),
+    )
+    if error is None:
+        result = service.answer(question(), OPTIONS)
+        assert result.model == CONFIDENTIAL_MODEL  # preserved in the result
+        assert result.generation is not None
+        assert result.generation.model == CONFIDENTIAL_MODEL
+    else:
+        with pytest.raises(error):
+            service.answer(question(), OPTIONS)
+    fields = backend_log_fields(caplog)
+    assert "SENTINEL-68" not in fields
+    assert_no_sensitive(fields)
+
+
+def test_claude_failure_record_has_no_model_field(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.DEBUG, logger="backend")
+    provider = ClaudeProvider(client_for(Transport(status(429, "rate_limit_error"))))
+    # Simulates a confidential configured deployment id (test only).
+    provider._model = CONFIDENTIAL_MODEL  # type: ignore[attr-defined]
+    service = RagService(FakeRetriever(response(chunk(1))), provider)
+    with pytest.raises(ProviderRateLimitError):
+        service.answer(question(), OPTIONS)
+    (record,) = [r for r in caplog.records if r.name == "backend.llm.claude"]
+    assert record.getMessage() == "claude generation failed"
+    assert not hasattr(record, "model")
+    assert "SENTINEL-68" not in backend_log_fields(caplog)
 
 
 def test_unexpected_prompt_version_is_not_logged(
@@ -878,7 +1013,7 @@ def test_unexpected_prompt_version_is_not_logged(
         **generated_result(prompt=PromptIdentity(GROUNDED_ANSWER, "x-SENTINEL-66"))
     )
     RagService._log(odd)
-    assert "SENTINEL-66" not in caplog.text
+    assert "SENTINEL-66" not in caplog.text + backend_log_fields(caplog)
     assert "prompt_version=<invalid>" in caplog.text
 
 

@@ -4959,7 +4959,7 @@ The API documents **409** (`conflict_error`) as a conflict with a resource's cur
 - **No recovery:** there are no retries and no fallback to `MockProvider`, and a response is never invented.
 - **Only SDK errors are translated:** exceptions that aren't from the SDK, which would be programming errors, propagate unchanged.
 
-**Logging.** The `backend.llm.claude` logger records only provider, model, latency, token counts, finish reason, or the error category. **Limitation:** the SDK's own `anthropic` logger, at DEBUG level, writes complete request options, including messages and the system prompt. In production, keep the `anthropic` logger at INFO or above and leave `ANTHROPIC_LOG` unset. A test documents this behaviour.
+**Logging.** The `backend.llm.claude` logger records only provider, latency, token counts, finish reason, or the error category. Since AFT-022 C13 it no longer records the model string, in the message or in structured `extra` fields; the model stays in `GenerationResponse.model`. **Limitation:** the SDK's own `anthropic` logger, at DEBUG level, writes complete request options, including messages and the system prompt. In production, keep the `anthropic` logger at INFO or above and leave `ANTHROPIC_LOG` unset. A test documents this behaviour.
 
 **Deferred security hardening.** Enforcing that logging setting belongs to application startup, deployment and observability configuration, not to `ClaudeProvider`, which deliberately leaves global logging alone. Until that work is done, the risk is documented and tested but not enforced in code. When the FastAPI app and the deployment configuration are built, add one of these:
 
@@ -5392,7 +5392,9 @@ RetrievalRequest + RagOptions
 2. retriever.search(request)        SemanticRetriever; opens and closes its own connection
 3. check the response against the request (type, chunk set, embedding space, top_k, filters)
 4. assemble_context(response, max_chars=options.max_context_chars)
-5. context empty? ── yes ──► RagResult(status="insufficient_evidence")   no prompt, no provider call
+5. context empty? ── yes ──► nothing retrieved:          RagResult(status="insufficient_evidence")
+        │                     retrieved, none fits budget: RagResult(status="context_budget_exhausted")
+        │                     (both: no prompt, no provider call, no retry, budget not raised)
         │ no
         ▼
 6. build_generation_request(GROUNDED_ANSWER, {question, raw context}, version=<resolved>, registry=<same>)
@@ -5459,11 +5461,15 @@ Convenience properties: `sources` (always a tuple; empty for abstention), `colle
 | `generated` | `finish_reason == "stop"` and the text isn't blank | Provider text, unchanged | Present |
 | `incomplete` | `finish_reason` is `length` (output token limit) or `other` (for example a refusal) | Provider text, possibly partial or empty | Present |
 | `empty_output` | `finish_reason == "stop"` and the text is empty or whitespace | `""`; the original whitespace stays in `generation.text` | Present |
-| `insufficient_evidence` | The assembled context is empty | `The supplied evidence does not answer this question.` | Both `None`; no generation timing |
+| `insufficient_evidence` | Retrieval returned no chunks | `The supplied evidence does not answer this question.` | Both `None`; no generation timing |
+| `context_budget_exhausted` | Retrieval returned chunks, but not one complete chunk fit `max_context_chars` | `Retrieved evidence could not fit within the configured context budget.` | Both `None`; no generation timing |
+
+`RagResult` checks the difference. `insufficient_evidence` requires `context.unique_chunks == 0`. `context_budget_exhausted` requires `unique_chunks > 0` with every unique chunk excluded. Both require an empty context and no prompt, generation or generation timing. `NOT_GENERATED` holds the two statuses.
 
 ### Application-level and model-level abstention
 
-- **Application-level** (`insufficient_evidence`): the retriever returned nothing, or no complete chunk fit the budget. The service builds no prompt and doesn't call the provider. It reports no provider, model, usage or generation latency, and the retrieval and context accounting are kept.
+- **Application-level** (`insufficient_evidence`): the retriever returned nothing. The service builds no prompt and doesn't call the provider. It reports no provider, model, usage or generation latency, and the retrieval and context accounting are kept.
+- **Budget exhaustion** (`context_budget_exhausted`, C12): chunks were retrieved, but none fit the configured budget. **This is not an abstention.** Evidence exists, but the configuration prevented it from being supplied. The service doesn't raise the budget, truncate a chunk or retry retrieval. The retrieval results, source accounting (input, unique, duplicates, excluded) and timings are kept, so the caller can see what was cut.
 - **Model-level:** the context wasn't empty, and the model may still reply that the evidence doesn't answer the question, as the `grounded_answer` prompt instructs. That result's status is `generated`, because the service doesn't parse answers. Non-empty context doesn't guarantee the question is answerable, and a successful LLM call isn't proof of a correct or grounded answer.
 
 ### Technical failures
@@ -5495,6 +5501,7 @@ Token usage is the provider's `TokenUsage`, or `None` when it reported none: unk
 
 - **Untrusted data:** questions, evidence and answers are treated as untrusted. The service logs one INFO line per answer containing only explicitly trusted values: the status, the chunk set id, counts, stage timings, token counts, the normalized finish reason, and the prompt version if it is numeric `MAJOR.MINOR.PATCH` (otherwise `<invalid>`).
 - **Provider identifiers aren't logged:** provider and model strings are never logged, because they come from outside the application. A safe-character pattern would stop log injection, but a string made only of permitted characters can still be confidential (for example an internal deployment name). The full values stay in `result.provider`, `result.model` and `result.generation`.
+- **Structured fields too (C13):** `ClaudeProvider`'s completion and failure records no longer carry a `model` field in their structured `extra`, which JSON log formatters would render. The privacy tests inspect every attribute of every `backend.*` log record, not only the formatted message, on success and error paths, using simulated confidential identifiers.
 - **Not logged:** the question, the evidence, the prompt and the answer. Error messages name positions and fields only.
 - **SDK debug logs:** the Anthropic SDK's own `DEBUG` logging (`anthropic._base_client`) includes complete request bodies. Keep that logger above `DEBUG` in production.
 - **Prompt instructions are not a guarantee:** they don't eliminate hallucination or prompt injection. The XML escaping and source delimiters are structural measures only.
@@ -5554,7 +5561,7 @@ os.execvpe(sys.argv[1], sys.argv[1:], env)
 
 What the tests cover:
 
-- **Offline tests:** stage order; the exact `GenerationRequest`; evidence escaped once; prompt versions and the registry consistency checks; provider metadata and usage; source mapping; timings; both abstention cases with zero provider calls; validation; mismatched responses; every failure category with no provider call or retry; empty and truncated output; `RagResult` invariants; and log privacy.
+- **Offline tests:** stage order; the exact `GenerationRequest`; evidence escaped once; prompt versions and the registry consistency checks; provider metadata and usage; source mapping; timings; empty retrieval, budget exhaustion and partial budgets, with zero provider calls for both non-generation outcomes; validation; mismatched responses; every failure category with no provider call or retry; empty and truncated output; `RagResult` invariants; and log privacy.
 - **Both providers:** the same path runs with `MockProvider` and with `ClaudeProvider` over an `httpx2.MockTransport`.
 - **Opt-in test:** checks that the retriever's own connections are closed when generation starts.
 
@@ -5564,14 +5571,21 @@ All runs offline except the opt-in tests. No paid API calls, no database writes,
 
 | Run | Result |
 |---|---|
-| RAG tests (`tests/test_rag_service.py`), after C11 | **109 passed**; `backend.rag` coverage **100%** (173 statements, 50 branches) |
-| Affected tests (RAG, context, prompts, LLM, Claude, semantic, hybrid, RRF, reranking), after C11 | **845 passed** |
-| Opt-in real RAG test with `MockProvider` (read-only, cached BGE, chunk set 47), after C11 | **2 passed** |
+| RAG tests (`tests/test_rag_service.py`), after C13 | **120 passed**; `backend.rag` coverage **100%** (182 statements, 52 branches) |
+| ClaudeProvider tests (`tests/test_claude_provider.py`), after C13 | **115 passed**; `backend.llm.claude` coverage **100%** (155 statements, 60 branches) |
+| Affected tests (RAG, context, prompts, LLM, Claude, semantic, hybrid, RRF, reranking), after C13 | **859 passed, 1 skipped** (the paid live Claude test) |
+| Opt-in real RAG tests with `MockProvider` (read-only, cached BGE, chunk set 47), after C13 | **3 passed**: generated, `context_budget_exhausted`, `insufficient_evidence` |
 | Opt-in real tests, RAG plus AFT-021, before C11 | **4 passed** |
-| Full default suite, run once **before C11** and not rerun | **2,188 passed, 1 failed, 186 skipped**; 89% overall coverage |
-| Ruff lint and format, `git diff --check` | passed (after C11) |
+| Full default suite, run once **before C11 to C13** and not rerun | **2,188 passed, 1 failed, 186 skipped**; 89% overall coverage |
+| Ruff lint and format, `git diff --check` | passed (after C13) |
 
-**C11 (logging hardening, final review):** the service no longer logs provider or model strings, even ones made only of permitted characters (regression tests use such sentinels). `RagResult` also now requires a `grounded_answer` prompt identity. These are localized changes, checked with the focused and affected runs above, so **the full suite did not completely pass**: its one failure is described below.
+**C11 (logging hardening, final review):** the service no longer logs provider or model strings, even ones made only of permitted characters (regression tests use such sentinels). `RagResult` also now requires a `grounded_answer` prompt identity.
+
+**C12 (budget exhaustion, code review):** retrieved chunks that are all excluded by the budget now give `context_budget_exhausted`, not `insufficient_evidence`, so a too-small `max_context_chars` is no longer reported as missing evidence.
+
+**C13 (structured logging, code review):** `ClaudeProvider` no longer puts the model string in its log records' structured fields. This is a localized, approved change to `backend/src/backend/llm/claude.py`; provider behaviour, API parameters and prompt versions are unchanged.
+
+C11 to C13 are localized changes, checked with the focused and affected runs above and not with a new full-suite run. **The full suite did not completely pass**: its one failure is described below.
 
 The one full-suite failure was the AFT-029 timing test `tests/test_chunking.py::test_pathological_documents_are_linear[many-sections]`. Its absolute limit `large < 10` failed: chunking 1,000,000 characters took 10.97 s while the whole suite was running. Rerun once in isolation, it passed (36.0 s for the whole test). The test is unchanged, its assertions weren't weakened, and its cause hasn't been established. AFT-022 doesn't touch chunking.
 
@@ -5589,7 +5603,7 @@ The one full-suite failure was the AFT-029 timing test `tests/test_chunking.py::
 
 - **AFT-023 (structured citations):** resolves cited `source_id`s through `result.sources`, without parsing the evidence string. No citation instructions or validation were added here.
 - **AFT-024 (API):** chooses what a FastAPI response exposes from `RagResult`, and maps the error types above to HTTP responses. `insufficient_evidence` is a normal result, not an error.
-- **AFT-040 (RAG evaluation):** measures answer quality, groundedness and model-level abstention. `status` is not such a measure.
+- **AFT-040 (RAG evaluation):** measures answer quality, groundedness and model-level abstention. `status` is not such a measure. AFT-040 must keep `context_budget_exhausted` separate from `insufficient_evidence`. Budget exhaustion must never count automatically as a correct abstention; it signals a configuration problem.
 
 ## Frontend
 

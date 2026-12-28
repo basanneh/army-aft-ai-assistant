@@ -568,7 +568,7 @@ def test_error_category_is_logged_without_content(
         provider.generate(request(system_prompt=SYSTEM_SECRET))
     (record,) = [r for r in caplog.records if r.name == "backend.llm.claude"]
     assert record.error_category == "ProviderRateLimitError"  # type: ignore[attr-defined]
-    assert record.model == "claude-haiku-5-5"  # type: ignore[attr-defined]
+    assert not hasattr(record, "model")  # AFT-022 C13: model strings are not logged
 
 
 def test_success_logs_metadata_only(caplog: pytest.LogCaptureFixture) -> None:
@@ -581,6 +581,58 @@ def test_success_logs_metadata_only(caplog: pytest.LogCaptureFixture) -> None:
     for value in (*SENSITIVE, "Answer."):
         assert value not in caplog.text
         assert value not in str(record.__dict__)
+
+
+CONFIDENTIAL_MODEL = "acct-7731.internal-deployment/CONFIDENTIAL-MODEL-SENTINEL-67"
+
+
+def all_record_fields(caplog: pytest.LogCaptureFixture, prefix: str) -> str:
+    """Every attribute of every matching record (structured ``extra`` included),
+    plus the formatted message."""
+    return "".join(
+        r.getMessage() + repr(vars(r))
+        for r in caplog.records
+        if r.name.startswith(prefix)
+    )
+
+
+def test_success_does_not_log_a_confidential_model(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.DEBUG, logger="backend")
+    provider, _ = provider_for(ok(message_json(model=CONFIDENTIAL_MODEL)))
+    response = provider.generate(request())
+    assert response.model == CONFIDENTIAL_MODEL  # preserved in the response
+    fields = all_record_fields(caplog, "backend.llm.claude")
+    assert "claude generation completed" in fields
+    assert "SENTINEL-67" not in fields
+    assert "claude-haiku-5-5" not in fields
+
+
+@pytest.mark.parametrize(
+    ("reply", "failure_logged"),
+    [
+        (status(429, "rate_limit_error"), True),
+        # Rejected while converting the response: no failure record is written.
+        (ok(message_json(model=CONFIDENTIAL_MODEL, stop_reason=None)), False),
+    ],
+    ids=["rate-limit", "malformed-response"],
+)
+def test_failure_does_not_log_a_confidential_model(
+    reply: Callable[[httpx2.Request], httpx2.Response],
+    failure_logged: bool,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.DEBUG, logger="backend")
+    provider, _ = provider_for(reply)
+    # Simulates a confidential configured deployment id (test only; real
+    # construction accepts only models with a verified capability entry).
+    provider._model = CONFIDENTIAL_MODEL  # type: ignore[attr-defined]
+    with pytest.raises(ProviderError):
+        provider.generate(request())
+    fields = all_record_fields(caplog, "backend.llm.claude")
+    assert ("claude generation failed" in fields) is failure_logged
+    assert "SENTINEL-67" not in fields
 
 
 # --- C1/C5: reuse, substitution, no fallback ---------------------------------
