@@ -5040,7 +5040,7 @@ Rendering and inference are separate: the builder never calls a provider.
 
 | Task | Versions | Default | Variables |
 |---|---|---|---|
-| `grounded_answer` | 1.0.0, 1.1.0 | **1.1.0** | `context`, `question` |
+| `grounded_answer` | 1.0.0, 1.1.0, 1.2.0 (AFT-023, citations) | **1.1.0** | `context`, `question` |
 | `query_rewriting` | 1.0.0 | 1.0.0 | `question` |
 
 `query_rewriting` is a standalone template; retrieval does not use it yet.
@@ -5604,6 +5604,195 @@ The one full-suite failure was the AFT-029 timing test `tests/test_chunking.py::
 - **AFT-023 (structured citations):** resolves cited `source_id`s through `result.sources`, without parsing the evidence string. No citation instructions or validation were added here.
 - **AFT-024 (API):** chooses what a FastAPI response exposes from `RagResult`, and maps the error types above to HTTP responses. `insufficient_evidence` is a normal result, not an error.
 - **AFT-040 (RAG evaluation):** measures answer quality, groundedness and model-level abstention. `status` is not such a measure. AFT-040 must keep `context_budget_exhausted` separate from `insufficient_evidence`. Budget exhaustion must never count automatically as a correct abstention; it signals a configuration problem.
+
+## Structured Citations (AFT-023)
+
+`backend.citations` turns the `[Source N]` references in a generated answer into structured citations. Each reference is resolved against the sources that were actually supplied to the model (`RagResult.sources`), and every resolved citation keeps the original AFT-021 `ContextSource`, with its chunk, publication, chapter, pages, printed page labels, source spans and verification metadata.
+
+**A valid citation is not a supported claim.** Resolution proves *membership*: the cited label named a source that was in the model's context. It does not prove that the source says what the sentence claims, that the answer is correct, or that it is grounded. Claim-level groundedness and citation-support evaluation are deferred to AFT-040.
+
+### Architecture
+
+```
+RagService.answer(request, options)          AFT-022, unchanged
+        │ RagResult (answer, sources, prompt, usage, timings, ...)
+        ▼
+resolve_citations(result)                    AFT-023, pure function
+   ├── extract_references(result.answer)     bounded, deterministic grammar
+   ├── index_sources(result.sources, ...)    source_id → ContextSource, checked
+   └── CitedRagResult                        rag + status + citations
+```
+
+`RagService`, `RagResult` and `RagTimings` are unchanged. Resolution makes no database query, embedding computation or LLM call.
+
+| Module | Purpose |
+|---|---|
+| `citations/extraction.py` | `extract_references(answer) -> ExtractedReferences` |
+| `citations/resolution.py` | `resolve_citations(result) -> CitedRagResult`, `index_sources` |
+| `citations/results.py` | `CitedRagResult`, `citation_status` |
+| `citations/models.py` | `AnswerSpan`, `SourceReference`, `MalformedReference`, `ExtractedReferences`, `ResolvedCitation`, `UnresolvedReference`, statuses, reasons and errors |
+
+### Public interface
+
+- **`resolve_citations(result: RagResult) -> CitedRagResult`:** raises `TypeError` for a non-`RagResult`, and `CitationMappingError` if the sources don't form one unambiguous mapping. The input result is not modified.
+- **`CitedRagResult`** fields:
+  - `rag`: the original `RagResult`, by identity.
+  - `status`: the citation status (below).
+  - `citations`: `ResolvedCitation`s, in order of first appearance.
+  - `unresolved`: `UnresolvedReference`s: well-formed labels that name no supplied source.
+  - `malformed`: `MalformedReference`s: a fixed reason code and offsets for each citation-like marker that isn't canonical.
+  - `citation_ms`: extraction and resolution time. It is **not** added to `rag.timings`, whose meaning is unchanged.
+- **Pass-through properties** on `CitedRagResult`: `answer` (unchanged), `rag_status`, `retrieval`, `context`, `collection`, `sources`, `prompt`, `provider`, `model`, `usage`, `timings` and `references` (resolved and unresolved, in order of first appearance).
+- **`ResolvedCitation`** holds `reference` and `source` (the identical `ContextSource` object). Its properties read from the source: `source_id`, `rank` (the original retrieval rank), `chunk_id`, `chunk_set_id`, `document_id`, `edition_id`, `collection`, `publication_number`, `publication_title`, `chapter`, `pages` (physical PDF pages), `page_labels` (printed labels), `source_spans`, `verification`, `pdf_fingerprint_verified`, `spans` and `occurrences`.
+- **Offsets:** every `AnswerSpan` is a `[start, end)` slice of the answer. A consumer can highlight markers with `answer[span.start:span.end]`; marker text isn't stored a second time.
+
+### Citation grammar
+
+A **canonical** reference is exactly `[Source N]`: a capital `S`, one space, then `N` as 1 to 6 ASCII digits with no sign and no leading zero, then `]`, not followed by `(`. Repeated references are deduplicated by number, keep every occurrence's offsets, and are ordered by first appearance.
+
+A **candidate** starts at `[` followed by `source` or `sources` in any letter case and not followed by another letter. Any candidate that isn't canonical is **malformed**:
+
+| Marker | Reason |
+|---|---|
+| `[Source 1](url)`, `[Source material](url)` | `link` |
+| `[source 1]`, `[SOURCE 1]`, `[Sources 1]`, `[Source1]`, `[Source  1]`, `[Source 1, 2]`, `[Source]` | `bad_format` |
+| `[Source -1]` | `negative` |
+| `[Source 0]`, `[Source 000]` | `zero` |
+| `[Source 01]` | `leading_zero` |
+| `[Source 1234567]` and any longer digit run | `oversized` |
+| `[Source abc]`, `[Source 1.5]`, `[Source +1]`, `[Source material]` | `non_numeric` |
+| `[Source 1` with no `]` within 32 characters, or before a newline or another `[` | `unterminated` |
+
+Not candidates, and ignored: `[ATP 7-22.02](url)`, `[note]`, `[1]`, `[Sourcebook]`, `[Open source]`, `Source 1]`.
+
+- **Well-formed but unavailable:** `[Source 7]` with three supplied sources is well-formed and **unresolved**, not malformed. That includes numbers above `MAX_TOP_K` (100), up to the six-digit limit.
+- **Bounded:** one left-to-right scan with simple, non-backtracking patterns; each body read is limited to 32 characters; `int()` only ever sees one to six ASCII digits. Long digit runs are consumed once and reported as `oversized` (or `negative` when preceded by a minus sign). Tests show the linear behaviour structurally (each search starts after the previous marker, one search per marker) rather than with wall-clock limits.
+- **Word "Source":** any bracket that starts with the word `Source` is treated as an attempted citation, so `[Source material]` is reported as malformed rather than ignored.
+- **No rewriting:** the answer is never modified, and nothing is repaired, renumbered or replaced.
+
+### Statuses
+
+`rag_status` is always kept as it was. The citation status is derived from it and from the resolution counts:
+
+| RAG status | Extraction | Citation status |
+|---|---|---|
+| `generated`, all references resolve, none malformed | yes | `resolved` |
+| `generated`, any unresolved or malformed reference | yes | `invalid_references` (valid citations are still returned) |
+| `generated`, no reference at all | yes | `missing_references` |
+| `incomplete`, `empty_output` | no | `not_applicable` |
+| `insufficient_evidence`, `context_budget_exhausted` | no | `not_applicable` |
+
+- **`missing_references` is not proof of hallucination.** It means only that the answer has no citation.
+- **Unresolved is not proof of hallucination either.** It means the label wasn't in the context supplied to the model.
+- **Budget exhaustion** stays `context_budget_exhausted` and is never a successful abstention.
+- **Model-written abstention:** when the model itself replies with the fixed sentence "The supplied evidence does not answer this question." and no citation, the result is `generated` + `missing_references`. The application's own abstention prints **the same sentence** but is `insufficient_evidence` + `not_applicable`. Only the RAG status tells them apart; no text matching is attempted. AFT-040 evaluates model-level abstention.
+
+### Source identity and provenance
+
+- Source IDs are **request-scoped labels**: `[Source 2]` means the second included source of *this* result and nothing more. Use `chunk_set_id` + `chunk_id` (and `document_id`, `edition_id`) for durable identity.
+- References are resolved only against `RagResult.sources`. Never consulted: chunks excluded by the context budget, other database records, publication details written by the model, and `[Source N]` markers that occur inside retrieved document text.
+- `index_sources` checks the mapping again before use: unique source IDs, no chunk under two IDs, and every source belonging to the result's collection (same object, chunk set, document and edition). `AssembledContext` already guarantees this; any violation raises `CitationMappingError`.
+- `CitedRagResult` checks its own integrity on construction: references and malformed markers equal what the extractor finds in the answer (so offsets and occurrence counts are consistent), each resolved citation's source ID equals its `ContextSource`'s ID and the source is the identical object from `rag.sources`, resolved and unresolved IDs don't overlap or repeat, unresolved IDs name no supplied source, and the status agrees with the outcome.
+
+### Prompt version `grounded_answer@1.2.0`
+
+Version 1.2.0 keeps every 1.1.0 rule word for word (evidence only, untrusted evidence, partial answers, the fixed abstention sentence) and adds a citation block: cite with exactly `[Source N]` immediately after the supported statement; cite only labels that start an evidence block; never invent source numbers or publication details; no citation is needed for a statement of what the evidence doesn't cover or for the abstention sentence. The exact text is pinned by `tests/test_prompt_templates.py`.
+
+- **Defaults are unchanged:** `grounded_answer` still defaults to **1.1.0**, and 1.0.0 and 1.1.0 are unchanged. Adopting 1.2.0 as the default needs a separate evaluation decision.
+- **Use it explicitly:** `RagOptions(..., prompt_version="1.2.0")`.
+- `resolve_citations` works on answers from any version; with 1.0.0 or 1.1.0, which don't ask for citations, expect `missing_references`.
+
+### Usage
+
+Offline, with `MockProvider` (no API key, no paid call):
+
+```python
+from backend.citations import resolve_citations
+from backend.embeddings import EmbeddingService
+from backend.llm import MockProvider
+from backend.rag import RagOptions, RagService
+from backend.retrieval import RetrievalRequest, SemanticRetriever
+
+retriever = SemanticRetriever(EmbeddingService.load("bge-small", offline=True))
+service = RagService(retriever, MockProvider(text="Five exercises [Source 1]. [Source 9]"))
+rag = service.answer(
+    RetrievalRequest(question, chunk_set_id, space_fingerprint),
+    RagOptions(max_context_chars=8_000, max_output_tokens=256, prompt_version="1.2.0"),
+)
+cited = resolve_citations(rag)
+
+print(cited.rag_status, cited.status)          # generated invalid_references
+for c in cited.citations:                      # membership, not support
+    print(c.source_id, c.rank, c.publication_number, c.chapter, c.page_labels)
+for u in cited.unresolved:
+    print("unavailable source", u.source_id)   # 9
+for m in cited.malformed:
+    print(m.reason, cited.answer[m.span.start:m.span.end])
+```
+
+### Security considerations
+
+- **LLM source IDs are never trusted unresolved.** A label becomes a citation only through `index_sources`; an unknown label is reported as unresolved, never shown as a verified source.
+- **Logs:** one `INFO` line per resolution, with the citation status, RAG status, counts, malformed counts per fixed reason code and `citation_ms`. Never the question, answer, evidence, marker text, source IDs, provider or model. Tests inspect formatted messages and every record attribute, as in AFT-022.
+- **Errors:** messages carry counts, positions and fixed codes only.
+- **Prompt injection:** the AFT-020 XML escaping and the 1.2.0 instruction that labels inside evidence aren't sources are precautions. Citation validation is **not** complete prompt-injection protection: a model influenced by injected evidence can still cite a real source.
+
+### Limitations
+
+- Resolution is membership only; a resolved citation can sit on an unsupported claim (a test demonstrates this). Support is AFT-040.
+- A `[Source N]` copied from inside evidence text resolves if `N` happens to be a supplied label: the origin of a marker can't be determined.
+- Markers inside Markdown code spans or blocks, and inside link destinations (`[Source 1](x [Source 2])` gives a `link` marker and a reference to source 2), are still parsed.
+- Incomplete answers aren't examined; their partial citations are not reported.
+- Diagnostics are recorded for every malformed marker. Their number is bounded by the answer length (and so by `max_output_tokens`); logs report only counts.
+
+### AFT-024 integration expectations
+
+- Call `resolve_citations(service.answer(request, options))` and serialize from `CitedRagResult`. Show `rag_status` and the citation `status` separately.
+- Present resolved citations with their publication, chapter and printed page labels; present unresolved references as unavailable sources, never as verified ones; use `AnswerSpan` offsets to highlight markers.
+- `not_applicable`, `missing_references` and `invalid_references` are normal results, not HTTP errors. `CitationMappingError` indicates an internal inconsistency.
+
+### Tests
+
+```bash
+# From backend/: offline
+uv run pytest tests/test_citations.py tests/test_prompt_templates.py tests/test_prompt_builder.py \
+  --cov=backend.citations --cov=backend.prompts --cov-branch --cov-report=term-missing
+
+# Opt-in, read-only: real retrieval + cached BGE + MockProvider (same literal PG* loader as AFT-022)
+python3 -c '
+import os, sys
+env = dict(os.environ)
+for line in open("../.env", encoding="utf-8"):
+    key, sep, value = line.rstrip("\n").partition("=")
+    if sep and key.startswith("PG"):
+        env[key] = value
+os.execvpe(sys.argv[1], sys.argv[1:], env)
+' env AFT_DB_TESTS=1 AFT_EMBEDDING_MODELS=1 HF_HUB_OFFLINE=1 \
+  uv run --group embeddings pytest -m integration tests/test_citations_real.py
+```
+
+- **Unit tests:** every grammar case above; deduplication and ordering; bounded parsing of very long numbers (with `int()` instrumented), repeated malformed and unterminated markers; model validation; resolution with mixed, fabricated, excluded and planted references; ambiguous mappings; object identity and provenance; unchanged answers; every `CitedRagResult` invariant; status rules; log and error privacy with sentinels.
+- **Integration (`RagService` + `MockProvider`):** valid resolution; a fabricated reference rejected with valid citations kept; no citations; application-level insufficient evidence and budget exhaustion with no provider call; incomplete and empty generation; explicit 1.2.0; and a valid citation on an unsupported claim.
+- **Opt-in:** real sources from chunk set 47 resolve with full provenance, and a fabricated `[Source 99]` is rejected.
+
+### Verification
+
+All runs offline except the opt-in test. No paid API calls, no database writes, no embedding changes.
+
+| Run | Result |
+|---|---|
+| Citation tests (`tests/test_citations.py`), after F1 | **143 passed** |
+| Prompt tests (`test_prompt_templates.py`, `test_prompt_builder.py`) | **178 passed** |
+| Coverage of `backend.citations` and `backend.prompts` (both runs above), after F1 | **100%** statements and branches (`backend.citations`: 380 statements, 118 branches; `backend.prompts`: 217 statements, 68 branches) |
+| Affected tests (citations, prompts, RAG, context, semantic, hybrid, LLM, Claude), after F1 | **894 passed, 44 skipped** (opt-in database/model tests and the paid live Claude test) |
+| Opt-in real tests with `MockProvider` (read-only, cached BGE, chunk set 47), after F1 | **4 passed**: the new citation test and the 3 AFT-022 tests |
+| Full default suite, run once **before F1** and not rerun | **2,352 passed, 1 failed, 188 skipped**; 89% overall coverage |
+| AFT-029 timing test rerun once in isolation (separate from the full suite) | 4 passed (41.0 s) |
+| Ruff lint and format, `git diff --check` (new files included), after F1 | passed |
+
+**The full suite did not completely pass.** Its one failure is again the AFT-029 timing test `tests/test_chunking.py::test_pathological_documents_are_linear[many-sections]`: `large < 10` failed at 10.46 s during the full run. Rerun once in isolation, all 4 cases passed (41.0 s). The test and the ingestion code are unchanged from `main`, its assertions weren't weakened, and AFT-023 doesn't touch chunking.
+
+**F1 (final diff review):** `CitedRagResult` accepted `citations` or `unresolved` records in a different order from their first appearance, because the combined `references` view sorts before comparing with the answer. Each collection must now be in order of first appearance; regression tests cover both. This localized fix was verified with the focused, affected and opt-in runs above, not with a new full-suite run.
 
 ## Frontend
 
