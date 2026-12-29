@@ -5340,14 +5340,14 @@ import os, sys
 env = dict(os.environ)
 for line in open("../.env", encoding="utf-8"):
     key, sep, value = line.rstrip("\n").partition("=")
-    if sep and key.startswith("PG"):
+    if sep and value.strip() and key.startswith("PG"):
         env[key] = value
 os.execvpe(sys.argv[1], sys.argv[1:], env)
 ' env AFT_DB_TESTS=1 AFT_EMBEDDING_MODELS=1 HF_HUB_OFFLINE=1 \
   uv run --group embeddings pytest -m integration tests/test_context_assembly_real.py
 ```
 
-**Loading the database settings.** Sourcing `.env` (for example `set -a; . <(grep '^PG' ../.env)`) runs those lines as shell code, so a value containing `$(…)` or backticks would be executed, even without `eval`. The literal loader above (the approach used in AFT-016) only splits each `PG*` line at the first `=`. It never interprets quotes, `$` or escapes, so values must be written unquoted. It sets the variables for the one command it starts, and prints nothing. It doesn't make `.env` itself trustworthy: anyone who can edit `.env` still controls the connection settings.
+**Loading the database settings.** Sourcing `.env` (for example `set -a; . <(grep '^PG' ../.env)`) runs those lines as shell code, so a value containing `$(…)` or backticks would be executed, even without `eval`. The literal loader above (the approach used in AFT-016) only splits each `PG*` line at the first `=`. It never interprets quotes, `$` or escapes, so values must be written unquoted. A nonempty `.env` value replaces one already exported in the shell; a blank entry (`KEY=`) is skipped, so the exported value, if any, is kept. It sets the variables for the one command it starts, and prints nothing. It doesn't make `.env` itself trustworthy: anyone who can edit `.env` still controls the connection settings.
 
 These tests check assembly and prompt integration. They don't measure answer quality, which is AFT-040's job.
 
@@ -5555,7 +5555,7 @@ import os, sys
 env = dict(os.environ)
 for line in open("../.env", encoding="utf-8"):
     key, sep, value = line.rstrip("\n").partition("=")
-    if sep and key.startswith("PG"):
+    if sep and value.strip() and key.startswith("PG"):
         env[key] = value
 os.execvpe(sys.argv[1], sys.argv[1:], env)
 ' env AFT_DB_TESTS=1 AFT_EMBEDDING_MODELS=1 HF_HUB_OFFLINE=1 \
@@ -5769,7 +5769,7 @@ import os, sys
 env = dict(os.environ)
 for line in open("../.env", encoding="utf-8"):
     key, sep, value = line.rstrip("\n").partition("=")
-    if sep and key.startswith("PG"):
+    if sep and value.strip() and key.startswith("PG"):
         env[key] = value
 os.execvpe(sys.argv[1], sys.argv[1:], env)
 ' env AFT_DB_TESTS=1 AFT_EMBEDDING_MODELS=1 HF_HUB_OFFLINE=1 \
@@ -5860,7 +5860,9 @@ SELECT DISTINCT chunk_set_id, space_fingerprint FROM aft.chunk_embeddings;
 
 ### Running locally
 
-Start the database, download the embedding model once ([Embedding Service](#embedding-service)), and fill in `.env` from [.env.example](.env.example). This command copies only the API's variables, read literally with no shell evaluation, so the database administrator password never reaches the application.
+Start the database, download the embedding model once ([Embedding Service](#embedding-service)), and fill in `.env` from [.env.example](.env.example). This command copies only the API's variables, read literally with no shell evaluation, so the loader never passes on the database administrator password.
+
+**Precedence:** a nonempty `.env` value replaces one exported in the shell. A blank entry (`KEY=`) is skipped, so an exported value is kept: you can leave `ANTHROPIC_API_KEY=` empty in `.env` and export the key instead. If neither sets a required variable, startup fails with an error that names it.
 
 ```bash
 # From backend/
@@ -5869,7 +5871,7 @@ import os, sys
 env = dict(os.environ)
 for line in open("../.env", encoding="utf-8"):
     key, sep, value = line.rstrip("\n").partition("=")
-    if sep and (key.startswith(("PG", "AFT_")) or key == "ANTHROPIC_API_KEY") and not key.startswith("AFT_DB_"):
+    if sep and value.strip() and (key.startswith(("PG", "AFT_")) or key == "ANTHROPIC_API_KEY") and not key.startswith("AFT_DB_"):
         env[key] = value
 os.execvpe(sys.argv[1], sys.argv[1:], env)
 ' uv run --group embeddings uvicorn --factory backend.api.app:create_app \
