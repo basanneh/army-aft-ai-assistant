@@ -5696,7 +5696,9 @@ Not candidates, and ignored: `[ATP 7-22.02](url)`, `[note]`, `[1]`, `[Sourcebook
 
 ### Prompt version `grounded_answer@1.2.0`
 
-Version 1.2.0 keeps every 1.1.0 rule word for word (evidence only, untrusted evidence, partial answers, the fixed abstention sentence) and adds a citation block: cite with exactly `[Source N]` immediately after the supported statement; cite only labels that start an evidence block; never invent source numbers or publication details; no citation is needed for a statement of what the evidence doesn't cover or for the abstention sentence. The exact text is pinned by `tests/test_prompt_templates.py`.
+Version 1.2.0 keeps every 1.1.0 rule word for word (evidence only, untrusted evidence, partial answers, the fixed abstention sentence) and adds a citation block: cite with exactly `[Source N]` immediately after the supported statement; cite only labels that start an evidence block; never invent source numbers or publication details; no citation is needed for a statement of what the evidence doesn't cover or for the abstention sentence. The closing reminder in the user message, which the model reads last, repeats both exemptions and asks for citations only after *supported* statements (C8). The exact text is pinned by `tests/test_prompt_templates.py`.
+
+**Instructions reduce the risk; they can't guarantee compliance.** A model can still cite the abstention sentence or a statement of what the evidence doesn't cover. Such an answer resolves as `resolved` rather than `missing_references`: resolution doesn't detect abstention by wording, and AFT-040 evaluates model-level abstention.
 
 - **Defaults are unchanged:** `grounded_answer` still defaults to **1.1.0**, and 1.0.0 and 1.1.0 are unchanged. Adopting 1.2.0 as the default needs a separate evaluation decision.
 - **Use it explicitly:** `RagOptions(..., prompt_version="1.2.0")`.
@@ -5782,7 +5784,7 @@ All runs offline except the opt-in test. No paid API calls, no database writes, 
 | Run | Result |
 |---|---|
 | Citation tests (`tests/test_citations.py`), after F1 | **143 passed** |
-| Prompt tests (`test_prompt_templates.py`, `test_prompt_builder.py`) | **178 passed** |
+| Prompt tests (`test_prompt_templates.py`, `test_prompt_builder.py`), after C8 | **179 passed** |
 | Coverage of `backend.citations` and `backend.prompts` (both runs above), after F1 | **100%** statements and branches (`backend.citations`: 380 statements, 118 branches; `backend.prompts`: 217 statements, 68 branches) |
 | Affected tests (citations, prompts, RAG, context, semantic, hybrid, LLM, Claude), after F1 | **894 passed, 44 skipped** (opt-in database/model tests and the paid live Claude test) |
 | Opt-in real tests with `MockProvider` (read-only, cached BGE, chunk set 47), after F1 | **4 passed**: the new citation test and the 3 AFT-022 tests |
@@ -5793,6 +5795,8 @@ All runs offline except the opt-in test. No paid API calls, no database writes, 
 **The full suite did not completely pass.** Its one failure is again the AFT-029 timing test `tests/test_chunking.py::test_pathological_documents_are_linear[many-sections]`: `large < 10` failed at 10.46 s during the full run. Rerun once in isolation, all 4 cases passed (41.0 s). The test and the ingestion code are unchanged from `main`, its assertions weren't weakened, and AFT-023 doesn't touch chunking.
 
 **F1 (final diff review):** `CitedRagResult` accepted `citations` or `unresolved` records in a different order from their first appearance, because the combined `references` view sorts before comparing with the answer. Each collection must now be in order of first appearance; regression tests cover both. This localized fix was verified with the focused, affected and opt-in runs above, not with a new full-suite run.
+
+**C8 (code review):** the 1.2.0 closing reminder asked for `[Source N]` "after each statement" with no exception, contradicting the system rules. It now asks for citations after each *supported* statement and exempts the abstention sentence and statements of what the evidence doesn't cover. Only the 1.2.0 user template changed; citation resolution is unchanged, and no wording-based abstention detection was added. Verified with focused prompt and citation tests, not a full-suite run.
 
 ## Frontend
 

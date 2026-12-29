@@ -205,10 +205,28 @@ def test_grounded_answer_1_2_0_exact_rendering() -> None:
         "<question>\nHow many exercises are in CD2?\n</question>\n"
         "\n"
         "Answer the question using only the evidence inside the <evidence> "
-        "tags, citing the supporting evidence as [Source N] after each "
-        "statement. If the evidence is insufficient, say so."
+        "tags. Place citations in the form [Source N] immediately after each "
+        "supported statement. Do not cite the abstention sentence or "
+        "statements describing what the supplied evidence does not cover. If "
+        "the evidence is insufficient, say so."
     )
     assert rendered.identity == PromptIdentity("grounded_answer", "1.2.0")
+
+
+def test_grounded_answer_1_2_0_reminder_exempts_abstention_and_gaps() -> None:
+    """C8: the closing reminder, read last, must carry the same citation
+    exemptions as the system rules, not a blanket "cite every statement"."""
+    rendered = render_prompt(
+        GROUNDED_ANSWER_V1_2_0, {"context": CONTEXT, "question": QUESTION}
+    )
+    reminder = rendered.user.rsplit("</question>\n\n", 1)[1]
+    assert "immediately after each supported statement" in reminder
+    assert "Do not cite the abstention sentence" in reminder
+    assert "statements describing what the supplied evidence does not cover" in reminder
+    assert "after each statement" not in reminder
+    system = rendered.system
+    assert "do not add a citation" in system  # abstention exemption
+    assert "does not cover needs no citation" in system  # partial-answer exemption
 
 
 def test_grounded_answer_1_2_0_keeps_every_1_1_0_rule_verbatim() -> None:

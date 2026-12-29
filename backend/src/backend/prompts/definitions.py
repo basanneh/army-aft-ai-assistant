@@ -140,8 +140,10 @@ GROUNDED_ANSWER_V1_2_0 = PromptTemplate(
         "<question>\n$question\n</question>\n"
         "\n"
         "Answer the question using only the evidence inside the <evidence> "
-        "tags, citing the supporting evidence as [Source N] after each "
-        "statement. If the evidence is insufficient, say so."
+        "tags. Place citations in the form [Source N] immediately after each "
+        "supported statement. Do not cite the abstention sentence or "
+        "statements describing what the supplied evidence does not cover. If "
+        "the evidence is insufficient, say so."
     ),
 )
 
