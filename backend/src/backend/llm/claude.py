@@ -149,6 +149,7 @@ class ClaudeProvider:
         self._model = model
         self._capabilities = capabilities
         self._timeout = _check_timeout(timeout)
+        self._owns_client = False
 
     @classmethod
     def from_env(
@@ -165,7 +166,8 @@ class ClaudeProvider:
         ``ANTHROPIC_BASE_URL``. ``ANTHROPIC_CUSTOM_HEADERS`` cannot be disabled
         in the SDK (it is read from the process environment even when
         ``environ`` is given), so its presence in either is a configuration
-        error. Retries are disabled. The process environment is never modified.
+        error. Retries and the SDK's own OpenTelemetry tracing are disabled.
+        The process environment is never modified.
         """
         env = os.environ if environ is None else environ
         if CUSTOM_HEADERS_ENV in os.environ or CUSTOM_HEADERS_ENV in env:
@@ -184,8 +186,26 @@ class ClaudeProvider:
             base_url=ANTHROPIC_API_URL,
             max_retries=0,
             timeout=timeout,
+            # The SDK traces calls when the process has an OpenTelemetry
+            # tracer, and an environment variable makes it record prompts.
+            open_telemetry={"traces": False, "propagation": False},
         )
-        return cls(client, model=model, timeout=timeout)
+        try:
+            provider = cls(client, model=model, timeout=timeout)
+        except BaseException:
+            client.close()
+            raise
+        provider._owns_client = True
+        return provider
+
+    def close(self) -> None:
+        """Close the HTTP client if :meth:`from_env` created it (AFT-024).
+
+        An injected client belongs to the caller and is left open. Safe to
+        call more than once; the provider cannot be used afterwards.
+        """
+        if self._owns_client:
+            self._client.close()
 
     @property
     def model(self) -> str:

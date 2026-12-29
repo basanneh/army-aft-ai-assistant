@@ -17,11 +17,13 @@ PostgreSQL 17 + pgvector development database (AFT-012), persistent,
 incremental vector ingestion (AFT-013) and exact semantic retrieval with
 citation metadata (AFT-014), and a validated golden dataset schema for
 retrieval evaluation with a 40-question v1 dataset and an evaluation harness
-(AFT-015, steps 1-3).
-Answer generation is not implemented yet.
+(AFT-015). Grounded answer generation with Claude (AFT-018 to AFT-022),
+structured citations (AFT-023) and a FastAPI endpoint that serves them
+(AFT-024) are implemented for local development; answer quality has not been
+evaluated yet (AFT-040).
 It also has an initialized React
-frontend that shows a landing page. Other application features are not yet
-implemented.
+frontend that shows a landing page and does not call the API yet. Other
+application features are not yet implemented.
 
 ## Technology Stack
 
@@ -74,6 +76,7 @@ implemented.
 │   │   ├── ingestion/      # Document ingestion (extraction, enrichment, cleaning, segmentation, chunking, chunk context)
 │   │   ├── vector_store/   # Schema migrations and vector ingestion (AFT-013)
 │   │   ├── retrieval/      # Semantic retrieval over stored vectors (AFT-014)
+│   │   ├── api/            # FastAPI application: POST /api/v1/ask (AFT-024)
 │   │   ├── evaluation/     # Retrieval evaluation: golden dataset, v1 datasets and evaluation harness (AFT-015)
 │   │   └── database.py     # PostgreSQL connectivity check (AFT-012)
 │   ├── tests/              # Pytest suite (synthetic PDF fixtures in conftest.py)
@@ -5337,14 +5340,14 @@ import os, sys
 env = dict(os.environ)
 for line in open("../.env", encoding="utf-8"):
     key, sep, value = line.rstrip("\n").partition("=")
-    if sep and key.startswith("PG"):
+    if sep and value.strip() and key.startswith("PG"):
         env[key] = value
 os.execvpe(sys.argv[1], sys.argv[1:], env)
 ' env AFT_DB_TESTS=1 AFT_EMBEDDING_MODELS=1 HF_HUB_OFFLINE=1 \
   uv run --group embeddings pytest -m integration tests/test_context_assembly_real.py
 ```
 
-**Loading the database settings.** Sourcing `.env` (for example `set -a; . <(grep '^PG' ../.env)`) runs those lines as shell code, so a value containing `$(…)` or backticks would be executed, even without `eval`. The literal loader above (the approach used in AFT-016) only splits each `PG*` line at the first `=`. It never interprets quotes, `$` or escapes, so values must be written unquoted. It sets the variables for the one command it starts, and prints nothing. It doesn't make `.env` itself trustworthy: anyone who can edit `.env` still controls the connection settings.
+**Loading the database settings.** Sourcing `.env` (for example `set -a; . <(grep '^PG' ../.env)`) runs those lines as shell code, so a value containing `$(…)` or backticks would be executed, even without `eval`. The literal loader above (the approach used in AFT-016) only splits each `PG*` line at the first `=`. It never interprets quotes, `$` or escapes, so values must be written unquoted. A nonempty `.env` value replaces one already exported in the shell; a blank entry (`KEY=`) is skipped, so the exported value, if any, is kept. It sets the variables for the one command it starts, and prints nothing. It doesn't make `.env` itself trustworthy: anyone who can edit `.env` still controls the connection settings.
 
 These tests check assembly and prompt integration. They don't measure answer quality, which is AFT-040's job.
 
@@ -5552,7 +5555,7 @@ import os, sys
 env = dict(os.environ)
 for line in open("../.env", encoding="utf-8"):
     key, sep, value = line.rstrip("\n").partition("=")
-    if sep and key.startswith("PG"):
+    if sep and value.strip() and key.startswith("PG"):
         env[key] = value
 os.execvpe(sys.argv[1], sys.argv[1:], env)
 ' env AFT_DB_TESTS=1 AFT_EMBEDDING_MODELS=1 HF_HUB_OFFLINE=1 \
@@ -5766,7 +5769,7 @@ import os, sys
 env = dict(os.environ)
 for line in open("../.env", encoding="utf-8"):
     key, sep, value = line.rstrip("\n").partition("=")
-    if sep and key.startswith("PG"):
+    if sep and value.strip() and key.startswith("PG"):
         env[key] = value
 os.execvpe(sys.argv[1], sys.argv[1:], env)
 ' env AFT_DB_TESTS=1 AFT_EMBEDDING_MODELS=1 HF_HUB_OFFLINE=1 \
@@ -5797,6 +5800,267 @@ All runs offline except the opt-in test. No paid API calls, no database writes, 
 **F1 (final diff review):** `CitedRagResult` accepted `citations` or `unresolved` records in a different order from their first appearance, because the combined `references` view sorts before comparing with the answer. Each collection must now be in order of first appearance; regression tests cover both. This localized fix was verified with the focused, affected and opt-in runs above, not with a new full-suite run.
 
 **C8 (code review):** the 1.2.0 closing reminder asked for `[Source N]` "after each statement" with no exception, contradicting the system rules. It now asks for citations after each *supported* statement and exempts the abstention sentence and statements of what the evidence doesn't cover. Only the 1.2.0 user template changed; citation resolution is unchanged, and no wording-based abstention detection was added. Verified with focused prompt and citation tests, not a full-suite run.
+
+## HTTP API (AFT-024)
+
+`backend.api` exposes the grounded RAG pipeline (AFT-022) and citation resolver (AFT-023) over HTTP. It handles transport only: validation, dependency lifetime, error mapping and the public JSON contract. Retrieval, prompting, generation and citation logic stay in their own packages.
+
+| Endpoint | Purpose |
+|---|---|
+| `POST /api/v1/ask` | Answer one question, with citations |
+| `GET /api/v1/health` | Liveness: the process is serving HTTP. It checks no dependency, so it says nothing about the model, PostgreSQL or Claude |
+| `GET /docs`, `GET /openapi.json` | Swagger UI and the OpenAPI document |
+
+> **Local development only.** The API has no authentication, no comprehensive rate limiting and no HTTP request-body limit. Each of these blocks unrestricted public deployment. Keep it bound to `127.0.0.1`.
+
+### Architecture
+
+```text
+POST /api/v1/ask
+  RequestMiddleware          request ID, one log record, unexpected errors -> sanitized 500
+  AskRequest                 strict validation -> 422
+  RequestLimiter             a free permit, or 503 at once
+  RagService.answer()        SerializedEmbeddings -> SemanticRetriever -> context -> prompt 1.2.0 -> Claude
+  resolve_citations()
+  ask_response()             CitedRagResult -> AskResponse, field by field
+```
+
+| Module | Role |
+|---|---|
+| `app.py` | `create_app()` and the lifespan |
+| `runtime.py` | Builds and closes the services; embedding lock and request limiter |
+| `settings.py` | `ApiSettings.from_env()` |
+| `schemas.py` | Request, response and error models |
+| `routes.py` | The endpoints |
+| `errors.py` | The exception-to-HTTP table |
+| `observability.py` | Request logging, JSON formatter, SDK log protection |
+
+### Configuration
+
+Read once at startup. Clients can't change any of it. An invalid value stops startup with an error that names the variable, never its value.
+
+| Variable | Default | Status |
+|---|---|---|
+| `AFT_CHUNK_SET_ID` | required | The collection to search |
+| `AFT_EMBEDDING_FINGERPRINT` | required | Its complete 64-character embedding-space fingerprint |
+| `AFT_TOP_K` | 10 | Evaluated for **retrieval** only (AFT-015: 0.833 of development questions complete, 0.700 at K=5) |
+| `AFT_MAX_CONTEXT_CHARS` | 12,000 | **Provisional.** Fits all 10 chunks for each of the 30 development questions (largest: 10,056 characters); 8,000 did for only 16 |
+| `AFT_MAX_OUTPUT_TOKENS` | 1,024 | **Provisional.** At most the Claude model's own limit |
+| `AFT_MAX_CONCURRENT_REQUESTS` | 4 | **Provisional.** Per worker, at most 32 |
+| `PGHOST`, `PGPORT`, `PGDATABASE`, `PGUSER`, `PGPASSWORD` | required | See [Database](#database-postgresql--pgvector) |
+| `ANTHROPIC_API_KEY` | required | See [Claude Provider](#claude-provider-aft-019) |
+
+None of these values is known to improve answer quality; AFT-040 will measure that. They apply to the API only: the retrieval library's default stays at K=5. The API always selects `grounded_answer@1.2.0` in code, and the registry's global default stays 1.1.0.
+
+To find the two required identifiers for a collection you have ingested:
+
+```sql
+SELECT DISTINCT chunk_set_id, space_fingerprint FROM aft.chunk_embeddings;
+```
+
+### Running locally
+
+Start the database, download the embedding model once ([Embedding Service](#embedding-service)), and fill in `.env` from [.env.example](.env.example). This command copies only the API's variables, read literally with no shell evaluation, so the loader never passes on the database administrator password.
+
+**Precedence:** a nonempty `.env` value replaces one exported in the shell. A blank entry (`KEY=`) is skipped, so an exported value is kept: you can leave `ANTHROPIC_API_KEY=` empty in `.env` and export the key instead. If neither sets a required variable, startup fails with an error that names it.
+
+```bash
+# From backend/
+python3 -c '
+import os, sys
+env = dict(os.environ)
+for line in open("../.env", encoding="utf-8"):
+    key, sep, value = line.rstrip("\n").partition("=")
+    if sep and value.strip() and (key.startswith(("PG", "AFT_")) or key == "ANTHROPIC_API_KEY") and not key.startswith("AFT_DB_"):
+        env[key] = value
+os.execvpe(sys.argv[1], sys.argv[1:], env)
+' uv run --group embeddings uvicorn --factory backend.api.app:create_app \
+  --host 127.0.0.1 --port 8000 --no-access-log
+```
+
+`--no-access-log` matters: Uvicorn's access log records query strings, and the application writes its own content-free record.
+
+```bash
+curl -s http://127.0.0.1:8000/api/v1/health
+
+# This calls Claude and costs money
+curl -s http://127.0.0.1:8000/api/v1/ask \
+  -H 'Content-Type: application/json' \
+  -d '{"question": "How many exercises are in CD2?"}'
+```
+
+Swagger UI is at <http://127.0.0.1:8000/docs>. Your browser loads its scripts from a public CDN.
+
+### Startup and shutdown
+
+Importing the module or calling `create_app()` loads no model, reads no setting and opens no connection. FastAPI's lifespan does the work once per worker, before the first request:
+
+1. Validate the settings and create the Claude client. A missing key fails here, before the slow model load.
+2. Load the cached embedding model offline (about 7 seconds on the development machine).
+3. Run one read-only Top-1 search with a fixed text. This applies the retriever's own schema, collection, embedding-space and completeness checks. Claude isn't called.
+
+If any step fails, including an unreachable database, the server exits without accepting requests. Known errors keep their sanitized message; anything else is reported by type only.
+
+At shutdown, and after a failed startup, the Claude HTTP client is closed. `ClaudeProvider.close()` closes only a client that `from_env()` created; an injected client stays open for its owner. Database connections are opened and closed within each search, so none is held during generation.
+
+There is no fallback to `MockProvider`.
+
+### Request
+
+```json
+{"question": "How many exercises are in CD2?"}
+```
+
+- `question` must be a string of 1 to 1,000 characters, not blank, with no NUL character. It is passed on unchanged.
+- It must also fit the embedding model's 512 tokens, instruction included. 1,000 characters of English is about 230 tokens, but dense text such as Chinese can exceed the limit sooner. This check happens during query encoding, before any database or Claude call.
+- Any other field is rejected.
+
+### Response
+
+This example has one valid citation and one reference to a source that wasn't supplied:
+
+```json
+{
+  "answer": "Five exercises [Source 1]. Six events [Source 9].",
+  "rag_status": "generated",
+  "citation_status": "invalid_references",
+  "finish_reason": "stop",
+  "citations": [
+    {
+      "source_id": 1,
+      "chunk": {"chunk_id": "chunk-001", "chunk_set_id": 47, "document_id": "doc-1", "edition_id": "ed-1"},
+      "publication_number": "ATP 7-22.02",
+      "publication_title": null,
+      "chapter": {"number": 5, "title": "Example Chapter"},
+      "pages": [69],
+      "page_labels": [{"page_number": 69, "label": "5-9"}],
+      "source_spans": [{"page_number": 69, "start": 0, "end": 412}],
+      "verification": "chunked-source",
+      "pdf_fingerprint_verified": true,
+      "answer_spans": [{"start": 15, "end": 25}]
+    }
+  ],
+  "unresolved_references": [{"source_id": 9, "answer_spans": [{"start": 38, "end": 48}]}],
+  "malformed_references": [],
+  "prompt": {"name": "grounded_answer", "version": "1.2.0"},
+  "provider": "claude",
+  "model": "claude-haiku-5-5",
+  "usage": {"input_tokens": 3120, "output_tokens": 18, "total_tokens": 3138},
+  "timings": {
+    "retrieval_ms": 45.0, "context_assembly_ms": 0.5, "prompt_ms": 0.5,
+    "generation_ms": 900.0, "citation_ms": 0.1, "total_ms": 946.3
+  }
+}
+```
+
+The values are illustrative. Every field is always present, and `null` means unavailable.
+
+- **`rag_status`** says what the pipeline did:
+
+  | Value | Meaning |
+  |---|---|
+  | `generated` | Claude finished normally with text. This includes a reply saying the evidence doesn't answer the question |
+  | `incomplete` | Claude stopped early; `answer` may be partial or empty |
+  | `empty_output` | Claude finished normally but returned only whitespace |
+  | `insufficient_evidence` | Retrieval returned nothing; Claude wasn't called |
+  | `context_budget_exhausted` | Evidence was found but none fit the budget; Claude wasn't called. This is a configuration problem, **not** an abstention |
+
+- **`citation_status`** is `resolved`, `invalid_references`, `missing_references` or `not_applicable` ([definitions](#statuses)). All of them, and every `rag_status`, are returned with HTTP 200.
+- **`finish_reason`** is `stop`, `length` (output limit reached) or `other`. `other` means any other early stop; it isn't proof of a refusal.
+- **`citations`** proves only that the source was given to the model, not that it supports the statement. Metadata comes from the stored records, never from the model's text.
+- **`answer_spans`** lists **every** occurrence of a marker, as AFT-023 records them. Offsets count Unicode code points. JavaScript strings count UTF-16 code units, so an emoji before a marker shifts its index: use `Array.from(answer).slice(start, end).join("")`.
+- **`malformed_references`** entries have a fixed `reason` code and an `answer_span`.
+- **`usage`** is `null` when the provider reported none, never zero.
+- **`total_ms`** is the RAG service's total plus `citation_ms`. It excludes request validation, response conversion, serialization and other HTTP processing. `duration_ms` in the server log covers the whole request.
+
+Not exposed: evidence text, prompts, embeddings, similarity scores and the collection's fingerprint.
+
+### Errors
+
+```json
+{"error": {"code": "invalid_request", "message": "The request is invalid.",
+           "request_id": "897277b0cf914e9092d6931f5f427945",
+           "details": [{"field": "question", "code": "blank"}]}}
+```
+
+Messages are fixed text for each code. Submitted values, unexpected field names, exception messages and provider payloads are never returned.
+
+| Failure | HTTP | `code` |
+|---|---|---|
+| Request validation; `EmbeddingInputError`, `InputTooLongError` | 422 | `invalid_request` |
+| `ServerBusyError` (no free permit; sends `Retry-After`) | 503 | `server_busy` |
+| `DatabaseConnectionError`, `RetrievalDatabaseError` | 503 | `retrieval_unavailable` |
+| `ProviderUnavailableError`, `ProviderRateLimitError` | 503 | `provider_unavailable` |
+| `ProviderTimeoutError` | 504 | `provider_timeout` |
+| `ProviderResponseError`, unrecognized `ProviderError` | 502 | `provider_error` |
+| `ProviderAuthenticationError`, `ProviderConfigurationError` (billing included) | 500 | `server_misconfigured` |
+| `DatabaseConfigError`, `EmbeddingConfigError`, other `RetrievalError` types (missing, incompatible or incomplete collection; outdated schema) | 500 | `server_misconfigured` |
+| `InvalidRetrievalRequestError`, `ProviderRequestError` (built by the server, not the client) | 500 | `internal_error` |
+| Context, prompt, RAG and citation errors; anything unexpected | 500 | `internal_error` |
+
+Unknown paths and methods give 404 and 405 in the same format. Validation `details` codes: `missing`, `not_a_string`, `blank`, `too_long`, `invalid_characters`, `unexpected_field`, `malformed_json`, `other`.
+
+### Concurrency and memory
+
+The endpoint is a plain `def`, so FastAPI runs it in a pool of 40 threads and blocking work doesn't stop the event loop. Those threads share one set of services:
+
+- **Embedding lock.** `EmbeddingService` isn't documented as thread-safe. An 8-thread experiment showed no errors or wrong vectors in 316 calls, which doesn't prove safety, so encoding runs one at a time. The lock covers only encoding (about 36 ms), not the database or Claude. In that experiment it cost little: about 23 calls per second locked, 26 unlocked.
+- **Request limit.** At most four requests run at once, which also bounds simultaneous paid calls. A fifth gets a 503 immediately instead of queuing. A permit is released on success and on every error.
+- **Workers.** Each Uvicorn worker loads its own model (a process holding it measured about 456 MB) and has its own limit, so N workers allow N times as many Claude calls. Start with one.
+- **Abandoned requests.** If a client disconnects, its request still runs to completion and keeps its permit.
+
+Other limits: Claude timeout 30 seconds, no retries; database connection 5 seconds; SQL statement 10 seconds.
+
+### Security and logging
+
+- Each request gets a server-generated ID, returned in `X-Request-ID`. A client-supplied ID is ignored.
+- One JSON record per request goes to stderr: request ID, method, route template, status, timings, counts, token usage, statuses and, for failures, the error code, exception type and code location. The formatter has a field allowlist.
+- Never logged: questions, answers, evidence, prompts, URLs, credentials, exception messages, tracebacks of request errors, or provider and model names.
+- Starlette normally re-raises unexpected errors, and Uvicorn then logs their message and traceback. `RequestMiddleware` stops them first.
+- Library telemetry is off. FastAPI's can record exception messages and stack traces. The Anthropic SDK's traces calls whenever the process has an OpenTelemetry tracer, and an environment variable makes it record whole prompts; `ClaudeProvider.from_env()` disables it. Any future tracing must be added deliberately.
+- Startup raises the Anthropic SDK's loggers to at least INFO: at DEBUG they log whole prompts.
+
+### Tests
+
+```bash
+# From backend/: offline
+uv run pytest tests/test_api_ask.py tests/test_api_lifecycle.py \
+  --cov=backend.api --cov-branch --cov-report=term-missing
+```
+
+The opt-in test uses the real collection and cached model with `MockProvider`, read-only. Run it with the AFT-023 opt-in command ([Structured Citations](#structured-citations-aft-023)), replacing the test path with `tests/test_api_real.py`.
+
+Tests pass `create_app(runtime_factory=...)` a context manager that yields an `ApiRuntime`, so real initialization never runs. `app.dependency_overrides[get_runtime]` also works for a single dependency.
+
+### Verification
+
+No paid API calls and no database writes.
+
+| Run | Result |
+|---|---|
+| API tests (`test_api_ask.py`, `test_api_lifecycle.py`), after F1 | **109 passed** |
+| Coverage of `backend.api`, after F1 | **100%** (445 statements, 58 branches) |
+| Affected suites (API, RAG, citations, prompts, context, semantic, hybrid, LLM, Claude, embeddings), after F1 | **1,143 passed, 69 skipped** (opt-in tests) |
+| Opt-in real retrieval with `MockProvider` (AFT-022, AFT-023 and AFT-024), after F1 | **6 passed** |
+| Full default suite, run once **before F1** and not rerun | **2,461 passed, 1 failed, 190 skipped** (exit status 1); 89% overall coverage |
+| AFT-029 timing test rerun once in isolation | 4 passed (56.9 s) |
+| Local Uvicorn server: startup, health, two rejected questions, shutdown | passed; no question reached Claude |
+| Local Uvicorn server with the database unreachable | refused to start (exit status 3) |
+| Ruff lint and format, whitespace checks | passed |
+
+**The full suite did not completely pass.** Its one failure is again the AFT-029 timing test `tests/test_chunking.py::test_pathological_documents_are_linear[many-sections]`: `large < 10` failed at 10.17 s. The test, its limit and the ingestion code are unchanged.
+
+**F1 (final diff review):** with an OpenTelemetry tracer configured and `ANTHROPIC_OPEN_TELEMETRY_TRACES_CONTENT_MODE=content` set, the Anthropic SDK recorded questions and evidence in trace spans. No tracer is configured in this project, so nothing was exported. `ClaudeProvider.from_env()` now disables SDK tracing; a regression test covers it and FastAPI's telemetry. Verified with the focused, affected and opt-in runs above, not a new full-suite run.
+
+**The live Claude API has not been exercised** through this endpoint.
+
+### Limitations and remaining deployment requirements
+
+- **Required before public exposure:** authentication, per-client rate limiting, a request-body size limit, TLS, and a decision on whether to publish `/docs`.
+- Health is liveness only; there is no readiness endpoint. A database that fails after startup shows up as 503 responses.
+- There is no connection pooling: each question opens one database connection.
+- Generation can't be cancelled when a client disconnects.
+- Answer quality, and the provisional settings above, are unevaluated until AFT-040.
 
 ## Frontend
 
@@ -5899,9 +6163,10 @@ interpreter directly.
 
 ## Environment Variables
 
-The backend reads only libpq's standard database variables (`PGHOST`,
-`PGPORT`, `PGDATABASE`, `PGUSER`, `PGPASSWORD`), and only in
-`backend.database`. Docker Compose also reads `AFT_DB_ADMIN_USER` and
+The backend reads libpq's standard database variables (`PGHOST`, `PGPORT`,
+`PGDATABASE`, `PGUSER`, `PGPASSWORD`) in `backend.database`,
+`ANTHROPIC_API_KEY` in the Claude provider, and the API's `AFT_*` settings in
+`backend.api.settings` (see [HTTP API](#http-api-aft-024)). Docker Compose also reads `AFT_DB_ADMIN_USER` and
 `AFT_DB_ADMIN_PASSWORD`, which the application never needs. All of them are
 documented in [.env.example](.env.example); see
 [Database](#database-postgresql--pgvector).
