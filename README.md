@@ -19,9 +19,9 @@ citation metadata (AFT-014), and a validated golden dataset schema for
 retrieval evaluation with a 40-question v1 dataset and an evaluation harness
 (AFT-015). Grounded answer generation with Claude (AFT-018 to AFT-022),
 structured citations (AFT-023) and a FastAPI endpoint that serves them
-(AFT-024) are implemented for local development; an end-to-end
-evaluation harness (AFT-040) is implemented, but answer quality has not been
-measured yet.
+(AFT-024) are implemented for local development. A first end-to-end baseline
+(AFT-040) has been measured on 30 development questions with an automated,
+not human-verified judge.
 It also has an initialized React
 frontend that shows a landing page and does not call the API yet. Other
 application features are not yet implemented.
@@ -5851,7 +5851,7 @@ Read once at startup. Clients can't change any of it. An invalid value stops sta
 | `PGHOST`, `PGPORT`, `PGDATABASE`, `PGUSER`, `PGPASSWORD` | required | See [Database](#database-postgresql--pgvector) |
 | `ANTHROPIC_API_KEY` | required | See [Claude Provider](#claude-provider-aft-019) |
 
-None of these values is known to improve answer quality; AFT-040 will measure that. They apply to the API only: the retrieval library's default stays at K=5. The API always selects `grounded_answer@1.2.0` in code, and the registry's global default stays 1.1.0.
+None of these values is known to improve answer quality; the [AFT-040 baseline](#rag-evaluation-aft-040) measured only this one configuration, so it compares no alternatives. They apply to the API only: the retrieval library's default stays at K=5. The API always selects `grounded_answer@1.2.0` in code, and the registry's global default stays 1.1.0.
 
 To find the two required identifiers for a collection you have ingested:
 
@@ -6053,7 +6053,7 @@ No paid API calls and no database writes.
 
 **F1 (final diff review):** with an OpenTelemetry tracer configured and `ANTHROPIC_OPEN_TELEMETRY_TRACES_CONTENT_MODE=content` set, the Anthropic SDK recorded questions and evidence in trace spans. No tracer is configured in this project, so nothing was exported. `ClaudeProvider.from_env()` now disables SDK tracing; a regression test covers it and FastAPI's telemetry. Verified with the focused, affected and opt-in runs above, not a new full-suite run.
 
-The verification above made no live calls. On 2026-12-29, after the merge, **one** real question was sent over HTTP to the local server with the production configuration: HTTP 200 from `claude-haiku-5-5`, 3,253 input and 70 output tokens. This was a manual check of the success path only. Live error handling and answer quality remain untested.
+The verification above made no live calls. On 2026-12-29, after the merge, **one** real question was sent over HTTP to the local server with the production configuration: HTTP 200 from `claude-haiku-5-5`, 3,253 input and 70 output tokens. This was a manual check of the success path only. Live error handling remains untested; answer quality was measured later, in [AFT-040](#rag-evaluation-aft-040).
 
 ### Limitations and remaining deployment requirements
 
@@ -6061,13 +6061,15 @@ The verification above made no live calls. On 2026-12-29, after the merge, **one
 - Health is liveness only; there is no readiness endpoint. A database that fails after startup shows up as 503 responses.
 - There is no connection pooling: each question opens one database connection.
 - Generation can't be cancelled when a client disconnects.
-- Answer quality, and the provisional settings above, are unevaluated until the [AFT-040 baseline](#rag-evaluation-aft-040) has been run.
+- Answer quality has one automated, not human-verified baseline ([AFT-040](#rag-evaluation-aft-040)): 7 of 30 questions met the strict criterion as recorded, 8 of 30 after a measurement correction. No alternative to the provisional settings above has been compared end to end.
 
 ## RAG Evaluation (AFT-040)
 
 Measures the merged AFT-024 pipeline end to end on the 30 frozen development questions: retrieval, supplied context, answer, citations, abstention, failures, latency, tokens and cost.
 
-**Status: the harness is implemented and tested offline. No baseline has been measured.** On 2026-12-30 the judge was calibrated twice on the same twelve examples, with rubric 1.0.0 and then 1.1.0, against **AI-assisted annotations, not independent human ground truth**. The second run is a **regression verification exercise, not independent judge validation**: rubric 1.1.0 was written after seeing the first run's results on those examples. Each paid step (calibration, pilot, rest of the baseline) needs its own approval.
+**Status: one baseline run was made on 2026-12-30 and is kept as recorded.** Six of its 30 judgments had been refused by a validation rule that was too strict. The saved replies were scored again offline under a corrected rule, in a separate report. See [Results](#results-2026-12-30).
+
+Before that, the judge was calibrated twice on the same twelve examples, with rubric 1.0.0 and then 1.1.0, against **AI-assisted annotations, not independent human ground truth**. The second run is a **regression verification exercise, not independent judge validation**: rubric 1.1.0 was written after seeing the first run's results on those examples.
 
 | Part (`backend/src/backend/evaluation/`) | Role |
 |---|---|
@@ -6076,8 +6078,55 @@ Measures the merged AFT-024 pipeline end to end on the 30 frozen development que
 | `judge.py` | versioned rubric `rag_judge@1.1.0` (1.0.0 is kept unchanged), output schema, strict validation |
 | `rag_metrics.py` | formulas, outcomes, strict success, failure analysis, aggregation |
 | `judge_calibration.py`, `calibration/` | twelve constructed examples, frozen reference annotations, agreement |
+| `rag_replay.py` | scores a finished run's saved judge replies again, offline, and compares both results |
 | `budget.py`, `run_log.py` | cost reservations and call limits; append-only, resumable run log |
 | `rag_report.py`, `rag_simulation.py` | JSON and Markdown reports; simulated providers for offline checks |
+
+### Results (2026-12-30)
+
+30 of 30 questions attempted: semantic retrieval K=10, 12,000 context characters, `grounded_answer@1.2.0`, `claude-haiku-5-5`; judge `claude-sonnet-5-6` with rubric 1.1.0. All scores are **automated, not human-verified**.
+
+- **Original** is the recorded evaluation (metrics 1.1.0).
+- **Corrected** is an **offline replay** of the same answers and judge replies (metrics 1.2.0). Nothing was retrieved, generated or judged again.
+
+| | Original | Corrected |
+|---|---|---|
+| Questions with a valid judgment | 24 | 30 |
+| Answered / partial answer | 18 / 6 | 22 / 6 |
+| Appropriate abstention | 0 | 2 |
+| Judge failure | 6 | 0 |
+| **Strict success** | **7/30** | **8/30** |
+| Strict failure / undetermined | 18 / 5 | 22 / 0 |
+| Strict success, lower and upper bound | 0.233–0.400 | 0.267 |
+| Complete answers | 22/24 | 26/30 |
+| Unmet requirements: generation / retrieval miss | 1 / 1 | 1 / 4 |
+
+Metrics as macro / micro (counts):
+
+| Metric | Original | Corrected |
+|---|---|---|
+| Correctness, verifiable claims | 0.998 / 0.995 (183/184) | 0.998 / 0.995 (201/202) |
+| Correctness, all claims | 0.792 / 0.756 (183/242) | 0.725 / 0.734 (201/274) |
+| Unverifiable rate | 0.206 / 0.240 (58/242) | 0.273 / 0.263 (72/274) |
+| Groundedness | 0.995 / 0.992 (240/242) | 0.996 / 0.993 (272/274) |
+| Requirement completeness | 0.938 / 0.938 (30/32) | 0.883 / 0.886 (39/44) |
+| Citation support | 0.968 / 0.947 (231/244) | 0.942 / 0.918 (257/280) |
+| Citation completeness | 0.955 / 0.955 (231/242) | 0.907 / 0.934 (256/274) |
+| Citation validity | 1.000 / 1.000 (68/68) | 1.000 / 1.000 (68/68) |
+
+The replay does not affect these:
+
+| | Median | P95 |
+|---|---|---|
+| Retrieval | 61.8 ms | 89.8 ms |
+| Generation | 1,331 ms | 2,062 ms |
+| Application (service stages and citation resolution) | 1,385 ms | 2,117 ms |
+
+Evidence was complete for 25/30 questions, before and after context assembly; no chunk was dropped. The run used 30 generator and 30 judge calls for an estimated $0.91, of which $0.014 was generation.
+
+**What the correction changed.** Metrics 1.1.0 demanded the type `partial` whenever an answer held facts beside a stated gap ("the evidence does not say …"). In six answers (d004, d011, d015, d016, d025, d030) the gap was a closing remark or the reason for not answering, and the judge had said `answer` or `abstention`. These judgments now count. The other 24 records are identical. d011 became a strict success; the other five are strict failures.
+
+**How to read it.** The six lost judgments were not a random sample: they included three of the five questions with incomplete evidence and both abstentions. The original conditional scores were therefore mostly too favourable, and the corrected ones are lower for completeness and citations. The main reason for strict failure is unverifiable claims: true or not, they lie outside the reference excerpts. Almost all of them are grounded in the supplied context, so a low strict success rate does not mean that most answers are wrong.
 
 ### Method
 
@@ -6104,9 +6153,19 @@ Code splits the answer into numbered segments and numbers every citation. A repl
 | Version | Change |
 |---|---|
 | rubric 1.1.0 | the three rules above; 1.0.0 asked for one source supporting the whole claim, and gave `partial` for a wrong attempt |
+| metrics 1.2.0 | a stated gap no longer decides the answer type (next paragraph) |
 | metrics 1.1.0 | groundedness defined over the combined context; `partial` needs a correct claim |
 
-Results from different versions are not comparable, and a run cannot be resumed across them.
+Results from different versions are not comparable, and a run cannot be resumed across them. A finished run can be replayed under newer metrics, but not under another rubric, prompt or dataset, which would need new judge calls.
+
+**Answer type and stated gaps (metrics 1.2.0).** Validation refuses only real contradictions between the answer type and the judge's own segment labels:
+
+| Segments | Allowed answer type |
+|---|---|
+| Facts, no gap | `answer`, `partial` |
+| Facts and a stated gap | `answer`, `partial`; also `abstention` if every requirement is `missing` |
+| A gap, no facts | `abstention` |
+| Neither | `answer` |
 
 ### Formulas
 
@@ -6186,6 +6245,15 @@ HF_HUB_OFFLINE=1 uv run --group embeddings \
 
 The label file shows each question, supplied context, reference and answer, with the allowed values at the top. Set `grounded` to `null` only for `no_fact` segments. `freeze` names the first missing or invalid label and refuses any other edit. `--annotation-source` is required: use `ai-assisted` if any AI helped with the labels. The report then says that they are not independent human ground truth, and that agreement can be inflated by shared model bias. Label before running the judge and before reading `calibration/*.json`, whose `designed_to_test` field says what each example is for. Labels are bound to the calibration run by hash and cannot be edited after freezing, but the code cannot know whether someone looked at judge results first.
 
+Scoring a finished run again after a validation rule or formula changed (no calls, database or model):
+
+```bash
+uv run python -m backend.evaluation.rag_baseline replay \
+  --log ../reports/evaluation/<a finished rag-baseline-*.jsonl>
+```
+
+It only reads the log and writes a new `<run>-replay-metrics-<version>-report-<n>` pair with a comparison of both results. Judge replies that were cut off or never arrived stay failures.
+
 Exit codes: 0 finished, 1 error, 2 bad arguments, 3 stopped early with a partial report.
 
 ### Run logs and reports
@@ -6201,34 +6269,51 @@ How to read a report line (made-up numbers): `correctness_all_claims | macro 0.5
 - The judge does not always split a sentence into the same number of claims. This changes claim counts, and so micro averages, even when every label agrees.
 - No development question is known to be unanswerable from the publication, so that behaviour is not measured.
 - A true statement outside the reference excerpts is `unverifiable` and prevents strict success.
-- Thirty questions, one publication, one run: no confidence intervals.
+- Thirty questions, one publication, one run, one judge: no confidence intervals, and repeated runs may differ.
+- **The metrics 1.2.0 rule was corrected after seeing the results.** It follows from what the answer types mean and is tested on both sides, but it was not fixed in advance. That is why the original stays the recorded evaluation.
+- The line between `answer` and `partial` is soft: five of the six `partial_answer` questions meet every requirement. Requirement completeness is the firmer measure.
+- The run log has no ranked chunk IDs, only the supplied context and its measurements. Application latency is not HTTP latency, and it comes from one local machine.
 - **One process per run log.** There is no lock, so two processes resuming the same log at once could both make, and pay for, the same call.
 - A resume detects changed data, settings, models, prompts and versions. It cannot detect changed evaluation code. **Whoever changes a formula, outcome rule, answer segmentation or judgment validation must raise `METRICS_VERSION`** in `rag_metrics.py`; otherwise an old run could continue under new rules.
+
+### Deferred improvements
+
+Proposals from the baseline. **None is implemented**; each needs its own approved story and a new measurement on the development questions. The holdout stays reserved.
+
+| Area | Evidence | Proposal |
+|---|---|---|
+| Retrieval | All 4 requirements missed for lack of evidence are retrieval misses; evidence is complete for 25/30 questions | Compare K=20 end to end. AFT-016 measured 28/30 at K=20 and no gain from BM25 fusion at K=10. K=20 roughly doubles the context (3,709 against 1,871 tokens), so the 12,000-character limit must be reviewed too. d004 is still missed at K=20 |
+| Context ordering | d005: one exercise was split over two chunks and supplied in reverse, and the answer presents it as two sequences | Keep chunks of one section together and in document order |
+| Prompting | At least 13 of 30 answers add a remark about what the evidence does not say; many add background that was not asked for; d009 misstates which counts have forceful jumps | A new prompt version that answers only the question and mentions a gap only when a requested part is missing |
+| Citations | Claims without a supporting citation in d003, d012, d017, d020 and d028, among others | Ask for a citation on every factual sentence, from a source that states the whole claim |
+| Evaluation | 72 of 274 claims are unverifiable, almost all of them grounded | Extend the reference excerpts in a new dataset version, or report grounded but unverifiable claims separately |
+| Evaluation | No human has reviewed the scores | Review a sample by hand, starting with d005, d009 and the six replayed questions |
 
 ### Tests
 
 ```bash
 # From backend/: offline
 uv run pytest tests/test_rag_judge.py tests/test_rag_metrics.py tests/test_rag_budget.py \
-  tests/test_rag_runner.py tests/test_rag_baseline_cli.py
+  tests/test_rag_runner.py tests/test_rag_replay.py tests/test_rag_baseline_cli.py
 ```
 
 `tests/test_rag_evaluation_real.py` is opt-in (`AFT_DB_TESTS=1`, `AFT_EMBEDDING_MODELS=1`): the full command over real retrieval with simulated providers.
 
 ### Verification
 
-Measured with rubric and metrics 1.1.0. No paid API calls and no database writes. These results check the harness; they say nothing about answer quality.
+Measured with rubric 1.1.0 and metrics 1.2.0. No paid API calls and no database writes. These results check the harness; they say nothing about answer quality.
 
 | Run | Result |
 |---|---|
-| AFT-040 offline tests | **202 passed** |
-| Branch coverage of the AFT-040 modules, offline tests only | 93–100%, except `rag_baseline.py` at 83%: its database path runs only in the opt-in test |
-| Opt-in real retrieval with simulated providers (AFT-022, AFT-024 and AFT-040) | **8 passed** |
-| Default suite, **run in three parts** | **2,678 passed, 193 skipped**, none failed |
-| Outgoing generator requests compared with `main` before AFT-040 | byte-identical |
+| AFT-040 offline tests | **223 passed** |
+| Branch coverage of the AFT-040 modules, offline tests only | 93–100%, except `rag_baseline.py` at 84%: its database path runs only in the opt-in test |
+| Opt-in real retrieval with simulated providers (AFT-022, AFT-023, AFT-024 and AFT-040) | **9 passed** |
+| Default suite, **run in three parts** | **2,699 passed, 193 skipped**, none failed |
+| Replay of the real baseline log | only the six refused judgments changed; the "original" side equals the recorded report; the log and all earlier reports are byte-identical |
+| Outgoing generator requests compared with `main` before AFT-040 (checked with metrics 1.1.0; not repeated, the generation code is unchanged) | byte-identical |
 | Ruff lint and format, whitespace checks | passed |
 
-**The default suite was not one uninterrupted run.** Sixty test files ran as two parallel processes. `tests/test_chunking.py` then ran alone, so that the AFT-029 timing assertions were not measured under load; its 82 tests passed. Problems that appear only when all files share one process would not show up. That timing test failed in the AFT-024 full run (10.17 s against a 10 s limit); the test and its limit are unchanged.
+**The default suite was not one uninterrupted run.** Sixty-one test files ran as two parallel processes. `tests/test_chunking.py` then ran alone, so that the AFT-029 timing assertions were not measured under load; its 82 tests passed. Problems that appear only when all files share one process would not show up. That timing test failed in the AFT-024 full run (10.17 s against a 10 s limit); the test and its limit are unchanged.
 
 ## Frontend
 

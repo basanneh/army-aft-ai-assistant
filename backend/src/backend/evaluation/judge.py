@@ -556,13 +556,24 @@ def _check_requirements(judgment: Judgment, case: JudgeCase) -> None:
 
 
 def _check_consistency(judgment: Judgment, case: JudgeCase) -> None:
+    """Refuse an answer type that the judge's own labels contradict.
+
+    A stated gap does not decide the type of an answer that also has facts. It
+    can be a closing remark (``answer``), a missing part (``partial``) or the
+    reason for not answering (``abstention``, whose facts then only describe
+    the evidence). An abstention that earned credit for a requirement did
+    answer something, so that is a contradiction.
+    """
     claims = any(s.claims for s in judgment.segments)
     gap = any(s.kind == "coverage_gap" for s in judgment.segments)
+    credited = any(r.status != "missing" for r in judgment.requirements)
     if claims:
-        allowed = ("partial",) if gap else ("answer", "partial")
+        allowed = {"answer", "partial"}
+        if gap and not credited:
+            allowed.add("abstention")
     else:
         # Text without facts is an abstention only if some of it says so.
-        allowed = ("abstention",) if gap else ("answer",)
+        allowed = {"abstention"} if gap else {"answer"}
     if judgment.answer_type not in allowed:
         raise JudgeOutputError("answer_type_contradicts_segments")
     if is_canonical_abstention(case.answer) and judgment.answer_type != "abstention":

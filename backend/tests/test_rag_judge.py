@@ -421,14 +421,86 @@ def test_the_abstention_sentence_must_be_labelled_as_one(answer_type: str):
         parse_judgment(flat("no_fact", answer_type), case)
 
 
-def test_claims_beside_a_stated_gap_are_a_partial_answer():
-    data = reply()
-    data["segments"][2].update(kind="coverage_gap", claims=[])
-    data["unattached_citations"] = ["C3"]
+GAP_SCENARIOS = {
+    # The six judgments of the first baseline that metrics 1.1.0 refused:
+    # question -> (segment kinds, answer type, requirements met, cited)
+    "d004": ("gcg", "abstention", False, True),
+    "d011": ("ccg", "answer", True, True),
+    "d015": ("ccg", "answer", True, False),
+    "d016": ("ccncccg", "answer", True, True),
+    "d025": ("gcg", "abstention", False, False),
+    "d030": ("cccccgg", "answer", True, True),
+}
+
+
+def gap_case(kinds: str, answer_type: str, met: bool, cited: bool) -> tuple[Any, ...]:
+    """An answer with one line per kind: c(laims), g(ap) or n(o fact)."""
+    lines, segments = [], []
+    for n, kind in enumerate(kinds, start=1):
+        if kind == "c":
+            marker = f" [Source {n}]" if cited else ""
+            lines.append(f"Fact {n} holds{marker}.")
+            number = f"C{kinds[:n].count('c')}"
+            claims = [
+                claim(
+                    f"Fact {n} holds",
+                    *([(number, True)] if cited else []),
+                    correctness="correct" if met else "unverifiable",
+                )
+            ]
+        else:
+            lines.append("The evidence does not say more." if kind == "g" else "Order:")
+            claims = []
+        name = {"c": "claims", "g": "coverage_gap", "n": "no_fact"}[kind]
+        segments.append({"segment_id": n, "kind": name, "claims": claims})
+    data = {
+        "answer_type": answer_type,
+        "context_answerability": "sufficient" if met else "insufficient",
+        "segments": segments,
+        "unattached_citations": [],
+        "requirements": [
+            {
+                "requirement_id": r,
+                "rationale": "x",
+                "status": "met" if met else "missing",
+                "segment_ids": [kinds.index("c") + 1] if met else [],
+            }
+            for r in ("r1", "r2")
+        ],
+    }
+    return data, case_for("\n".join(lines), sources=len(kinds))
+
+
+@pytest.mark.parametrize("scenario", GAP_SCENARIOS)
+def test_a_stated_gap_does_not_decide_the_answer_type(scenario: str):
+    data, case = gap_case(*GAP_SCENARIOS[scenario])
+    judgment = parse_judgment(json.dumps(data), case)
+    assert judgment.answer_type == GAP_SCENARIOS[scenario][1]
+
+
+@pytest.mark.parametrize("answer_type", ["answer", "partial"])
+def test_facts_beside_a_gap_can_be_a_full_or_a_partial_answer(answer_type: str):
+    data, case = gap_case("ccg", answer_type, True, True)
+    assert parse_judgment(json.dumps(data), case)
+
+
+@pytest.mark.parametrize(
+    ("kinds", "answer_type", "met"),
+    [
+        ("gcg", "abstention", True),  # it earned credit, so it answered
+        ("cc", "abstention", False),  # nothing says that it cannot answer
+        ("gg", "answer", False),  # nothing but gaps
+        ("gg", "partial", False),
+        ("nn", "abstention", False),  # neither facts nor a gap
+        ("nn", "partial", False),
+    ],
+)
+def test_genuine_answer_type_contradictions_stay_refused(
+    kinds: str, answer_type: str, met: bool
+):
+    data, case = gap_case(kinds, answer_type, met, True)
     with pytest.raises(JudgeOutputError, match="answer_type_contradicts_segments"):
-        parse_judgment(json.dumps(data), case_for())
-    data["answer_type"] = "partial"
-    assert parse_judgment(json.dumps(data), case_for())
+        parse_judgment(json.dumps(data), case)
 
 
 def test_a_complete_grounded_answer_contradicts_an_insufficient_context():

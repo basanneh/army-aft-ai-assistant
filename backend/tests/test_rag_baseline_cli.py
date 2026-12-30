@@ -37,6 +37,7 @@ NEW_MODULES = (
     "judge_calibration",
     "rag_baseline",
     "rag_metrics",
+    "rag_replay",
     "rag_report",
     "rag_runner",
     "rag_simulation",

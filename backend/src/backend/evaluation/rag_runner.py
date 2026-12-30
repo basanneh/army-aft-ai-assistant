@@ -386,38 +386,50 @@ class BaselineRunner:
         outcome: str | None = None,
         judge: Mapping[str, Any] | None = None,
     ) -> None:
-        record = {**base, "judge": _no_judge()}
-        if judge is not None:
-            record["judge"] = {
-                k: judge[k] for k in ("counts", "failure", "judgment", "quoted_share")
-            }
-            record["usage"] = {**base["usage"], "judge": judge["usage"]}
-            record["called"] = {**base["called"], "judge": True}
-            record["latency_ms"] = {**base["latency_ms"], "judge": judge["latency_ms"]}
-            record["reported_models"] = {
-                **base["reported_models"],
-                "judge": judge["model"],
-            }
-            judgment = judge["judgment"]
-            if judgment is None:
-                outcome = "judge_failure"
-            else:
-                retained = base["retained"]
-                outcome = classify_outcome(
-                    answer_type=judgment["answer_type"],
-                    context_answerability=judgment["context_answerability"],
-                    evidence_retained=retained and retained["evidence_complete"],
-                )
-        record["outcome"] = outcome
-        record["metrics"] = item_metrics(record)
-        record["strict_success"] = strict_success(record)
-        record["failure"] = failure_analysis(record)
-        record["human_review"] = "not_reviewed"
+        record = final_record(base, outcome=outcome, judge=judge)
         event = {"type": "finished", "item": query.query_id, "record": record}
         if judge is not None and judge["reply"] is not None:
             event["judge_reply"] = judge["reply"]  # kept for diagnosing failures
         self._log.append(event)
-        logger.info("%s: %s", query.query_id, outcome)
+        logger.info("%s: %s", query.query_id, record["outcome"])
+
+
+def final_record(
+    base: Mapping[str, Any],
+    *,
+    outcome: str | None = None,
+    judge: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """``base`` with its outcome, metrics and failure analysis. The only place
+    where they are decided, for live runs and offline replays alike."""
+    record = {**base, "judge": _no_judge()}
+    if judge is not None:
+        record["judge"] = {
+            k: judge[k] for k in ("counts", "failure", "judgment", "quoted_share")
+        }
+        record["usage"] = {**base["usage"], "judge": judge["usage"]}
+        record["called"] = {**base["called"], "judge": True}
+        record["latency_ms"] = {**base["latency_ms"], "judge": judge["latency_ms"]}
+        record["reported_models"] = {
+            **base["reported_models"],
+            "judge": judge["model"],
+        }
+        judgment = judge["judgment"]
+        if judgment is None:
+            outcome = "judge_failure"
+        else:
+            retained = base["retained"]
+            outcome = classify_outcome(
+                answer_type=judgment["answer_type"],
+                context_answerability=judgment["context_answerability"],
+                evidence_retained=retained and retained["evidence_complete"],
+            )
+    record["outcome"] = outcome
+    record["metrics"] = item_metrics(record)
+    record["strict_success"] = strict_success(record)
+    record["failure"] = failure_analysis(record)
+    record["human_review"] = "not_reviewed"
+    return record
 
 
 def _no_judge() -> dict[str, Any]:

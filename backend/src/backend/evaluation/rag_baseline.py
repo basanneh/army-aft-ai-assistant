@@ -9,7 +9,9 @@ Usage (from ``backend/``, with the PG* and AFT_* variables of the API)::
         --frozen-labels labels.frozen.json --annotation-source human
     python -m backend.evaluation.rag_baseline run --provider mock
 
-``labels``, ``freeze`` and ``calibrate`` need no database or embedding model.
+``labels``, ``freeze``, ``calibrate`` and ``replay`` need no database or
+embedding model. ``replay --log <run>.jsonl`` applies the current validation and
+metrics to saved judge replies. It makes no calls and never writes to the log.
 
 ``--provider`` is required: nothing chooses or falls back to a mock.
 ``--provider claude`` makes **paid** calls. It also needs
@@ -88,6 +90,7 @@ from backend.evaluation.mapping import (
 )
 from backend.evaluation.metrics import EvaluationInputError
 from backend.evaluation.rag_metrics import METRICS_VERSION
+from backend.evaluation.rag_replay import render_replay, replay
 from backend.evaluation.rag_report import (
     build_baseline_report,
     build_calibration_report,
@@ -531,6 +534,17 @@ def _new_file(path: Path) -> None:
         )
 
 
+def run_replay(args: argparse.Namespace) -> int:
+    dataset, sha256 = development()
+    report = replay(args.log, dataset, sha256)
+    text = render_replay(report)
+    name = f"{args.log.stem}-replay-metrics-{METRICS_VERSION}"
+    stem = write_report(args.out, name, report, text)
+    logger.info("wrote %s.{json,md}; no calls were made", stem)
+    print(text)
+    return 0
+
+
 # --- arguments ----------------------------------------------------------------------------
 
 
@@ -560,6 +574,12 @@ def _parser() -> argparse.ArgumentParser:
     freeze.add_argument("--labels", type=Path, required=True)
     freeze.add_argument("--labelled-by", required=True)
     freeze.add_argument("--out", type=Path, required=True)
+
+    again = commands.add_parser(
+        "replay", help="score a finished run's saved judge replies again, offline"
+    )
+    again.add_argument("--log", type=Path, required=True, help="only read")
+    again.add_argument("--out", type=Path, default=DEFAULT_OUT)
 
     for name, text in (
         ("calibrate", "compare the judge with frozen reference annotations"),
@@ -609,6 +629,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "freeze": write_frozen,
         "calibrate": run_calibration,
         "run": run_baseline,
+        "replay": run_replay,
     }[args.command]
     if args.command in ("run", "calibrate"):
         _check_paid_arguments(parser, args, generator=args.command == "run")

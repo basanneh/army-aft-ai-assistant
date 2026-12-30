@@ -30,12 +30,15 @@ from typing import Any
 
 from backend.retrieval.__main__ import summarize
 
-METRICS_VERSION = "1.1.0"
+METRICS_VERSION = "1.2.0"
 """Part of every run's identity: change it whenever a formula, the answer
 segmentation or the validation of judgments changes.
 
 1.1.0: groundedness is defined over the combined context, and a requirement
-needs a correct claim for ``partial`` as well as for ``met``."""
+needs a correct claim for ``partial`` as well as for ``met``.
+
+1.2.0: a stated gap beside facts no longer forces ``partial``. It may also be a
+remark in an ``answer`` or, if no requirement is credited, an ``abstention``."""
 
 OUTCOMES: Mapping[str, str] = {
     "answered": "generated, judged as an answer",
