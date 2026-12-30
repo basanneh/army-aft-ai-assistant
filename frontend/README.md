@@ -157,8 +157,12 @@ npm run test:watch                    # re-run on change
 - **Views:** [`src/navigation.ts`](src/navigation.ts) lists the destinations and
   reads the current one from the URL hash (`#/`, `#/about`), so links and the
   back button work without a router. Add a destination only when its view exists.
-  Changing view moves focus to the main area.
-- **Scrolling:** each view scrolls inside the fixed frame. On windows shorter
+- **Focus:** changing view, by any route, first closes an open drawer and then
+  moves focus to the view's `ScrollRegion`. The skip link goes there too.
+  Closing the drawer without changing view returns focus to the menu button.
+- **Scrolling:** each view renders one `ScrollRegion`, which scrolls inside the
+  fixed frame. It must be the element that gets focus, because scrolling keys do
+  not reach a scroll area inside the focused element. On windows shorter
   than 30rem (the `tall` variant in `src/index.css`), the whole page scrolls.
 - **Scope:** [`src/publication.ts`](src/publication.ts) holds the publication
   named in the interface. Update it if the indexed source changes.

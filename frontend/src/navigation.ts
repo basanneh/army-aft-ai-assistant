@@ -14,6 +14,14 @@ export const DESTINATIONS: readonly Destination[] = [
   { id: "about", label: "About", href: "#/about" },
 ];
 
+/** The element id of the current view's `ScrollRegion`. */
+export const CONTENT_ID = "main-content";
+
+/** Moves focus to the current view, so that scrolling keys act on it. */
+export function focusContent(): void {
+  document.getElementById(CONTENT_ID)?.focus();
+}
+
 /** An unknown or empty hash shows the assistant. */
 export function viewFromHash(hash: string): ViewId {
   return DESTINATIONS.find(({ href }) => href === hash)?.id ?? "assistant";

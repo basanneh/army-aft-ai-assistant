@@ -1,13 +1,9 @@
+import { ScrollRegion } from "../components/layout/ScrollRegion.tsx";
 import { PUBLICATION } from "../publication.ts";
 
 export function AboutView() {
   return (
-    // Focusable so that the keyboard can scroll it in every browser.
-    <section
-      aria-labelledby="about-heading"
-      tabIndex={0}
-      className="min-h-0 flex-1 -outline-offset-2 tall:overflow-y-auto"
-    >
+    <ScrollRegion aria-labelledby="about-heading">
       <div className="mx-auto w-full max-w-3xl space-y-8 px-4 py-8 text-neutral-700 sm:px-6 sm:py-12">
         <h1
           id="about-heading"
@@ -62,6 +58,6 @@ export function AboutView() {
           </p>
         </section>
       </div>
-    </section>
+    </ScrollRegion>
   );
 }

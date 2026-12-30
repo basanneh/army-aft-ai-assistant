@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useLayoutEffect, useRef } from "react";
 import type { ViewId } from "../../navigation.ts";
 import { NavLinks } from "./NavLinks.tsx";
 import { SourceNote } from "./SourceNote.tsx";
@@ -16,6 +16,13 @@ const DESKTOP_QUERY = "(min-width: 64rem)";
 export function MobileNav({ currentView }: { currentView: ViewId }) {
   const dialogRef = useRef<HTMLDialogElement>(null);
   const close = () => dialogRef.current?.close();
+
+  // The view can also change without a drawer link, for example with the Back
+  // button. Closing returns focus to the menu button, so this is a layout
+  // effect: those finish before AppShell's effect focuses the new view.
+  useLayoutEffect(() => {
+    dialogRef.current?.close();
+  }, [currentView]);
 
   // Widening the window (or rotating a tablet) with the drawer open would
   // otherwise leave a modal over the desktop layout.

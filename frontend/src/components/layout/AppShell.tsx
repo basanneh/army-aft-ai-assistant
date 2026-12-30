@@ -1,5 +1,5 @@
 import { type ReactNode, useEffect, useRef } from "react";
-import type { ViewId } from "../../navigation.ts";
+import { CONTENT_ID, focusContent, type ViewId } from "../../navigation.ts";
 import { AppHeader } from "./AppHeader.tsx";
 import { Sidebar } from "./Sidebar.tsx";
 
@@ -16,25 +16,25 @@ interface AppShellProps {
  * instead, so that the fixed parts cannot squeeze out the content.
  */
 export function AppShell({ currentView, children }: AppShellProps) {
-  const mainRef = useRef<HTMLElement>(null);
   const previousView = useRef(currentView);
 
   // Changing the hash does not move focus as loading a page would. Move it to
-  // the new view, but leave it alone on first load.
+  // the new view, but leave it alone on first load. This runs after MobileNav's
+  // layout effect has closed the drawer, which would otherwise block focus.
   useEffect(() => {
     if (previousView.current === currentView) return;
     previousView.current = currentView;
-    mainRef.current?.focus();
+    focusContent();
   }, [currentView]);
 
   return (
     <div className="flex min-h-dvh flex-col bg-neutral-50 text-neutral-900 tall:h-dvh">
       <a
-        href="#main-content"
+        href={`#${CONTENT_ID}`}
         onClick={(event) => {
           // The hash selects the view, so following the link would change it.
           event.preventDefault();
-          mainRef.current?.focus();
+          focusContent();
         }}
         className="sr-only focus:not-sr-only focus:fixed focus:top-2 focus:left-2 focus:z-10 focus:rounded-md focus:bg-white focus:px-4 focus:py-3 focus:font-medium focus:text-brand-900"
       >
@@ -45,14 +45,7 @@ export function AppShell({ currentView, children }: AppShellProps) {
 
       <div className="flex min-h-0 flex-1">
         <Sidebar currentView={currentView} />
-        <main
-          ref={mainRef}
-          id="main-content"
-          tabIndex={-1}
-          className="flex min-w-0 flex-1 flex-col outline-none"
-        >
-          {children}
-        </main>
+        <main className="flex min-w-0 flex-1 flex-col">{children}</main>
       </div>
 
       <footer className="shrink-0 border-t border-neutral-200 bg-white px-4 py-2 text-center text-xs text-neutral-600">

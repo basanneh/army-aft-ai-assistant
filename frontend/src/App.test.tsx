@@ -55,7 +55,9 @@ describe("application", () => {
   it("changes view, title and focus when the hash changes", () => {
     render(<App />);
     expect(document.title).toBe("Army Fitness AI Assistant");
-    expect(screen.getByRole("main")).not.toHaveFocus();
+    expect(
+      screen.getByRole("region", { name: "Conversation" }),
+    ).not.toHaveFocus();
 
     goTo("#/about");
 
@@ -63,7 +65,9 @@ describe("application", () => {
       screen.getByRole("heading", { level: 1, name: "About this assistant" }),
     ).toBeInTheDocument();
     expect(document.title).toBe("About | Army Fitness AI Assistant");
-    expect(screen.getByRole("main")).toHaveFocus();
+    expect(
+      screen.getByRole("region", { name: "About this assistant" }),
+    ).toHaveFocus();
 
     goTo("#/");
 
@@ -71,6 +75,38 @@ describe("application", () => {
       screen.getByRole("heading", { level: 1, name: "Assistant" }),
     ).toBeInTheDocument();
     expect(document.title).toBe("Army Fitness AI Assistant");
+    expect(screen.getByRole("region", { name: "Conversation" })).toHaveFocus();
+  });
+
+  it.each([
+    ["#/", "#/about", "About this assistant"],
+    ["#/about", "#/", "Conversation"],
+  ])(
+    "closes an open drawer and focuses the view when the hash goes from %s to %s",
+    (from, to, region) => {
+      goTo(from);
+      render(<App />);
+      const menu = screen.getByRole("button", { name: "Menu" });
+      menu.focus();
+      fireEvent.click(menu);
+      const drawer = screen.getByRole("dialog", { name: "Menu" });
+
+      goTo(to);
+
+      expect(drawer).not.toHaveAttribute("open");
+      expect(screen.getByRole("region", { name: region })).toHaveFocus();
+    },
+  );
+
+  it("returns focus to Menu when the drawer closes without navigation", () => {
+    render(<App />);
+    const menu = screen.getByRole("button", { name: "Menu" });
+    menu.focus();
+    fireEvent.click(menu);
+
+    fireEvent.click(screen.getByRole("button", { name: "Close" }));
+
+    expect(menu).toHaveFocus();
   });
 
   it("keeps the current view when the skip link is used", () => {
@@ -79,7 +115,9 @@ describe("application", () => {
 
     fireEvent.click(screen.getByRole("link", { name: /skip to main/i }));
 
-    expect(screen.getByRole("main")).toHaveFocus();
+    expect(
+      screen.getByRole("region", { name: "About this assistant" }),
+    ).toHaveFocus();
     expect(window.location.hash).toBe("#/about");
   });
 
