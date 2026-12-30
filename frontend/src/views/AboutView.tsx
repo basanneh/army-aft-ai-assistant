@@ -20,9 +20,13 @@ export function AboutView() {
             Current status
           </h2>
           <p className="mt-2 max-w-prose">
-            The assistant is in development. This version shows the application
-            layout only: it does not answer questions, connect to a server or
-            store anything you enter.
+            The assistant is in development. The chat is a demonstration:
+            replies are simulated, no publication is searched, and nothing you
+            enter is sent to a server. Replies are not Army guidance.
+          </p>
+          <p className="mt-2 max-w-prose">
+            Messages are kept only while this page is open. Each question is
+            handled on its own, without reference to earlier ones.
           </p>
         </section>
 

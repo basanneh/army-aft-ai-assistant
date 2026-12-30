@@ -3,10 +3,11 @@
 The browser client for the Army Fitness AI Assistant: a single-page React
 application written in TypeScript, built with Vite and styled with Tailwind CSS.
 
-**Current status (FE-002):** the responsive application layout is in place, with
-an Assistant view and an About view. The question input is visible but disabled:
-there is no chat, authentication, persistence or backend connection yet. The
-interface states that the application is unofficial and limited to ATP 7-22.02.
+**Current status (FE-003):** the chat interface works with **simulated replies**.
+It does not call the API or a language model, and every reply is labelled
+"Demonstration, not Army guidance". There is no authentication, persistence or
+backend connection yet. The interface states that the application is unofficial
+and limited to ATP 7-22.02.
 
 > This is an independent project. It is not an official U.S. Army application and
 > is not affiliated with or endorsed by the U.S. Army or the Department of Defense.
@@ -132,9 +133,14 @@ text, rather than by CSS classes.
   is never called.
 - jsdom does not calculate layout, and it has no modal dialogs or `matchMedia`.
   `setup.ts` adds minimal stand-ins, so these tests do **not** prove responsive
-  layout, focus trapping or Escape. For FE-002 those were checked once in
-  headless Chrome; repeatable browser tests with Playwright are planned for
-  FE-006.
+  layout, scrolling, focus trapping or Escape. For FE-002 and FE-003 those were
+  checked once in headless Chrome; repeatable browser tests with Playwright are
+  planned for FE-006.
+- **The IME tests use simulated key events.** They check the code's rule for not
+  sending while text is being composed. They are not verification in real Safari,
+  with a real input method, or with a mobile keyboard.
+- `src/test/deferredService.ts` is an answer service whose replies the test
+  controls.
 
 ```bash
 npm run test                          # all tests, once
@@ -143,6 +149,8 @@ npm run test:watch                    # re-run on change
 ```
 
 ## Application layout
+
+These FE-002 screenshots show the frame, from before chat was enabled.
 
 | Desktop                                                                | Mobile                                                  | Mobile menu                                                                     |
 | ---------------------------------------------------------------------- | ------------------------------------------------------- | ------------------------------------------------------------------------------- |
@@ -167,13 +175,49 @@ npm run test:watch                    # re-run on change
 - **Scope:** [`src/publication.ts`](src/publication.ts) holds the publication
   named in the interface. Update it if the indexed source changes.
 
-Where later stories connect:
+## Chat
 
-| Story            | Connection point                                                                                                                             |
-| ---------------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
-| FE-003 chat      | `ConversationLayout` takes the messages as `children` and the input as `composer`. Replace `EmptyState` with messages and enable `Composer`. |
-| FE-004 API       | The API sends no CORS headers, so the browser needs a development proxy or a backend change. Not decided yet.                                |
-| FE-005 citations | Citations can render below each answer in the message column.                                                                                |
+| Desktop                                                                         | Mobile                                                                        | Waiting                                                               | Failed                                                                               |
+| ------------------------------------------------------------------------------- | ----------------------------------------------------------------------------- | --------------------------------------------------------------------- | ------------------------------------------------------------------------------------ |
+| ![Conversation on desktop](../docs/screenshots/fe-003-desktop-conversation.png) | ![Conversation on mobile](../docs/screenshots/fe-003-mobile-conversation.png) | ![Waiting for a reply](../docs/screenshots/fe-003-mobile-loading.png) | ![Failed reply with a Try again button](../docs/screenshots/fe-003-mobile-error.png) |
+
+- **State:** `useConversation` runs in `App`, above the views, so visiting About
+  keeps the messages, the draft and a request in progress. Everything is in
+  memory: a reload clears it.
+- **Messages:** an assistant message is exactly one of `pending`, `complete`,
+  `failed` or `cancelled`. Text is rendered as plain text, never as HTML or
+  Markdown.
+- **Answer service:** `App` takes an `AnswerService`
+  ([`src/chat/answerService.ts`](src/chat/answerService.ts)). It receives one
+  question and an `AbortSignal`, never earlier messages, because the API has no
+  conversation memory.
+- **One request at a time:** sending and retrying are both blocked while a
+  request is pending. Retries happen only when the user presses **Try again**.
+- **Cancellation:** unmounting the app aborts the request. That is not a failure,
+  and a reply that still arrives is ignored. There is no cancel button.
+- **Scrolling:** the user's own question always scrolls into view. A reply does
+  so only if its placeholder was on screen, so reading earlier messages is not
+  interrupted.
+
+**To see the error state,** ask exactly `/demo-error`. Only the simulated service
+([`src/chat/demoAnswerService.ts`](src/chat/demoAnswerService.ts)) knows this
+phrase. FE-004's API client must not include it: there it is an ordinary
+question.
+
+### Question rules
+
+[`src/chat/question.ts`](src/chat/question.ts) applies the API's documented rules
+before sending: 1 to 1,000 characters, not blank, no NUL or broken Unicode. It
+counts Unicode code points, as the API does, so an emoji such as 😀 is one
+character. The question is sent unchanged. Only the server can check the API's
+512-token limit, so FE-004 must show that error.
+
+### Where later stories connect
+
+| Story            | Connection point                                                                                                                                                                                                                                                                                              |
+| ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| FE-004 API       | Implement `AnswerService` with `demonstration: false` and pass it to `App`. That removes the demonstration labels, but the text about simulated replies in `AboutView` must be changed by hand. The API sends no CORS headers, so the browser needs a development proxy or a backend change. Not decided yet. |
+| FE-005 citations | Citations can render inside `AssistantMessage`, below the text. `Answer` needs the citation fields.                                                                                                                                                                                                           |
 
 ## Environment configuration
 
@@ -269,10 +313,11 @@ frontend/
     ├── navigation.ts       # Destinations and the current view (URL hash)
     ├── publication.ts      # The publication named in the interface
     ├── index.css           # Tailwind import, brand colors, focus styles
+    ├── chat/               # Messages, state, question rules, answer service
     ├── views/              # AssistantView, AboutView
     ├── components/
     │   ├── layout/         # AppShell, AppHeader, Sidebar, MobileNav, ...
-    │   └── conversation/   # ConversationLayout, EmptyState, Composer
+    │   └── conversation/   # ConversationLayout, MessageList, Composer, ...
     └── test/
         └── setup.ts        # Test setup (DOM matchers, cleanup, stand-ins)
 ```

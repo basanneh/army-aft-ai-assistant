@@ -31,3 +31,6 @@ window.matchMedia = (query) =>
     addListener: () => undefined,
     removeListener: () => undefined,
   });
+
+// jsdom does not lay out or scroll. Scrolling is checked in a real browser.
+Element.prototype.scrollIntoView = () => undefined;
