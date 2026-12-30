@@ -29,7 +29,10 @@ class LLMProvider(Protocol):
 
     ``generate`` receives an already validated request and returns a validated
     response, or raises a :class:`ProviderError`. Not supported in this
-    interface: streaming, tool calling, structured output, multimodal input.
+    interface: streaming, tool calling, multimodal input.
+
+    ``GenerationRequest.output_schema`` is optional for providers: one that
+    cannot enforce it raises :class:`ProviderRequestError` before any call.
     """
 
     def generate(self, request: GenerationRequest) -> GenerationResponse: ...

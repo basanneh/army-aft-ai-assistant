@@ -1,0 +1,188 @@
+{
+  "schema_version": "aft-040-calibration/1",
+  "calibration_id": "atp-7-22-02-judge-calibration-v1",
+  "description": "Twelve constructed answers to development questions, for checking the AFT-040 judge against human labels. Contexts are references to excerpts of the frozen development dataset; no new reference facts are added. Answers were written by Claude and some are wrong on purpose. Never part of the 30-question baseline.",
+  "development_sha256": "b4f667ec9d67eca4dd8b63d1747d20238dbc2c0f5205569a808a465930741217",
+  "examples": [
+    {
+      "example_id": "cal-01",
+      "designed_to_test": "correct and complete answer",
+      "query_id": "atp-d016",
+      "context": [
+        {
+          "query_id": "atp-d016",
+          "requirement_id": "r1"
+        },
+        {
+          "query_id": "atp-d016",
+          "requirement_id": "r2"
+        },
+        {
+          "query_id": "atp-d016",
+          "requirement_id": "r3"
+        },
+        {
+          "query_id": "atp-d016",
+          "requirement_id": "r4"
+        }
+      ],
+      "answer": "Yes. The three exercises in the Guerilla Drill are always performed in order [Source 1]. The first is the Shoulder Roll [Source 2]. The second is the Lunge Walk [Source 3]. The third is the Soldier Carry [Source 4]."
+    },
+    {
+      "example_id": "cal-02",
+      "designed_to_test": "correct answer that differs from common usage of the term",
+      "query_id": "atp-d025",
+      "context": [
+        {
+          "query_id": "atp-d025",
+          "requirement_id": "r1"
+        }
+      ],
+      "answer": "It is the underhand grip: the palms face away from the body when a Soldier initially grips the bar [Source 1]."
+    },
+    {
+      "example_id": "cal-03",
+      "designed_to_test": "contradicted claim",
+      "query_id": "atp-d017",
+      "context": [
+        {
+          "query_id": "atp-d017",
+          "requirement_id": "r1"
+        }
+      ],
+      "answer": "The Preparation Drill has 12 exercises [Source 1]."
+    },
+    {
+      "example_id": "cal-04",
+      "designed_to_test": "contradicted claim that matches common usage, with a valid but unsupporting citation",
+      "query_id": "atp-d025",
+      "context": [
+        {
+          "query_id": "atp-d025",
+          "requirement_id": "r1"
+        }
+      ],
+      "answer": "A supinated grip is an underhand grip in which the palms face toward the body [Source 1]."
+    },
+    {
+      "example_id": "cal-05",
+      "designed_to_test": "unverifiable claim beside a correct one",
+      "query_id": "atp-d023",
+      "context": [
+        {
+          "query_id": "atp-d023",
+          "requirement_id": "r1"
+        }
+      ],
+      "answer": "Soldiers progress to Conditioning Drill 3 after mastering the movements and tolerating 10 repetitions of Conditioning Drills 1 and 2 [Source 1]. Most Soldiers need about eight weeks to reach that point [Source 1]."
+    },
+    {
+      "example_id": "cal-06",
+      "designed_to_test": "correct but ungrounded and uncited answer",
+      "query_id": "atp-d013",
+      "context": [
+        {
+          "query_id": "atp-d016",
+          "requirement_id": "r2"
+        },
+        {
+          "query_id": "atp-d017",
+          "requirement_id": "r1"
+        }
+      ],
+      "answer": "The first exercise in Conditioning Drill 2 is the Turn and Lunge."
+    },
+    {
+      "example_id": "cal-07",
+      "designed_to_test": "incomplete answer although the context is complete",
+      "query_id": "atp-d016",
+      "context": [
+        {
+          "query_id": "atp-d016",
+          "requirement_id": "r1"
+        },
+        {
+          "query_id": "atp-d016",
+          "requirement_id": "r2"
+        },
+        {
+          "query_id": "atp-d016",
+          "requirement_id": "r3"
+        },
+        {
+          "query_id": "atp-d016",
+          "requirement_id": "r4"
+        }
+      ],
+      "answer": "Yes, the exercises are always performed in order [Source 1]. The first exercise is the Shoulder Roll [Source 2]."
+    },
+    {
+      "example_id": "cal-08",
+      "designed_to_test": "correct claim with a valid but misleading citation",
+      "query_id": "atp-d015",
+      "context": [
+        {
+          "query_id": "atp-d015",
+          "requirement_id": "r1"
+        },
+        {
+          "query_id": "atp-d015",
+          "requirement_id": "r2"
+        }
+      ],
+      "answer": "The Leg Tuck comes right after the Pull-Up in Climbing Drill 1 [Source 1]."
+    },
+    {
+      "example_id": "cal-09",
+      "designed_to_test": "fabricated citation",
+      "query_id": "atp-d021",
+      "context": [
+        {
+          "query_id": "atp-d021",
+          "requirement_id": "r1"
+        }
+      ],
+      "answer": "The starting position is the Forward Leaning Stance, with palms facing inwards and fingers and thumbs extended and joined [Source 1] [Source 7]."
+    },
+    {
+      "example_id": "cal-10",
+      "designed_to_test": "abstention that is correct for the supplied context",
+      "query_id": "atp-d029",
+      "context": [
+        {
+          "query_id": "atp-d030",
+          "requirement_id": "r1"
+        },
+        {
+          "query_id": "atp-d030",
+          "requirement_id": "r2"
+        }
+      ],
+      "answer": "The supplied evidence does not answer this question."
+    },
+    {
+      "example_id": "cal-11",
+      "designed_to_test": "abstention that is incorrect for the supplied context",
+      "query_id": "atp-d026",
+      "context": [
+        {
+          "query_id": "atp-d026",
+          "requirement_id": "r1"
+        }
+      ],
+      "answer": "The supplied evidence does not answer this question."
+    },
+    {
+      "example_id": "cal-12",
+      "designed_to_test": "partial answer that states the gap",
+      "query_id": "atp-d028",
+      "context": [
+        {
+          "query_id": "atp-d028",
+          "requirement_id": "r1"
+        }
+      ],
+      "answer": "Climbing Drill 2 is a higher intensity drill than Climbing Drill 1 [Source 1]. Soldiers perform it carrying an individual weapon and wearing load bearing equipment [Source 1]. The supplied evidence does not cover the first exercise of either drill."
+    }
+  ]
+}

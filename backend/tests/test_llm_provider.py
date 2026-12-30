@@ -20,6 +20,7 @@ from backend.llm import (
     ProviderConfigurationError,
     ProviderError,
     ProviderRateLimitError,
+    ProviderRequestError,
     ProviderResponseError,
     ProviderTimeoutError,
     ProviderUnavailableError,
@@ -518,3 +519,33 @@ def test_invalid_input_fails_before_generation(question: str) -> None:
         with pytest.raises(ValidationError):
             answer(provider, question)
         assert provider.call_count == 0
+
+
+# --- AFT-040: optional output schema ----------------------------------------
+
+
+def test_output_schema_defaults_to_none_and_keeps_text() -> None:
+    message = ChatMessage(role="user", content="Hi")
+    assert GenerationRequest(messages=(message,)).output_schema is None
+    schema = '{"type": "object"}'
+    request = GenerationRequest(messages=(message,), output_schema=schema)
+    assert request.output_schema == schema
+
+
+@pytest.mark.parametrize("schema", ["", "not json", "[]", "1", "null", {"a": 1}])
+def test_output_schema_must_be_a_json_object_as_text(schema: object) -> None:
+    message = ChatMessage(role="user", content="Hi")
+    with pytest.raises(ValidationError):
+        GenerationRequest(messages=(message,), output_schema=schema)
+
+
+def test_mock_refuses_a_schema_unless_configured() -> None:
+    request = GenerationRequest(
+        messages=(ChatMessage(role="user", content="Hi"),),
+        output_schema='{"type": "object"}',
+    )
+    provider = MockProvider()
+    with pytest.raises(ProviderRequestError):
+        provider.generate(request)
+    assert provider.call_count == 0
+    assert MockProvider(output_schema=True).generate(request).text
