@@ -8,3 +8,26 @@ import { afterEach } from "vitest";
 afterEach(() => {
   cleanup();
 });
+
+// jsdom implements neither modal dialogs nor matchMedia. These stand-ins open,
+// close, return focus as browsers do, and never match. Focus trapping, inert
+// content, Escape and breakpoints must be checked in a real browser.
+const openedFrom = new WeakMap<HTMLDialogElement, Element | null>();
+HTMLDialogElement.prototype.showModal = function () {
+  openedFrom.set(this, document.activeElement);
+  this.open = true;
+};
+HTMLDialogElement.prototype.close = function () {
+  if (!this.open) return;
+  this.open = false;
+  const opener = openedFrom.get(this);
+  if (opener instanceof HTMLElement) opener.focus();
+};
+window.matchMedia = (query) =>
+  Object.assign(new EventTarget(), {
+    matches: false,
+    media: query,
+    onchange: null,
+    addListener: () => undefined,
+    removeListener: () => undefined,
+  });

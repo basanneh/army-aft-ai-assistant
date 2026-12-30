@@ -3,9 +3,10 @@
 The browser client for the Army Fitness AI Assistant: a single-page React
 application written in TypeScript, built with Vite and styled with Tailwind CSS.
 
-**Current status (FE-001):** the project is initialized and shows a landing page.
-It has no routing, chat, authentication or backend connection yet; those come in
-later stories.
+**Current status (FE-002):** the responsive application layout is in place, with
+an Assistant view and an About view. The question input is visible but disabled:
+there is no chat, authentication, persistence or backend connection yet. The
+interface states that the application is unofficial and limited to ATP 7-22.02.
 
 > This is an independent project. It is not an official U.S. Army application and
 > is not affiliated with or endorsed by the U.S. Army or the Department of Defense.
@@ -127,14 +128,52 @@ text, rather than by CSS classes.
   `toBeInTheDocument()` and cleans up after each test.
 - Tests import `describe`, `it`, `expect` and `vi` from `vitest` explicitly;
   there are no global test functions.
-- Tests need no backend or network. The landing-page tests assert that `fetch`
+- Tests need no backend or network. The application tests assert that `fetch`
   is never called.
+- jsdom does not calculate layout, and it has no modal dialogs or `matchMedia`.
+  `setup.ts` adds minimal stand-ins, so these tests do **not** prove responsive
+  layout, focus trapping or Escape. For FE-002 those were checked once in
+  headless Chrome; repeatable browser tests with Playwright are planned for
+  FE-006.
 
 ```bash
 npm run test                          # all tests, once
 npx vitest run src/App.test.tsx       # one file
 npm run test:watch                    # re-run on change
 ```
+
+## Application layout
+
+| Desktop                                                                | Mobile                                                  | Mobile menu                                                                     |
+| ---------------------------------------------------------------------- | ------------------------------------------------------- | ------------------------------------------------------------------------------- |
+| ![Desktop layout with sidebar](../docs/screenshots/fe-002-desktop.png) | ![Mobile layout](../docs/screenshots/fe-002-mobile.png) | ![Mobile layout with the menu open](../docs/screenshots/fe-002-mobile-menu.png) |
+
+- **Shell:** `AppShell` provides the header, navigation, main area and
+  disclaimer. From 1024 px (Tailwind's `lg`) the navigation is a sidebar; below
+  that, `MobileNav` shows it in a drawer.
+- **Drawer:** a native modal `<dialog>`. The browser moves focus into it, makes
+  the page behind it inert, closes it on Escape and returns focus to the menu
+  button.
+- **Views:** [`src/navigation.ts`](src/navigation.ts) lists the destinations and
+  reads the current one from the URL hash (`#/`, `#/about`), so links and the
+  back button work without a router. Add a destination only when its view exists.
+- **Focus:** changing view, by any route, first closes an open drawer and then
+  moves focus to the view's `ScrollRegion`. The skip link goes there too.
+  Closing the drawer without changing view returns focus to the menu button.
+- **Scrolling:** each view renders one `ScrollRegion`, which scrolls inside the
+  fixed frame. It must be the element that gets focus, because scrolling keys do
+  not reach a scroll area inside the focused element. On windows shorter
+  than 30rem (the `tall` variant in `src/index.css`), the whole page scrolls.
+- **Scope:** [`src/publication.ts`](src/publication.ts) holds the publication
+  named in the interface. Update it if the indexed source changes.
+
+Where later stories connect:
+
+| Story            | Connection point                                                                                                                             |
+| ---------------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
+| FE-003 chat      | `ConversationLayout` takes the messages as `children` and the input as `composer`. Replace `EmptyState` with messages and enable `Composer`. |
+| FE-004 API       | The API sends no CORS headers, so the browser needs a development proxy or a backend change. Not decided yet.                                |
+| FE-005 citations | Citations can render below each answer in the message column.                                                                                |
 
 ## Environment configuration
 
@@ -226,11 +265,16 @@ frontend/
 ├── vite.config.ts          # Vite plugins (React, Tailwind) and Vitest settings
 └── src/
     ├── main.tsx            # Mounts <App /> into #root
-    ├── App.tsx             # Landing page
-    ├── App.test.tsx        # Landing-page smoke tests
-    ├── index.css           # Tailwind import and brand colors
+    ├── App.tsx             # Chooses the view and sets the page title
+    ├── navigation.ts       # Destinations and the current view (URL hash)
+    ├── publication.ts      # The publication named in the interface
+    ├── index.css           # Tailwind import, brand colors, focus styles
+    ├── views/              # AssistantView, AboutView
+    ├── components/
+    │   ├── layout/         # AppShell, AppHeader, Sidebar, MobileNav, ...
+    │   └── conversation/   # ConversationLayout, EmptyState, Composer
     └── test/
-        └── setup.ts        # Test setup (DOM matchers, cleanup)
+        └── setup.ts        # Test setup (DOM matchers, cleanup, stand-ins)
 ```
 
 Generated and ignored: `node_modules/`, `dist/`, `coverage/` and `*.tsbuildinfo`.
