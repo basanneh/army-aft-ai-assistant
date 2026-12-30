@@ -30,7 +30,7 @@ from typing import Any
 
 from backend.retrieval.__main__ import summarize
 
-METRICS_VERSION = "1.2.0"
+METRICS_VERSION = "1.3.0"
 """Part of every run's identity: change it whenever a formula, the answer
 segmentation or the validation of judgments changes.
 
@@ -38,7 +38,19 @@ segmentation or the validation of judgments changes.
 needs a correct claim for ``partial`` as well as for ``met``.
 
 1.2.0: a stated gap beside facts no longer forces ``partial``. It may also be a
-remark in an ``answer`` or, if no requirement is credited, an ``abstention``."""
+remark in an ``answer`` or, if no requirement is credited, an ``abstention``.
+
+1.3.0: the cause ``not_coverable`` for unmet requirements whose evidence the
+collection does not hold in full, and database failures no longer finish a
+question. Results of runs without either are unchanged."""
+
+UNMET_CAUSES: Mapping[str, str] = {
+    "generation": "the evidence was supplied",
+    "context_budget_loss": "the evidence was retrieved, then left out",
+    "retrieval_miss": "the collection holds the evidence, retrieval missed it",
+    "not_coverable": "the collection does not hold the evidence in full, so "
+    "retrieval cannot be blamed",
+}
 
 OUTCOMES: Mapping[str, str] = {
     "answered": "generated, judged as an answer",
@@ -51,7 +63,7 @@ OUTCOMES: Mapping[str, str] = {
     "context_budget_exhausted": "evidence was retrieved but none fit; no call",
     "incomplete_output": "generation stopped early",
     "empty_output": "generation finished with no text",
-    "retrieval_failure": "query encoding, database or retrieval error",
+    "retrieval_failure": "the question could not be encoded or searched",
     "provider_failure": "the generator call failed",
     "pipeline_failure": "context, prompt or citation processing error",
     "judge_failure": "an answer exists but has no valid judgment",
@@ -220,6 +232,8 @@ def failure_analysis(record: Mapping[str, Any]) -> dict[str, Any]:
     supplied: its excerpt was fully in the context, or the judge found the
     context sufficient (the same fact can be stated elsewhere). Only otherwise
     is it a context budget loss (retrieved, then excluded) or a retrieval miss.
+    Evidence that the collection cannot cover is ``not_coverable`` instead; the
+    question's other requirements keep their ordinary causes.
     """
     outcome = record["outcome"]
     labels: list[str] = []
@@ -256,18 +270,34 @@ def failure_analysis(record: Mapping[str, Any]) -> dict[str, Any]:
                 labels.append(label)
         judgment = record["judge"]["judgment"]
         sufficient = judgment["context_answerability"] == "sufficient"
+        uncovered, retrieved, retained = _evidence_found(record)
         for r in judgment["requirements"]:
             if r["status"] == "met":
                 continue
             rid = r["requirement_id"]
-            if sufficient or rid in record["retained"]["satisfied"]:
+            if sufficient or rid in retained:
                 unmet[rid] = "generation"
-            elif rid in record["retrieval"]["satisfied"]:
+            elif uncovered is None or rid in uncovered:
+                unmet[rid] = "not_coverable"
+            elif rid in retrieved:
                 unmet[rid] = "context_budget_loss"
             else:
                 unmet[rid] = "retrieval_miss"
         labels += [f"unmet_requirement:{c}" for c in sorted(set(unmet.values()))]
     return {"labels": labels, "unmet_requirements": unmet}
+
+
+def _evidence_found(
+    record: Mapping[str, Any],
+) -> tuple[Sequence[str] | None, Sequence[str], Sequence[str]]:
+    """Requirement ids: not coverable, satisfied when retrieved, satisfied when
+    supplied. The first is ``None`` when the record has no mapping at all."""
+    partial = record.get("not_coverable")
+    if partial is not None:
+        return partial["requirements"], partial["retrieved"], partial["retained"]
+    if record["retrieval"] is None or record["retained"] is None:
+        return None, (), ()
+    return (), record["retrieval"]["satisfied"], record["retained"]["satisfied"]
 
 
 # --- aggregation ---------------------------------------------------------------
@@ -401,7 +431,7 @@ def aggregate_records(
         }
 
     labels: dict[str, list[str]] = {}
-    lost = {"generation": 0, "context_budget_loss": 0, "retrieval_miss": 0}
+    lost = dict.fromkeys(UNMET_CAUSES, 0)
     for r in records:
         for label in r["failure"]["labels"]:
             labels.setdefault(label, []).append(r["item"])
@@ -443,6 +473,11 @@ def aggregate_records(
             ),
         },
         "evidence": evidence,
+        "not_coverable": {
+            r["item"]: list(r["not_coverable"]["requirements"])
+            for r in records
+            if r.get("not_coverable") is not None
+        },
         "completeness_funnel": funnel,
         "failure_labels": labels,
         "unmet_requirements_by_cause": lost,

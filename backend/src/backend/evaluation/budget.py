@@ -4,7 +4,9 @@ Before each call the ledger *reserves* that call's worst-case cost and refuses
 the call if the reservation could pass a limit. Afterwards the reservation is
 replaced by the cost of the reported tokens. When the tokens are unknown (the
 call failed, was interrupted, or reported no usage) the whole reservation
-stays charged, because the provider may have billed it.
+stays charged, because the provider may have billed it. Only a *confirmed
+rejection before inference* (:data:`RELEASED`) costs nothing. Every request that
+was sent counts toward the call limit, rejected or not.
 
 What the limit does and does not guarantee: input tokens are bounded by the
 request's UTF-8 bytes plus an allowance for text the provider adds, and output
@@ -27,6 +29,10 @@ from backend.llm import (
     GenerationRequest,
     GenerationResponse,
     LLMProvider,
+    ProviderAuthenticationError,
+    ProviderConfigurationError,
+    ProviderRateLimitError,
+    ProviderRequestError,
     TokenUsage,
 )
 
@@ -67,6 +73,24 @@ MODEL_PRICES: Mapping[str, ModelPrice] = MappingProxyType(
 )
 FREE = ModelPrice(Decimal(0), Decimal(0))
 """For simulated providers only."""
+
+
+RELEASED = (ProviderAuthenticationError, ProviderConfigurationError)
+"""HTTP 401, 402, 403 and 404: without a valid key, account, permission or model
+no inference can have started, so the reservation is released."""
+REFUSED = (*RELEASED, ProviderRequestError, ProviderRateLimitError)
+"""Every explicit refusal. 400 also reports a reached spend limit and 429 a
+monthly spend cap, but the provider does not document whether such requests are
+billed, so these two keep their reservation. Timeouts, connection and server
+errors are not refusals: the model may have run."""
+
+
+def refusal(error: BaseException | None) -> str | None:
+    """Why the run must stop after ``error``, or ``None`` if it was no refusal.
+    The refused request produced nothing, so a later session may send it again."""
+    if isinstance(error, RELEASED):
+        return "provider_misconfigured"
+    return "provider_refused" if isinstance(error, REFUSED) else None
 
 
 class BudgetExceededError(RuntimeError):
@@ -132,6 +156,8 @@ class Ledger:
         """Cost of calls with known tokens."""
         self.assumed = dict.fromkeys(ROLES, Decimal(0))
         """Reservations kept for calls whose tokens are unknown."""
+        self.rejected = dict.fromkeys(ROLES, 0)
+        """How many of ``calls`` the provider explicitly refused."""
 
     @property
     def committed(self) -> Decimal:
@@ -145,8 +171,16 @@ class Ledger:
         if self.committed + reservation > self.limits.max_usd:
             raise BudgetExceededError("the next call could exceed the cost limit")
 
-    def record(self, role: str, *, cost: Decimal | None, reservation: Decimal) -> None:
+    def record(
+        self,
+        role: str,
+        *,
+        cost: Decimal | None,
+        reservation: Decimal,
+        rejected: bool = False,
+    ) -> None:
         self.calls[role] += 1
+        self.rejected[role] += rejected
         if cost is None:
             self.assumed[role] += reservation
         else:
@@ -156,6 +190,7 @@ class Ledger:
         return {
             "limits": self.limits.as_dict(),
             "calls": dict(self.calls),
+            "rejected_calls": dict(self.rejected),
             "estimated_usd": {
                 role: {
                     "from_reported_tokens": str(self.reported[role]),
@@ -172,7 +207,8 @@ class MeteredProvider:
 
     ``record`` receives a ``call_started`` event *before* the call and a
     ``call_finished`` event after it. A started call with no finish event is
-    therefore known to be uncertain, even if the process was killed.
+    therefore known to be uncertain, even if the process was killed. The status
+    is ``ok``, ``rejected`` (:data:`REFUSED`), ``error`` or ``interrupted``.
     """
 
     def __init__(
@@ -210,26 +246,38 @@ class MeteredProvider:
             )
             self.called = True
             usage: TokenUsage | None = None
-            status = "interrupted"
+            status, basis = "interrupted", "reserved"
+            failure: str | None = None
             try:
                 response = self._inner.generate(request)
                 status, usage = "ok", response.usage
                 return response
-            except Exception:
-                status = "error"
+            except Exception as error:
+                failure = type(error).__name__
+                status = "rejected" if refusal(error) else "error"
+                if isinstance(error, RELEASED):
+                    basis = "released"
                 raise
             finally:
                 self.last_usage = usage
-                cost = None if usage is None else self._price.cost(usage)
-                self._ledger.record(self._role, cost=cost, reservation=reservation)
+                cost = Decimal(0) if basis == "released" else None
+                if usage is not None:
+                    cost, basis = self._price.cost(usage), "reported"
+                self._ledger.record(
+                    self._role,
+                    cost=cost,
+                    reservation=reservation,
+                    rejected=status == "rejected",
+                )
                 self._record(
                     {
                         "type": "call_finished",
                         **call,
                         "status": status,
+                        "error": failure,
                         "usage": usage_dict(usage),
                         "charged_usd": str(reservation if cost is None else cost),
-                        "basis": "reserved" if cost is None else "reported",
+                        "basis": basis,
                     }
                 )
 

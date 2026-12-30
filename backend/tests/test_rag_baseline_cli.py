@@ -10,7 +10,10 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from test_evaluation import CHUNKS, collection, dataset
+from test_rag_runner import COMPLETE, QUERIES
 
+from backend.database import DatabaseConnectionError
 from backend.evaluation import rag_baseline as cli
 from backend.evaluation.budget import MODEL_PRICES
 from backend.evaluation.judge import JUDGE_MODEL, Judge, Judgment
@@ -27,7 +30,15 @@ from backend.evaluation.judge_calibration import (
 from backend.evaluation.metrics import EvaluationInputError
 from backend.evaluation.rag_metrics import METRICS_VERSION
 from backend.evaluation.rag_simulation import SimulatedJudge
-from backend.llm import CLAUDE_MODELS, DEFAULT_CLAUDE_MODEL, ProviderTimeoutError
+from backend.evaluation.run_log import RunLog
+from backend.llm import (
+    CLAUDE_MODELS,
+    DEFAULT_CLAUDE_MODEL,
+    ProviderAuthenticationError,
+    ProviderConfigurationError,
+    ProviderRequestError,
+    ProviderTimeoutError,
+)
 
 pytestmark = pytest.mark.unit
 
@@ -466,3 +477,126 @@ def test_calibration_budget_exhaustion(
     assert data["run"]["stops"] == ["budget_exhausted"]
     assert data["agreement"]["examples_judged"] == 2
     assert data["judge_failures"] == {}
+
+
+@pytest.mark.parametrize(
+    ("error", "reason"),
+    [
+        (ProviderAuthenticationError("RAW", provider="x"), "provider_misconfigured"),
+        (ProviderConfigurationError("RAW", provider="x"), "provider_misconfigured"),
+        (ProviderRequestError("RAW", provider="x"), "provider_refused"),
+    ],
+)
+def test_a_refused_calibration_call_can_be_sent_again(
+    frozen: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    error: Exception,
+    reason: str,
+):
+    class RefusedThird(SimulatedJudge):
+        calls = 0
+
+        def generate(self, request: Any) -> Any:
+            type(self).calls += 1
+            if self.calls == 3:
+                raise error
+            return super().generate(request)
+
+    monkeypatch.setattr(cli, "SimulatedJudge", RefusedThird)
+    monkeypatch.setattr(cli, "_limits", lambda *a, **k: cli.Limits(Decimal(0), 0, 13))
+    out = tmp_path / "out"
+    assert calibrate(frozen, out) == 3
+    (log,) = out.glob("*.jsonl")
+    data = json.loads(next(out.glob("*-report-1.json")).read_text())
+    assert data["run"]["stops"] == [reason] and data["judge_failures"] == {}
+    assert len(data["examples"]) == 2
+    assert calibrate(frozen, out, "--resume", str(log)) == 0
+    data = json.loads(next(out.glob("*-report-2.json")).read_text())
+    assert data["run"]["complete"] and len(data["examples"]) == 12
+    assert data["costs"]["calls"]["judge"] == 13  # RefusedThird.calls agrees
+    assert data["costs"]["rejected_calls"]["judge"] == 1
+    assert RefusedThird.calls == 13
+    assert data["run"]["failed_attempts"][0]["finished_later"]
+    assert "RAW" not in log.read_text()
+
+
+# --- recovery through the run command ---------------------------------------------------------
+
+
+def test_a_database_outage_ends_with_exit_code_3_and_can_be_resumed(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    class Retriever:
+        down = True
+        calls = 0
+
+        def __init__(self, service: Any) -> None:
+            pass
+
+        def search(self, request: Any) -> Any:
+            type(self).calls += 1
+            if self.down and self.calls == 4:  # one warm-up, then q-1 to q-3
+                raise DatabaseConnectionError("the database is unreachable")
+            return COMPLETE
+
+    monkeypatch.setenv("AFT_CHUNK_SET_ID", "47")
+    monkeypatch.setenv("AFT_EMBEDDING_FINGERPRINT", FINGERPRINT)
+    monkeypatch.setattr(cli, "SemanticRetriever", Retriever)
+    monkeypatch.setattr(cli, "development", lambda: (dataset(*QUERIES), "5" * 64))
+    monkeypatch.setattr(cli, "connect", lambda: nullcontext(SimpleNamespace()))
+    monkeypatch.setattr(
+        cli, "resolve_collection", lambda *a, **k: collection(chunk_set_id=47)
+    )
+    monkeypatch.setattr(cli, "load_chunks", lambda *a: list(CHUNKS.values()))
+    space = {"model_id": "m", "revision": "r", "dimensions": 1, "seq_len": 1}
+    service = SimpleNamespace(fingerprint=FINGERPRINT, space=SimpleNamespace(**space))
+
+    def run(*extra: str) -> int:
+        argv = ["run", "--provider", "mock", "--out", str(tmp_path), *extra]
+        args = cli._parser().parse_args(argv)
+        return cli.run_baseline(args, load_embeddings=lambda: service)
+
+    assert run() == 3
+    (log,) = tmp_path.glob("*.jsonl")
+    assert list(RunLog.load(log).items("finished")) == ["q-1", "q-2"]
+    Retriever.down = False
+    assert run("--resume", str(log)) == 0
+    data = json.loads(next(tmp_path.glob("*-report-2.json")).read_text())
+    assert data["run"]["complete"]
+    assert data["costs"]["calls"] == {"generator": 5, "judge": 5}
+    assert data["run"]["stops"] == ["retrieval_unavailable"]
+
+
+def test_a_higher_call_limit_must_be_given_and_is_bounded_by_the_rejections(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    path = tmp_path / "run.jsonl"
+    log = RunLog.create(path, kind="baseline", config={})
+    call = {"item": "q-1", "role": "judge"}
+    log.append({"type": "call_started", **call, "reserved_usd": "0.1"})
+    log.append(
+        {
+            "type": "call_finished",
+            **call,
+            "status": "rejected",
+            "charged_usd": "0",
+            "basis": "released",
+        }
+    )
+    monkeypatch.setattr(cli, "run_baseline", lambda args: args.max_judge_calls)
+    argv = ["run", "--provider", "claude", *RUN, "--resume", str(path)]
+    assert cli.main([*argv, "--max-judge-calls", "31"]) == 31
+    for more in (
+        ["--max-judge-calls", "32"],
+        ["--max-generator-calls", "31"],
+        ["--max-cost-usd", "4.51"],
+    ):
+        with pytest.raises(SystemExit) as caught:
+            cli.main([*argv, *more])
+        assert caught.value.code == 2
+        assert "ceiling" in capsys.readouterr().err
+    assert cli.main([*argv[:-1], str(tmp_path / "none.jsonl")]) == 1

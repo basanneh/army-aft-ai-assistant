@@ -2,12 +2,16 @@
 
 Each question goes through the unchanged :class:`~backend.rag.RagService` and
 :func:`~backend.citations.resolve_citations`, exactly as the API uses them,
-and then through the judge: at most one generator call and one judge call.
+and then through the judge. A call that may have used the model is made once.
 There is no retry, fallback or mock substitution.
 
 Every attempted question ends with one recorded outcome; none disappears. The
 log is written before and after every call, so an interrupted run can continue
 without repeating a call that may have been billed.
+
+A failure that is no result of the question itself (the database is down, or the
+provider explicitly refused the request) stops the run and leaves the question
+open: a later session tries it again, and keeps an answer it already has.
 
 The generator never sees references: it is called by ``RagService``, which
 receives the question and settings only. The holdout is refused before
@@ -26,7 +30,12 @@ from backend.citations import CitationError, CitedRagResult, resolve_citations
 from backend.context import ContextAssemblyError
 from backend.database import DatabaseConfigError, DatabaseConnectionError
 from backend.embeddings import EmbeddingInputError
-from backend.evaluation.budget import BudgetExceededError, MeteredProvider, usage_dict
+from backend.evaluation.budget import (
+    BudgetExceededError,
+    MeteredProvider,
+    refusal,
+    usage_dict,
+)
 from backend.evaluation.golden import GoldenDataset, GoldenQuery
 from backend.evaluation.judge import (
     Judge,
@@ -52,29 +61,27 @@ from backend.evaluation.rag_metrics import (
     strict_success,
 )
 from backend.evaluation.run_log import RunLog
-from backend.llm import (
-    ProviderAuthenticationError,
-    ProviderConfigurationError,
-    ProviderError,
-)
+from backend.llm import ProviderError
 from backend.prompts import PromptError
 from backend.rag import RagOptions, RagResult, RagService
 from backend.rag.service import Retriever
-from backend.retrieval import RetrievalError, RetrievalRequest, RetrievalResponse
+from backend.retrieval import (
+    InvalidRetrievalRequestError,
+    RetrievalError,
+    RetrievalRequest,
+    RetrievalResponse,
+)
 
 logger = logging.getLogger(__name__)
 
 MAX_CONSECUTIVE_PROVIDER_FAILURES = 3
 
-RETRIEVAL_FAILURES = (
-    RetrievalError,
-    EmbeddingInputError,
-    DatabaseConfigError,
-    DatabaseConnectionError,
-)
+QUESTION_FAILURES = (EmbeddingInputError, InvalidRetrievalRequestError)
+"""The question itself cannot be searched: a final result."""
+RETRIEVAL_UNAVAILABLE = (RetrievalError, DatabaseConfigError, DatabaseConnectionError)
+"""Database or collection errors. Every question uses the same ones, so they say
+nothing about this question. Checked after :data:`QUESTION_FAILURES`."""
 PIPELINE_FAILURES = (ContextAssemblyError, PromptError, CitationError)
-SYSTEMIC = (ProviderAuthenticationError, ProviderConfigurationError)
-"""Errors every later call would repeat, so the run stops."""
 
 
 class RecordingRetriever:
@@ -162,8 +169,9 @@ class BaselineRunner:
 
     def run(self, *, max_questions: int | None = None) -> RunOutcome:
         """Continue until done, ``max_questions`` are finished in total (over
-        all sessions), or a limit or systemic error stops the run. Calls that
-        an earlier session left uncertain are closed first, never repeated."""
+        all sessions), or a limit, an unavailable database or a provider
+        refusal stops the run. Calls that an earlier session left uncertain are
+        closed first, never repeated."""
         for query in self._dataset.queries:
             self._close_interrupted(query)
         finished = set(self._log.items("finished"))
@@ -174,7 +182,8 @@ class BaselineRunner:
                 return self._stop("question_limit")
             try:
                 stop = self._question(query)
-            except BudgetExceededError:
+            except BudgetExceededError as error:
+                logger.warning("%s", error)  # says which limit
                 return self._stop("budget_exhausted")
             except KeyboardInterrupt:
                 self._close_interrupted(query)
@@ -191,15 +200,16 @@ class BaselineRunner:
 
     def _close_interrupted(self, query: GoldenQuery) -> None:
         """Give an outcome to a question whose call started but has no recorded
-        result. The call may have been billed."""
+        result. The call may have been billed. A rejected call is not one of
+        them: its question stays open."""
         qid = query.query_id
         if qid in self._log.items("finished"):
             return
         base = self._log.items("generated").get(qid)
         if base is not None:
-            if qid in self._log.started("judge"):
+            if qid in self._log.uncertain("judge"):
                 self._finish(query, base, judge=_judge_failure("interrupted"))
-        elif qid in self._log.started("generator"):
+        elif qid in self._log.uncertain("generator"):
             record = self._base(query)
             record["called"]["generator"] = True
             self._finish(query, record, outcome="interrupted")
@@ -216,7 +226,8 @@ class BaselineRunner:
         return self._judge_answer(query, base)
 
     def _generate(self, query: GoldenQuery) -> tuple[dict[str, Any] | None, str | None]:
-        """The generated record, or None when the question already finished."""
+        """The generated record, or None when the question finished without one
+        or the run must stop."""
         self._generator.begin(query.query_id)
         self._retriever.last = None
         cited: CitedRagResult | None = None
@@ -224,9 +235,16 @@ class BaselineRunner:
         try:
             result = self._service.answer(self._requests[query.query_id], self._options)
             cited = resolve_citations(result)
-        except RETRIEVAL_FAILURES as error:
+        except QUESTION_FAILURES as error:
             failure = ("retrieval_failure", error)
+        except RETRIEVAL_UNAVAILABLE as error:
+            # Retrieval comes before the generator, so no call was made.
+            return None, self._leave_open(
+                query, "retrieval", error, "retrieval_unavailable"
+            )
         except ProviderError as error:
+            if (reason := refusal(error)) is not None:
+                return None, self._leave_open(query, "generation", error, reason)
             failure = ("provider_failure", error)
         except PIPELINE_FAILURES as error:
             failure = ("pipeline_failure", error)
@@ -237,9 +255,9 @@ class BaselineRunner:
             self._add_retrieval(query, record, self._retriever.last)
             record["error"] = type(error).__name__
             self._finish(query, record, outcome=outcome)
-            return None, self._provider_stop(
-                error if outcome == "provider_failure" else None
-            )
+            if outcome == "provider_failure":
+                return None, self._provider_stop(error)
+            return None, None
 
         record = self._completed(query, cited)
         outcome = {
@@ -265,15 +283,24 @@ class BaselineRunner:
         )
         self._judge_provider.begin(query.query_id)
         judged, error = judge_case(self._judge, self._judge_provider, case)
+        if (reason := refusal(error)) is not None:
+            # The answer is already logged; only its judgment is still missing.
+            return self._leave_open(query, "judging", error, reason)
         self._finish(query, base, judge=judged)
         return self._provider_stop(error)
+
+    def _leave_open(
+        self, query: GoldenQuery, stage: str, error: Exception, reason: str
+    ) -> str:
+        self._log.attempt_failed(
+            query.query_id, stage=stage, error=type(error).__name__, reason=reason
+        )
+        return reason
 
     def _provider_stop(self, error: Exception | None) -> str | None:
         if error is None:
             self._failures = 0
             return None
-        if isinstance(error, SYSTEMIC):
-            return "provider_misconfigured"
         self._failures += 1
         if self._failures >= MAX_CONSECUTIVE_PROVIDER_FAILURES:
             return "repeated_provider_failures"
@@ -283,6 +310,7 @@ class BaselineRunner:
 
     def _base(self, query: GoldenQuery) -> dict[str, Any]:
         """A record with everything unknown."""
+        uncovered = self._evidence.unresolved.get(query.query_id)
         return {
             "item": query.query_id,
             "category": query.category,
@@ -298,6 +326,9 @@ class BaselineRunner:
             "reported_models": {"generator": None, "judge": None},
             "retrieval": None,
             "retained": None,
+            "not_coverable": None
+            if uncovered is None
+            else {"requirements": list(uncovered), "retrieved": [], "retained": []},
             "chunks": None,
             "citations": None,
             "latency_ms": {},
@@ -331,16 +362,32 @@ class BaselineRunner:
         record: dict[str, Any],
         response: RetrievalResponse | None,
     ) -> None:
-        # As in AFT-015: evidence the collection cannot cover is not scored.
-        if response is not None and query.query_id not in self._evidence.unresolved:
-            record["retrieval"] = self._measure(query, response.results)
+        if response is not None:
+            self._add_evidence(query, record, "retrieval", response.results)
+
+    def _add_evidence(
+        self,
+        query: GoldenQuery,
+        record: dict[str, Any],
+        stage: str,
+        chunks: Sequence[Any],
+    ) -> None:
+        """As in AFT-015, a question whose evidence the collection cannot cover
+        is not scored. What was found for its other requirements is still kept,
+        so that an unmet one is charged to the right cause."""
+        measured = self._measure(query, chunks)
+        if record["not_coverable"] is None:
+            record[stage] = measured
+        else:
+            key = "retrieved" if stage == "retrieval" else "retained"
+            record["not_coverable"][key] = measured["satisfied"]
 
     def _completed(self, query: GoldenQuery, cited: CitedRagResult) -> dict[str, Any]:
         rag: RagResult = cited.rag
         record = self._base(query)
         self._add_retrieval(query, record, rag.retrieval)
-        if record["retrieval"] is not None:
-            record["retained"] = self._measure(query, rag.sources)
+        if rag.retrieval is not None:
+            self._add_evidence(query, record, "retained", rag.sources)
         t = rag.timings
         record.update(
             rag_status=rag.status,

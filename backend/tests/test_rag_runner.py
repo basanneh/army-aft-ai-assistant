@@ -16,9 +16,13 @@ import pytest
 from test_evaluation import CHUNKS, EDITION, Q1, collection, dataset, query
 from test_rag_service import FP, FakeRetriever, chunk, response
 
+from backend.database import DatabaseConnectionError
+from backend.embeddings import EmbeddingInputError
 from backend.evaluation.budget import FREE, Limits, MeteredProvider, ModelPrice
+from backend.evaluation.judge import judge_identity
 from backend.evaluation.mapping import map_evidence
 from backend.evaluation.metrics import EvaluationInputError
+from backend.evaluation.rag_replay import replay
 from backend.evaluation.rag_report import (
     build_baseline_report,
     render_baseline,
@@ -32,11 +36,18 @@ from backend.llm import (
     GenerationRequest,
     MockProvider,
     ProviderAuthenticationError,
+    ProviderConfigurationError,
+    ProviderRateLimitError,
+    ProviderRequestError,
     ProviderTimeoutError,
     TokenUsage,
 )
 from backend.rag import RagOptions
-from backend.retrieval import RetrievalDatabaseError, RetrievalRequest
+from backend.retrieval import (
+    CollectionNotFoundError,
+    RetrievalDatabaseError,
+    RetrievalRequest,
+)
 
 pytestmark = pytest.mark.unit
 
@@ -106,6 +117,8 @@ class Harness:
         price: ModelPrice = FREE,
         max_context_chars: int = 8_000,
         log: RunLog | None = None,
+        retriever: Any = None,
+        chunks: tuple[str, ...] = tuple(CHUNKS),
     ) -> None:
         self.data = dataset(*queries)
         self.generator = Sequence(generator or MockProvider(text=ANSWER))
@@ -115,10 +128,15 @@ class Harness:
         if isinstance(judge, Sequence):
             self.judge = judge
         ids = [q.query_id for q in self.data.queries]
-        config = {"simulated": True, "dataset": {"query_ids": ids}}
+        config = {
+            "simulated": True,
+            "metrics_version": "test",
+            "dataset": {"query_ids": ids, "sha256": "5" * 64},
+            "judge": judge_identity(),
+        }
         self.log = log or RunLog.create(path, kind="baseline", config=config)
         self.ledger = self.log.ledger(limits or Limits(Decimal(5), 30, 30))
-        self.retriever = FakeRetriever(retrieved)
+        self.retriever = retriever or FakeRetriever(retrieved)
 
         def meter(inner: Any, role: str) -> MeteredProvider:
             return MeteredProvider(
@@ -131,7 +149,7 @@ class Harness:
 
         self.runner = BaselineRunner(
             dataset=self.data,
-            evidence=map_evidence(self.data, collection(), list(CHUNKS.values())),
+            evidence=map_evidence(self.data, collection(), [CHUNKS[c] for c in chunks]),
             retriever=self.retriever,
             generator=meter(self.generator, "generator"),
             judge=meter(self.judge, "judge"),
@@ -234,7 +252,7 @@ def test_context_budget_loss_is_measured_between_the_stages(path: Path):
             1,
         ),
         ({"generator": MockProvider(text="")}, "empty_output", 1),
-        ({"retrieved": RetrievalDatabaseError("RAW-SENTINEL")}, "retrieval_failure", 0),
+        ({"retrieved": EmbeddingInputError("RAW-SENTINEL")}, "retrieval_failure", 0),
         (
             {"generator": MockProvider(error=err(ProviderTimeoutError))},
             "provider_failure",
@@ -381,10 +399,209 @@ def test_a_killed_process_leaves_uncertain_calls_that_are_not_repeated(
     assert again.ledger.calls[role] == 1
 
 
-def test_a_systemic_provider_error_stops_the_run(path: Path):
-    h = Harness(path, generator=MockProvider(error=err(ProviderAuthenticationError)))
-    assert h.runner.run() == RunOutcome("provider_misconfigured")
-    assert h.generator.calls == 1
+# --- recoverable failures -------------------------------------------------------------------
+
+
+class Outage:
+    """Searches normally, except for the given call numbers."""
+
+    def __init__(self, error: Exception, *fail: int) -> None:
+        self.error, self.fail, self.calls = error, fail, 0
+
+    def search(self, request: RetrievalRequest) -> Any:
+        self.calls += 1
+        if self.calls in self.fail:
+            raise self.error
+        return COMPLETE
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        DatabaseConnectionError("RAW-SENTINEL"),
+        RetrievalDatabaseError("RAW-SENTINEL"),
+        CollectionNotFoundError("RAW-SENTINEL"),
+    ],
+)
+def test_a_database_outage_midway_can_be_resumed(path: Path, error: Exception):
+    h = Harness(path, retriever=Outage(error, 3))
+    assert h.runner.run() == RunOutcome("retrieval_unavailable")
+    assert list(h.records()) == ["q-1", "q-2"]  # q-3 to q-5 stay open
+    assert (h.generator.calls, h.judge.calls) == (2, 2)
+    report = h.report()
+    (attempt,) = report["run"]["failed_attempts"]
+    assert (attempt["item"], attempt["stage"]) == ("q-3", "retrieval")
+    assert attempt["error"] == type(error).__name__ and not attempt["finished_later"]
+    assert report["run"]["stops"] == ["retrieval_unavailable"]
+    assert report["run"]["not_attempted"] == ["q-3", "q-4", "q-5"]
+    assert "## Recoverable failures" in render_baseline(report)
+    first = {k: json.dumps(v) for k, v in h.records().items()}
+
+    # The database is still down, then it is back.
+    down = Harness(path, log=RunLog.load(path), retriever=Outage(error, 1))
+    assert down.runner.run() == RunOutcome("retrieval_unavailable")
+    assert (down.generator.calls, down.judge.calls) == (0, 0)
+    again = Harness(path, log=RunLog.load(path))
+    assert again.runner.run() == RunOutcome(None)
+    assert (again.generator.calls, again.judge.calls) == (3, 3)
+    assert again.ledger.calls == {"generator": 5, "judge": 5}
+    final = again.report()
+    assert final["run"]["complete"]
+    assert [a["finished_later"] for a in final["run"]["failed_attempts"]] == [True] * 2
+    assert final["aggregate"]["system"]["strict_success"]["successes"] == 5
+    records = again.records()
+    assert {k: json.dumps(records[k]) for k in first} == first
+    assert "RAW-SENTINEL" not in path.read_text() + render_baseline(final)
+
+
+@pytest.mark.parametrize(
+    ("kind", "reason", "released"),
+    [
+        (ProviderAuthenticationError, "provider_misconfigured", True),  # 401, 403
+        (ProviderConfigurationError, "provider_misconfigured", True),  # 402, 404
+        (ProviderRequestError, "provider_refused", False),  # 400: spend limit
+        (ProviderRateLimitError, "provider_refused", False),  # 429: spend cap
+    ],
+)
+@pytest.mark.parametrize("role", ["generator", "judge"])
+def test_a_refused_request_can_be_sent_again(
+    path: Path, role: str, kind: type[Exception], reason: str, released: bool
+):
+    usage = TokenUsage(input_tokens=1000, output_tokens=100)
+    good = {
+        "generator": MockProvider(text=ANSWER, usage=usage),
+        "judge": SimulatedJudge(),
+    }
+    refused = MockProvider(error=err(kind), output_schema=True)
+    steps = {**good, role: Sequence(good[role], refused)}
+    h = Harness(path, **steps, price=PRICE)
+    assert h.runner.run() == RunOutcome(reason)
+    assert list(h.records()) == ["q-1"]
+    assert h.ledger.rejected[role] == 1
+    assert (h.ledger.assumed[role] == 0) is released
+    report = h.report()
+    waiting = ["q-2"] if role == "judge" else []
+    assert report["run"]["awaiting_judgment"] == waiting
+    assert report["costs"]["rejected_calls"][role] == 1
+    stage = "judging" if role == "judge" else "generation"
+    assert report["run"]["failed_attempts"][0]["stage"] == stage
+    answer = h.log.items("generated").get("q-2")
+
+    again = Harness(path, **good, price=PRICE, log=RunLog.load(path))
+    assert again.ledger.committed == h.ledger.committed
+    assert again.runner.run() == RunOutcome(None)
+    # A finished answer is judged, never generated again.
+    assert again.generator.calls == (3 if role == "judge" else 4)
+    assert again.judge.calls == 4
+    if role == "judge":
+        assert again.log.items("generated")["q-2"] == answer
+    final = again.report()
+    assert final["run"]["complete"]
+    assert final["aggregate"]["system"]["strict_success"]["successes"] == 5
+    assert again.ledger.calls[role] == 6  # every request that was sent
+    assert "RAW-SENTINEL" not in path.read_text()
+
+
+def test_a_rejected_call_still_uses_up_the_call_limit(path: Path):
+    refused = MockProvider(error=err(ProviderAuthenticationError))
+    five = Limits(Decimal(5), 5, 5)
+    assert Harness(path, generator=refused, limits=five).runner.run().stopped
+    again = Harness(path, log=RunLog.load(path), limits=five)
+    assert again.runner.run() == RunOutcome("budget_exhausted")
+    assert again.generator.calls == 4 and "q-5" not in again.records()
+    more = Harness(path, log=RunLog.load(path), limits=Limits(Decimal(5), 6, 5))
+    assert more.runner.run() == RunOutcome(None)
+    assert more.generator.calls == 1
+
+
+@pytest.mark.parametrize("role", ["generator", "judge"])
+def test_a_process_killed_after_a_rejection_leaves_the_question_open(
+    path: Path, role: str
+):
+    refused = MockProvider(error=err(ProviderAuthenticationError), output_schema=True)
+    Harness(path, queries=QUERIES[:1], **{role: refused}).runner.run()
+    lines = path.read_text().splitlines(keepends=True)
+    types = [json.loads(x)["type"] for x in lines]
+    assert types[-3:] == ["call_finished", "attempt_failed", "stopped"]
+    path.write_text("".join(lines[:-2]))
+    again = Harness(path, queries=QUERIES[:1], log=RunLog.load(path))
+    assert again.runner.run() == RunOutcome(None)
+    assert again.records()["q-1"]["outcome"] == "answered"
+    assert again.generator.calls == (0 if role == "judge" else 1)
+
+
+@pytest.mark.parametrize("role", ["generator", "judge"])
+def test_an_uncertain_call_after_a_rejection_is_not_repeated(path: Path, role: str):
+    refused = MockProvider(error=err(ProviderAuthenticationError), output_schema=True)
+    one = {"queries": QUERIES[:1]}
+    Harness(path, **one, **{role: refused}).runner.run()
+    cut = Harness(
+        path, **one, log=RunLog.load(path), **{role: Sequence(KeyboardInterrupt())}
+    )
+    assert cut.runner.run() == RunOutcome("interrupted")
+    again = Harness(path, **one, log=RunLog.load(path))
+    assert again.runner.run() == RunOutcome(None)
+    assert (again.generator.calls, again.judge.calls) == (0, 0)
+    expected = "judge_failure" if role == "judge" else "interrupted"
+    assert again.records()["q-1"]["outcome"] == expected
+    assert (again.ledger.calls[role], again.ledger.rejected[role]) == (2, 1)
+
+
+# --- evidence the collection does not hold -----------------------------------------------------
+
+
+class IncompleteJudge(SimulatedJudge):
+    """Finds the context insufficient and every requirement missing."""
+
+    def generate(self, request: GenerationRequest) -> Any:
+        response = super().generate(request)
+        data = json.loads(response.text)
+        data.update(answer_type="partial", context_answerability="partial")
+        for r in data["requirements"]:
+            r.update(status="missing", segment_ids=[])
+        return response.model_copy(update={"text": json.dumps(data)})
+
+
+def test_a_judgment_survives_evidence_the_collection_does_not_hold(path: Path):
+    # Without cD and cE nothing in the collection covers r2.
+    h = Harness(path, queries=QUERIES[:1], judge=IncompleteJudge(), chunks=("cA", "cB"))
+    assert h.runner.run() == RunOutcome(None)
+    r = h.records()["q-1"]
+    assert r["outcome"] == "partial_answer" and r["judge"]["judgment"] is not None
+    assert r["retrieval"] is None and r["retained"] is None
+    assert r["not_coverable"]["requirements"] == ["r2"]
+    assert r["failure"]["unmet_requirements"]["r1"] == "generation"
+    report = h.report()
+    agg = report["aggregate"]
+    assert agg["counts"]["judged"] == 1
+    assert agg["not_coverable"] == {"q-1": ["r2"]}
+    assert agg["evidence"]["retrieval"]["evidence_complete"]["denominator"] == 0
+    assert "q-1 (r2)" in render_baseline(report)
+    h.log.append({"type": "session", "limits": h.ledger.limits.as_dict()})
+    again = replay(path, h.data, "5" * 64)
+    assert again["comparison"]["changed_questions"] == []
+
+
+def test_missing_evidence_is_charged_to_the_collection_not_to_retrieval(path: Path):
+    h = Harness(
+        path,
+        queries=QUERIES[:1],
+        judge=IncompleteJudge(),
+        chunks=("cA", "cB"),
+        retrieved=response(
+            source(1, 1, 26, 38), edition_id=EDITION, document_id="drill-doc"
+        ),
+    )
+    h.runner.run()
+    failure = h.records()["q-1"]["failure"]
+    assert failure["unmet_requirements"] == {
+        "r1": "retrieval_miss",
+        "r2": "not_coverable",
+    }
+    assert "unmet_requirement:not_coverable" in failure["labels"]
+
+
+# --- repeated uncertain failures ---------------------------------------------------------------
 
 
 def test_three_consecutive_provider_failures_stop_the_run(path: Path):
@@ -399,7 +616,7 @@ def test_three_consecutive_provider_failures_stop_the_run(path: Path):
 def test_a_completely_failed_run_still_has_a_readable_report(
     path: Path, tmp_path: Path
 ):
-    h = Harness(path, retrieved=RetrievalDatabaseError("RAW-SENTINEL"))
+    h = Harness(path, retrieved=EmbeddingInputError("RAW-SENTINEL"))
     assert h.runner.run() == RunOutcome(None)
     report = h.report()
     agg = report["aggregate"]

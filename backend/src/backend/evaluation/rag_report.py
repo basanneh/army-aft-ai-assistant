@@ -19,7 +19,7 @@ from backend.evaluation.budget import (
     Ledger,
 )
 from backend.evaluation.judge_calibration import ANNOTATION_SOURCES
-from backend.evaluation.rag_metrics import OUTCOMES, aggregate_records
+from backend.evaluation.rag_metrics import OUTCOMES, UNMET_CAUSES, aggregate_records
 from backend.evaluation.run_log import RunLog, now
 from backend.ingestion.pdf_extractor import write_json_atomic
 
@@ -77,6 +77,7 @@ def build_baseline_report(log: RunLog, ledger: Ledger) -> dict[str, Any]:
             "complete": len(records) == len(order),
             "simulated": config["simulated"],
             "stops": stops,
+            "failed_attempts": log.failed_attempts(),
             "awaiting_judgment": waiting,
             "not_attempted": [
                 i for i in order if i not in finished and i not in waiting
@@ -141,11 +142,37 @@ def _table(header: list[str], rows: list[list[Any]]) -> list[str]:
     ]
 
 
+def _attempt_lines(run: Mapping[str, Any]) -> list[str]:
+    """Recoverable failures: they stopped a session but finished no item."""
+    if not run["failed_attempts"]:
+        return []
+    return [
+        "## Recoverable failures",
+        "",
+        "Each one stopped a session and left its item open for the next.",
+        "",
+        *_table(
+            ["Item", "Stage", "Error", "Stop reason", "Finished later"],
+            [
+                [
+                    a["item"],
+                    a["stage"],
+                    a["error"],
+                    a["reason"],
+                    "yes" if a["finished_later"] else "no",
+                ]
+                for a in run["failed_attempts"]
+            ],
+        ),
+    ]
+
+
 def _cost_lines(costs: Mapping[str, Any]) -> list[str]:
     rows = [
         [
             role,
             costs["calls"][role],
+            costs["rejected_calls"][role],
             costs["limits"][f"max_{role}_calls"],
             e["from_reported_tokens"],
             e["reserved_for_unknown_usage"],
@@ -159,6 +186,7 @@ def _cost_lines(costs: Mapping[str, Any]) -> list[str]:
             [
                 "Role",
                 "Calls",
+                "Of these, rejected",
                 "Limit",
                 "From reported tokens",
                 "Reserved, usage unknown",
@@ -201,6 +229,7 @@ def render_baseline(report: Mapping[str, Any]) -> str:
             for key, value in config.items()
         ),
         "",
+        *_attempt_lines(run),
         "## Counts",
         "",
         *_table(["Count", "Questions"], [[k, v] for k, v in counts.items()]),
@@ -277,7 +306,17 @@ def render_baseline(report: Mapping[str, Any]) -> str:
         ),
         "Unmet requirements by cause: "
         + ", ".join(f"{k} {v}" for k, v in agg["unmet_requirements_by_cause"].items())
-        + ". Loss is charged to retrieval only when the evidence was not supplied.",
+        + ".",
+        "",
+        *(f"- `{cause}`: {meaning}" for cause, meaning in UNMET_CAUSES.items()),
+        "",
+        "Not in the evidence table, because the collection does not hold all of "
+        "their evidence: "
+        + (
+            "; ".join(f"{i} ({', '.join(r)})" for i, r in agg["not_coverable"].items())
+            or "none"
+        )
+        + ".",
         "",
         "## Failure labels",
         "",
@@ -380,6 +419,7 @@ def build_calibration_report(
             "complete": len(finished) == len(order),
             "simulated": log.config["simulated"],
             "stops": [e["reason"] for e in log.events if e["type"] == "stopped"],
+            "failed_attempts": log.failed_attempts(),
             "not_attempted": [i for i in order if i not in finished],
         },
         "configuration": log.config,
@@ -415,8 +455,9 @@ def render_calibration(report: Mapping[str, Any]) -> str:
         "",
         f"{result['examples_judged']} of {result['examples']} examples have a valid "
         f"judgment. Judge failures: {report['judge_failures'] or 'none'}. "
-        f"Not attempted: {', '.join(run['not_attempted']) or 'none'}.",
+        f"Not finished: {', '.join(run['not_attempted']) or 'none'}.",
         "",
+        *_attempt_lines(run),
         *_table(
             ["Category", "Agreement", "Agreed", "Compared", "Judge more favourable"],
             [

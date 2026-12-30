@@ -23,6 +23,13 @@ whole run, including sessions continued with ``--resume``.
 is no option for another split. ``--max-questions 3`` is the pilot; resuming
 its log afterwards continues with the remaining questions.
 
+A database failure or an explicit provider refusal (credentials, billing, spend
+or rate limit) stops the run and leaves the question open. Resume it once the
+cause is fixed. A refused request still counts as a call, so finishing may need a
+higher call limit, which you must give yourself. When a run is resumed, the
+ceiling for calls is higher by the number of refused calls in its log. The cost
+ceiling never changes.
+
 Exit codes: 0 finished; 1 configuration, data, database or model error; 2 bad
 arguments; 3 stopped early with a partial report.
 """
@@ -61,6 +68,7 @@ from backend.evaluation.budget import (
     Ledger,
     Limits,
     MeteredProvider,
+    refusal,
 )
 from backend.evaluation.golden import GoldenDataset, GoldenDatasetError
 from backend.evaluation.judge import (
@@ -100,7 +108,6 @@ from backend.evaluation.rag_report import (
 )
 from backend.evaluation.rag_runner import (
     MAX_CONSECUTIVE_PROVIDER_FAILURES,
-    SYSTEMIC,
     BaselineRunner,
     judge_case,
     require_development,
@@ -233,10 +240,15 @@ def _check_paid_arguments(
             f"--provider claude makes paid calls and needs {', '.join(missing)}"
         )
     judge_calls = CEILING.max_judge_calls if generator else MAX_CALIBRATION_CALLS
+    generator_calls = CEILING.max_generator_calls
+    if args.resume is not None:
+        refused = RunLog.load(args.resume).ledger(CEILING).rejected
+        judge_calls += refused["judge"]
+        generator_calls += refused["generator"]
     if (
         given["max_cost_usd"] > CEILING.max_usd
         or given["max_judge_calls"] > judge_calls
-        or given.get("max_generator_calls", 0) > CEILING.max_generator_calls
+        or given.get("max_generator_calls", 0) > generator_calls
     ):
         parser.error("a limit is above the approved AFT-040 planning ceiling")
 
@@ -468,7 +480,7 @@ def _calibrate(
         log.append({"type": "finished", "item": example_id, "record": record})
 
     for example_id in cases:
-        if example_id in log.started("judge") - set(log.items("finished")):
+        if example_id in log.uncertain("judge") - set(log.items("finished")):
             interrupted(example_id)  # may have been billed; never repeated
     stop = None
     for example_id, case in cases.items():
@@ -477,13 +489,19 @@ def _calibrate(
         provider.begin(example_id)
         try:
             record, error = judge_case(judge, provider, case)
-        except BudgetExceededError:
+        except BudgetExceededError as error:
+            logger.warning("%s", error)  # says which limit
             stop = "budget_exhausted"
             break
         except KeyboardInterrupt:
-            if provider.called:
+            if example_id in log.uncertain("judge"):
                 interrupted(example_id)
             stop = "interrupted"
+            break
+        if (stop := refusal(error)) is not None:
+            log.attempt_failed(
+                example_id, stage="judging", error=type(error).__name__, reason=stop
+            )
             break
         reply = record.pop("reply")
         log.append(
@@ -495,9 +513,6 @@ def _calibrate(
             }
         )
         failures = failures + 1 if error is not None else 0
-        if isinstance(error, SYSTEMIC):
-            stop = "provider_misconfigured"
-            break
         if failures >= MAX_CONSECUTIVE_PROVIDER_FAILURES:
             stop = "repeated_provider_failures"
             break
@@ -631,9 +646,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         "run": run_baseline,
         "replay": run_replay,
     }[args.command]
-    if args.command in ("run", "calibrate"):
-        _check_paid_arguments(parser, args, generator=args.command == "run")
     try:
+        if args.command in ("run", "calibrate"):
+            _check_paid_arguments(parser, args, generator=args.command == "run")
         return command(args)
     except _EXPECTED as error:
         logger.error("%s: %s", type(error).__name__, _describe(error))

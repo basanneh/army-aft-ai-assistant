@@ -17,14 +17,22 @@ from backend.evaluation.budget import (
     MeteredProvider,
     ModelPrice,
     input_token_bound,
+    refusal,
     worst_case,
 )
-from backend.evaluation.run_log import RunLog, RunLogError
+from backend.evaluation.run_log import LOG_FORMAT, RunLog, RunLogError, config_sha256
 from backend.llm import (
     ChatMessage,
     GenerationRequest,
     MockProvider,
+    ProviderAuthenticationError,
+    ProviderConfigurationError,
+    ProviderError,
+    ProviderRateLimitError,
+    ProviderRequestError,
+    ProviderResponseError,
     ProviderTimeoutError,
+    ProviderUnavailableError,
     TokenUsage,
 )
 
@@ -106,6 +114,48 @@ def test_an_interrupted_call_is_logged_and_charged():
         metered(Interrupted(), ledger, events).generate(REQUEST)
     assert events[1]["status"] == "interrupted"
     assert ledger.committed == WORST
+
+
+@pytest.mark.parametrize(
+    ("kind", "reason", "status", "basis"),
+    [
+        (ProviderAuthenticationError, "provider_misconfigured", "rejected", "released"),
+        (ProviderConfigurationError, "provider_misconfigured", "rejected", "released"),
+        (ProviderRequestError, "provider_refused", "rejected", "reserved"),
+        (ProviderRateLimitError, "provider_refused", "rejected", "reserved"),
+        (ProviderTimeoutError, None, "error", "reserved"),
+        (ProviderUnavailableError, None, "error", "reserved"),
+        (ProviderResponseError, None, "error", "reserved"),
+        (ProviderError, None, "error", "reserved"),
+    ],
+)
+def test_only_a_confirmed_rejection_before_inference_is_free(
+    tmp_path: Path, kind: type[Exception], reason: str | None, status: str, basis: str
+):
+    log = RunLog.create(tmp_path / "run.jsonl", kind="baseline", config=CONFIG)
+    ledger = Ledger(limits())
+    error = kind("RAW-SENTINEL", provider="mock")
+    provider = MeteredProvider(
+        MockProvider(error=error, output_schema=True),
+        role="judge",
+        price=PRICE,
+        ledger=ledger,
+        record=log.append,
+    )
+    provider.begin("q-1")
+    with pytest.raises(kind):
+        provider.generate(REQUEST)
+    assert refusal(error) == reason
+    event = log.events[-1]
+    assert (event["status"], event["basis"]) == (status, basis)
+    assert event["error"] == kind.__name__
+    assert "RAW-SENTINEL" not in log.path.read_text()
+    # Every sent request counts as a call, in this session and in the next.
+    for book in (ledger, RunLog.load(log.path).ledger(limits())):
+        assert book.calls["judge"] == 1
+        assert book.rejected["judge"] == (status == "rejected")
+        assert book.committed == (0 if basis == "released" else WORST)
+    assert log.uncertain("judge") == (set() if status == "rejected" else {"q-1"})
 
 
 @pytest.mark.parametrize("limit", [limits(judge=0), limits(WORST - Decimal("1e-9"))])
@@ -190,7 +240,7 @@ def test_a_cut_off_last_line_is_dropped_and_the_log_stays_usable(tmp_path: Path)
     with path.open("a") as file:
         file.write('{"type": "call_fin')
     log = RunLog.load(path)
-    assert log.started("judge") == {"q-1"}
+    assert log.uncertain("judge") == {"q-1"}
     log.append({"type": "stopped", "reason": "x"})
     assert [json.loads(x)["type"] for x in path.read_text().splitlines()] == [
         "header",
@@ -213,3 +263,28 @@ def test_an_edited_header_is_refused(tmp_path: Path):
     path.write_text(path.read_text().replace('"sha": "a"', '"sha": "b"'))
     with pytest.raises(RunLogError):
         RunLog.load(path)
+
+
+def test_a_call_sent_again_after_a_rejection_can_become_uncertain(tmp_path: Path):
+    log = RunLog.create(tmp_path / "run.jsonl", kind="baseline", config=CONFIG)
+    log.append(start())
+    rejected = {"type": "call_finished", "item": "q-1", "role": "judge", "usage": None}
+    rejected |= {"status": "rejected", "charged_usd": "0", "basis": "released"}
+    log.append(rejected)
+    assert log.uncertain("judge") == set()
+    log.append(start())  # sent again; then the process was killed
+    assert log.uncertain("judge") == {"q-1"} and log.uncertain("generator") == set()
+    ledger = log.ledger(limits())
+    assert (ledger.calls["judge"], ledger.rejected["judge"]) == (2, 1)
+    assert ledger.committed == Decimal("0.5")
+
+
+def test_an_older_log_can_be_read_but_not_resumed(tmp_path: Path):
+    path = tmp_path / "run.jsonl"
+    header = {"type": "header", "format": "aft-040-run/1", "kind": "baseline"}
+    header |= {"config": CONFIG, "config_sha256": config_sha256(CONFIG)}
+    path.write_text(json.dumps(header) + "\n")
+    assert RunLog.load(path).config == CONFIG
+    with pytest.raises(RunLogError, match="replayed, not resumed"):
+        RunLog.resume(path, kind="baseline", config=CONFIG)
+    assert LOG_FORMAT == "aft-040-run/2"

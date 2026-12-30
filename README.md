@@ -6153,6 +6153,7 @@ Code splits the answer into numbered segments and numbers every citation. A repl
 | Version | Change |
 |---|---|
 | rubric 1.1.0 | the three rules above; 1.0.0 asked for one source supporting the whole claim, and gave `partial` for a wrong attempt |
+| metrics 1.3.0 | new cause `not_coverable`; an unavailable database no longer finishes a question. The recorded baseline has neither case: replayed under 1.3.0, all its records and metrics are identical to the corrected report |
 | metrics 1.2.0 | a stated gap no longer decides the answer type (next paragraph) |
 | metrics 1.1.0 | groundedness defined over the combined context; `partial` needs a correct claim |
 
@@ -6196,15 +6197,34 @@ Every attempted question gets exactly one outcome: `answered`, `partial_answer`,
 - An abstention is *appropriate* only when the supplied context lacked the answer. The publication does answer the question, so it is still an end-to-end failure.
 - Missing citations alone never count as an abstention, and an exhausted context budget is always a failure.
 - An unmet requirement is charged to *generation* when its evidence was supplied, to *context budget loss* when it was retrieved and then dropped, and to a *retrieval miss* otherwise.
+- **`not_coverable`** replaces the last two when the collection does not hold the requirement's evidence in full. No retrieval setting could then have found it, so retrieval is not blamed. As in AFT-015, such a question has no evidence scores, but its judgment, its other metrics and the ordinary causes of its other requirements are kept. The report names these questions. The frozen development set has none in the baseline collection.
 
 ### Cost controls
 
 - `--provider` is required. Nothing falls back to a mock.
 - `--provider claude` also needs `--approve-paid-calls` and an explicit cost limit and call limits, and refuses values above the planning ceiling: $4.50, 30 generator calls, 30 judge calls (12 for calibration). **The ceiling is for calibration and baseline together, but each command checks only its own run**, so divide it between them.
-- Before each call the worst case is reserved: input bounded by UTF-8 bytes plus 2,000 tokens at 1.25 × the input price, and all allowed output. A call that could pass the limit is not made. Failed, interrupted or unreported calls stay charged at the full reservation.
-- At most one generator and one judge call per question, without retries. A call that may have been billed is never repeated.
-- The run stops, with a report, on an exhausted limit, Ctrl+C, an authentication or configuration error, or three provider failures in a row.
+- Before each call the worst case is reserved: input bounded by UTF-8 bytes plus 2,000 tokens at 1.25 × the input price, and all allowed output. A call that could pass the limit is not made. Failed, interrupted or unreported calls stay charged at the full reservation, except for the confirmed rejections below.
+- No automatic retries. A call that may have produced an answer or a judgment is never repeated.
+- The run stops, with a report, on an exhausted limit, Ctrl+C, an unavailable database, a provider refusal, or three uncertain provider failures in a row.
 - Amounts are estimates from list prices checked on 2026-12-30, not the provider's bill. The byte bound is a conservative assumption because the tokenizer is not public.
+
+### Stopping and recovery
+
+A failure that says nothing about the question leaves it **open**: the run stops with exit code 3, and `--resume` tries that question again. A failure that may have used the model **finishes** it.
+
+| Failure | Question | Run | Reserved cost |
+|---|---|---|---|
+| Database or collection unavailable | open, no call was made | stops: `retrieval_unavailable` | none |
+| 401, 403 (credentials, permission), 402 (billing), 404 (model) | open | stops: `provider_misconfigured` | **released**: inference cannot have started |
+| 400 (invalid request, or a spend limit you set), 429 (rate limit or monthly spend cap) | open | stops: `provider_refused` | **kept**: refused, but the provider does not document whether it is billed |
+| Timeout, connection error, 5xx, unusable response | finished as a failure | continues; stops at the third in a row | kept |
+| Ctrl+C or killed process during a call | finished as `interrupted` or `judge_failure` | stops | kept |
+| The question itself cannot be encoded | finished as `retrieval_failure` | continues | none |
+
+- **Generation, judging and calibration follow the same rules.** If only the judge was refused, the saved answer is judged on resume and never generated again.
+- **Every request that was sent counts toward the call limit**, refused or not. Limits never grow by themselves. After a refusal, finishing all 30 questions therefore needs one more call, which you must allow with a higher `--max-…-calls`. When resuming, the ceiling for calls rises by the number of refused calls in that log and no further. The cost ceiling stays $4.50.
+- The log records each recoverable failure as `attempt_failed` with its stage, error class and stop reason, never the raw message. The report lists them, whether the question finished later, and the number of refused calls.
+- A request that is always refused with 400 stops every resume at the same question. That is deliberate: it points to a harness or account problem, not to a wrong answer.
 
 ### Commands
 
@@ -6258,7 +6278,7 @@ Exit codes: 0 finished, 1 error, 2 bad arguments, 3 stopped early with a partial
 
 ### Run logs and reports
 
-Everything goes to the git-ignored `reports/evaluation/`. A run has one `.jsonl` log, flushed to disk around every call, and a numbered `-report-<n>.json` and `.md` per session. Files are never overwritten. `--resume` needs an identical dataset, collection, settings, models, prompts, rubric and metric version; otherwise it names what changed and asks for a new run. The log and JSON report contain answers, and the log also has the supplied context, so treat them as evaluation data. Application logs hold question IDs and outcomes only.
+Everything goes to the git-ignored `reports/evaluation/`. A run has one `.jsonl` log, flushed to disk around every call, and a numbered `-report-<n>.json` and `.md` per session. Files are never overwritten. `--resume` needs an identical dataset, collection, settings, models, prompts, rubric and metric version; otherwise it names what changed and asks for a new run. The log format is now `aft-040-run/2`; format 1 logs, including the recorded baseline, can be replayed but not resumed. The log and JSON report contain answers, and the log also has the supplied context, so treat them as evaluation data. Application logs hold question IDs and outcomes only.
 
 How to read a report line (made-up numbers): `correctness_all_claims | macro 0.500 | micro 0.250 | 2/8 | scored 2 | judge_failure: 1; zero_denominator: 1` means two questions could be scored, their average is 0.5, two of their eight claims were correct, one question had no valid judgment and one answer made no claims.
 
@@ -6301,15 +6321,15 @@ uv run pytest tests/test_rag_judge.py tests/test_rag_metrics.py tests/test_rag_b
 
 ### Verification
 
-Measured with rubric 1.1.0 and metrics 1.2.0. No paid API calls and no database writes. These results check the harness; they say nothing about answer quality.
+Measured with rubric 1.1.0 and metrics 1.3.0. No paid API calls and no database writes. These results check the harness; they say nothing about answer quality.
 
 | Run | Result |
 |---|---|
-| AFT-040 offline tests | **223 passed** |
-| Branch coverage of the AFT-040 modules, offline tests only | 93–100%, except `rag_baseline.py` at 84%: its database path runs only in the opt-in test |
+| AFT-040 offline tests | **258 passed** |
+| Branch coverage of the AFT-040 modules, offline tests only | 93–100% |
 | Opt-in real retrieval with simulated providers (AFT-022, AFT-023, AFT-024 and AFT-040) | **9 passed** |
-| Default suite, **run in three parts** | **2,699 passed, 193 skipped**, none failed |
-| Replay of the real baseline log | only the six refused judgments changed; the "original" side equals the recorded report; the log and all earlier reports are byte-identical |
+| Default suite, **run in three parts** | **2,734 passed, 193 skipped**, none failed |
+| Replay of the real baseline log under metrics 1.3.0 | all 30 records and every metric equal the corrected report (1.2.0); the "original" side equals the recorded report; the log and all earlier reports are byte-identical |
 | Outgoing generator requests compared with `main` before AFT-040 (checked with metrics 1.1.0; not repeated, the generation code is unchanged) | byte-identical |
 | Ruff lint and format, whitespace checks | passed |
 

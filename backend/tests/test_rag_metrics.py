@@ -232,6 +232,47 @@ def test_unmet_requirements_are_charged_to_the_right_stage(
     assert f"unmet_requirement:{cause}" in failure["labels"]
 
 
+def test_evidence_the_collection_lacks_is_not_a_retrieval_miss():
+    r = record(statuses=("missing", "missing"), answerability="insufficient")
+    r["retrieval"] = r["retained"] = None
+    r["not_coverable"] = {"requirements": ["r2"], "retrieved": [], "retained": []}
+    # r1 is in the collection, so its ordinary cause is still known.
+    r["failure"] = failure_analysis(r)
+    assert r["failure"]["unmet_requirements"] == {
+        "r1": "retrieval_miss",
+        "r2": "not_coverable",
+    }
+    r["not_coverable"]["retrieved"] = ["r1"]
+    lost = failure_analysis(r)["unmet_requirements"]
+    assert lost == {"r1": "context_budget_loss", "r2": "not_coverable"}
+    r["not_coverable"]["retained"] = ["r1"]
+    lost = failure_analysis(r)["unmet_requirements"]
+    assert lost == {"r1": "generation", "r2": "not_coverable"}
+
+    agg = aggregate_records([r, record("q-2")], planned=2)
+    assert agg["unmet_requirements_by_cause"] == {
+        "generation": 0,
+        "context_budget_loss": 0,
+        "retrieval_miss": 1,
+        "not_coverable": 1,
+    }
+    assert agg["not_coverable"] == {"q-1": ["r2"]}
+    assert agg["evidence"]["retrieval"]["evidence_complete"]["denominator"] == 1
+    assert agg["counts"]["judged"] == 2  # the judgment itself still counts
+
+
+def test_a_sufficient_context_makes_an_unmappable_requirement_a_generation_problem():
+    r = record(statuses=("met", "missing"))
+    r["retrieval"] = r["retained"] = None
+    assert failure_analysis(r)["unmet_requirements"] == {"r2": "generation"}
+
+
+def test_a_record_without_any_mapping_never_raises():
+    r = record(statuses=("met", "missing"), answerability="partial")
+    r["retrieval"] = r["retained"] = None
+    assert failure_analysis(r)["unmet_requirements"] == {"r2": "not_coverable"}
+
+
 def test_failure_labels():
     r = record(
         correct=0,

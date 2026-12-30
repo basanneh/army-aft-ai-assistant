@@ -8,6 +8,15 @@ overwritten.
 The log keeps answers, supplied context and judge replies, which human review
 and resuming need. It belongs in the git-ignored ``reports/`` folder. It never
 holds credentials.
+
+Events: ``header``; ``session`` (the limits given); ``call_started`` and
+``call_finished``; ``generated`` (an answer awaiting its judgment);
+``attempt_failed`` (a recoverable failure: the item stays open); ``finished``
+(final, never repeated); ``stopped``.
+
+Format 2 added ``attempt_failed``, the call status ``rejected``, the charge basis
+``released`` and the call's ``error``. Format 1 logs can be read and replayed, but
+not resumed: they closed questions that format 2 leaves open.
 """
 
 from __future__ import annotations
@@ -23,7 +32,8 @@ from typing import Any
 
 from backend.evaluation.budget import Ledger, Limits
 
-LOG_FORMAT = "aft-040-run/1"
+LOG_FORMAT = "aft-040-run/2"
+READABLE_FORMATS = ("aft-040-run/1", LOG_FORMAT)
 
 
 class RunLogError(RuntimeError):
@@ -77,6 +87,10 @@ class RunLog:
         log = cls.load(path)
         if log.header["kind"] != kind:
             raise RunLogError(f"this log is a {log.header['kind']} run, not {kind}")
+        if log.header["format"] != LOG_FORMAT:
+            raise RunLogError(
+                "this log has an older format: it can be replayed, not resumed"
+            )
         # Compared as JSON, exactly as it was stored.
         current = json.loads(json.dumps(config, ensure_ascii=False))
         if log.config != current:
@@ -108,7 +122,7 @@ class RunLog:
             events.append(event)
         if (
             not events
-            or events[0].get("format") != LOG_FORMAT
+            or events[0].get("format") not in READABLE_FORMATS
             or events[0].get("config_sha256") != config_sha256(events[0]["config"])
         ):
             raise RunLogError("not a readable AFT-040 run log")
@@ -131,17 +145,49 @@ class RunLog:
         """item -> ``record`` of its ``generated`` or ``finished`` event."""
         return {e["item"]: e["record"] for e in self.events if e["type"] == event_type}
 
-    def started(self, role: str) -> set[str]:
-        """Items whose ``role`` call was started, whether or not it ended."""
-        return {
-            e["item"]
+    def uncertain(self, role: str) -> set[str]:
+        """Items with a ``role`` call that must not be repeated: it returned,
+        failed or was cut off, and may have been billed. Only an explicit
+        rejection is known to have produced nothing."""
+        items: set[str] = set()
+        for e in self.events:
+            if e.get("role") != role:
+                continue
+            if e["type"] == "call_started":
+                items.add(e["item"])
+            elif e["type"] == "call_finished" and e["status"] == "rejected":
+                items.discard(e["item"])
+        return items
+
+    def attempt_failed(self, item: str, *, stage: str, error: str, reason: str) -> None:
+        """Record a recoverable failure. ``item`` stays open."""
+        self.append(
+            {
+                "type": "attempt_failed",
+                "item": item,
+                "stage": stage,
+                "error": error,
+                "reason": reason,
+                "at": now(),
+            }
+        )
+
+    def failed_attempts(self) -> list[dict[str, Any]]:
+        """Every recoverable failure, and whether its item finished later."""
+        finished = self.items("finished")
+        return [
+            {
+                **{k: e[k] for k in ("item", "stage", "error", "reason", "at")},
+                "finished_later": e["item"] in finished,
+            }
             for e in self.events
-            if e["type"] == "call_started" and e["role"] == role
-        }
+            if e["type"] == "attempt_failed"
+        ]
 
     def ledger(self, limits: Limits) -> Ledger:
         """What all earlier sessions spent. A call that started and never
-        finished keeps its reservation: it may have been billed."""
+        finished keeps its reservation: it may have been billed. A rejected
+        call counts as a call; only a ``released`` one costs nothing."""
         ledger = Ledger(limits)
         pending: dict[tuple[str, str], Decimal] = {}
         for e in self.events:
@@ -149,11 +195,12 @@ class RunLog:
                 pending[e["item"], e["role"]] = Decimal(e["reserved_usd"])
             elif e["type"] == "call_finished":
                 reservation = pending.pop((e["item"], e["role"]))
-                known = e["basis"] == "reported"
+                known = e["basis"] in ("reported", "released")
                 ledger.record(
                     e["role"],
                     cost=Decimal(e["charged_usd"]) if known else None,
                     reservation=reservation,
+                    rejected=e.get("status") == "rejected",
                 )
         for (_, role), reservation in pending.items():
             ledger.record(role, cost=None, reservation=reservation)
