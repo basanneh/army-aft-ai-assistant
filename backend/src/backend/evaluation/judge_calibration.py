@@ -1,19 +1,23 @@
-"""Checking the judge against human labels (AFT-040).
+"""Checking the judge against reference annotations (AFT-040).
 
 1. ``label_template`` writes every case with empty labels, without saying what
    an example was designed to test.
-2. A person fills it in *before* any judge result exists.
+2. An annotator fills it in *before* any judge result exists.
 3. ``freeze_labels`` validates the labels and stores them with their hash, who
    labelled them and when. Only frozen labels can be used, and their hash is
    part of the calibration run's identity.
 4. ``agreement`` compares the judge with them, category by category.
 
-A person and the judge can split a sentence into different claims, so claims
+The annotator and the judge can split a sentence into different claims, so claims
 are compared per segment: a segment counts as contradicted if any claim in it
 is, otherwise unverifiable if any claim is, otherwise correct.
 
 Calibration examples are constructed. They never enter the baseline, and
 agreement on twelve of them is an indication, not a validated error rate.
+
+Annotations can come from a person or be AI-assisted. A calibration run must
+state which (:data:`ANNOTATION_SOURCES`), because agreement with AI-assisted
+annotations is not agreement with independent human judgment.
 """
 
 from __future__ import annotations
@@ -118,31 +122,38 @@ def load_calibration(
     return Calibration(data.calibration_id, hashlib.sha256(raw).hexdigest(), cases)
 
 
-# --- human labels --------------------------------------------------------------
+# --- reference annotations -----------------------------------------------------
+
+ANNOTATION_SOURCES: Mapping[str, str] = {
+    "human": "Labelled by a person without AI assistance. One annotator is not "
+    "an established ground truth.",
+    "ai-assisted": "AI-assisted annotations, NOT independent human ground truth. "
+    "Agreement can be inflated by biases the annotating model and the judge share.",
+}
 
 Correctness = Literal["correct", "contradicted", "unverifiable", "no_fact"]
 
 
-class _SegmentHuman(_Reply):
+class _SegmentAnnotation(_Reply):
     segment_id: int
     text: str
     correctness: Correctness
     grounded: bool | None
 
 
-class _CitationHuman(_Reply):
+class _CitationAnnotation(_Reply):
     citation_id: str
     source_id: int
     supports: bool
 
 
-class _RequirementHuman(_Reply):
+class _RequirementAnnotation(_Reply):
     requirement_id: str
     label: str
     status: Literal["met", "partial", "missing"]
 
 
-class _ExampleHuman(_Reply):
+class _ExampleAnnotation(_Reply):
     example_id: str
     question: str
     supplied_context: str
@@ -150,16 +161,16 @@ class _ExampleHuman(_Reply):
     answer: str
     answer_type: Literal["answer", "partial", "abstention"]
     context_answerability: Literal["sufficient", "partial", "insufficient"]
-    segments: list[_SegmentHuman]
-    citations: list[_CitationHuman]
-    requirements: list[_RequirementHuman]
+    segments: list[_SegmentAnnotation]
+    citations: list[_CitationAnnotation]
+    requirements: list[_RequirementAnnotation]
 
 
 class _Labels(_Reply):
     calibration_id: str
     calibration_sha256: str
     instructions: list[str]
-    examples: list[_ExampleHuman]
+    examples: list[_ExampleAnnotation]
 
 
 class FrozenLabels(_Reply):
@@ -337,7 +348,7 @@ CATEGORIES = ("answer_type", "context_answerability", *_FAVOUR)
 
 
 def judge_labels(judgment: Judgment, case: JudgeCase) -> dict[str, dict[str, Any]]:
-    """A judgment in the shape of the human labels."""
+    """A judgment in the shape of the reference annotations."""
     correctness: dict[str, Any] = {}
     grounded: dict[str, Any] = {}
     supports: dict[str, list[bool]] = {c.citation_id: [] for c in case.citations}
@@ -365,7 +376,7 @@ def judge_labels(judgment: Judgment, case: JudgeCase) -> dict[str, dict[str, Any
 
 
 def agreement(
-    human: Mapping[str, Mapping[str, Mapping[str, Any]]],
+    annotations: Mapping[str, Mapping[str, Mapping[str, Any]]],
     judged: Mapping[str, Mapping[str, Mapping[str, Any]] | None],
 ) -> dict[str, Any]:
     """Agreement per category over examples with a valid judgment.
@@ -381,7 +392,7 @@ def agreement(
         for example_id, labels in judged.items():
             if labels is None:
                 continue
-            for key, expected in human[example_id][category].items():
+            for key, expected in annotations[example_id][category].items():
                 actual = labels[category][key]
                 compared += 1
                 if actual == expected:
@@ -393,7 +404,7 @@ def agreement(
                     {
                         "example_id": example_id,
                         "label": key,
-                        "human": expected,
+                        "annotation": expected,
                         "judge": actual,
                     }
                 )
@@ -406,9 +417,9 @@ def agreement(
         }
     return {
         "categories": out,
-        "examples": len(human),
+        "examples": len(annotations),
         "examples_judged": sum(v is not None for v in judged.values()),
         "examples_without_judgment": sorted(
-            set(human) - {k for k, v in judged.items() if v is not None}
+            set(annotations) - {k for k, v in judged.items() if v is not None}
         ),
     }

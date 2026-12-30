@@ -117,6 +117,17 @@ def test_correctness_with_and_without_unverifiable_claims():
     assert m["groundedness"] == {"value": 4 / 6, "numerator": 4, "denominator": 6}
 
 
+def test_grounded_without_a_supporting_citation():
+    """Supported by several sources together, by none of the cited ones alone."""
+    r = record(grounded=2, associations_supporting=0, claims_with_support=0)
+    assert r["metrics"]["groundedness"]["value"] == 1.0
+    assert r["metrics"]["citation_support"]["value"] == 0.0
+    assert r["metrics"]["citation_completeness"]["value"] == 0.0
+    assert r["strict_success"] is False
+    assert "ungrounded_claims" not in r["failure"]["labels"]
+    assert "claims_without_support" in r["failure"]["labels"]
+
+
 def test_only_unverifiable_claims():
     m = record(correct=0, unverifiable=2)["metrics"]
     assert m["correctness_verifiable"]["value"] is None

@@ -18,6 +18,7 @@ from backend.evaluation.budget import (
     PRICES_VERIFIED_ON,
     Ledger,
 )
+from backend.evaluation.judge_calibration import ANNOTATION_SOURCES
 from backend.evaluation.rag_metrics import OUTCOMES, aggregate_records
 from backend.evaluation.run_log import RunLog, now
 from backend.ingestion.pdf_extractor import write_json_atomic
@@ -382,6 +383,7 @@ def build_calibration_report(
             "not_attempted": [i for i in order if i not in finished],
         },
         "configuration": log.config,
+        "annotation_note": ANNOTATION_SOURCES[log.config["annotations"]["source"]],
         "agreement": dict(agreement),
         "judge_failures": {
             i: r["failure"] for i, r in finished.items() if r["failure"] is not None
@@ -401,7 +403,16 @@ def render_calibration(report: Mapping[str, Any]) -> str:
     lines = ["# AFT-040 judge calibration", ""]
     if run["simulated"]:
         lines += ["> **Simulated judge.** The agreement below measures nothing.", ""]
+    source = report["configuration"]["annotations"]
+    judge = report["configuration"]["judge"]
     lines += [
+        f"> **Annotations: {source['source']}** (`{source['labelled_by']}`). "
+        f"{report['annotation_note']} The figures show agreement with these "
+        "annotations, not the judge's accuracy.",
+        "",
+        f"Rubric `{judge['prompt']}`, metrics "
+        f"{report['configuration']['metrics_version']}.",
+        "",
         f"{result['examples_judged']} of {result['examples']} examples have a valid "
         f"judgment. Judge failures: {report['judge_failures'] or 'none'}. "
         f"Not attempted: {', '.join(run['not_attempted']) or 'none'}.",
@@ -422,9 +433,9 @@ def render_calibration(report: Mapping[str, Any]) -> str:
         "## Disagreements",
         "",
         *_table(
-            ["Category", "Example", "Label", "Human", "Judge"],
+            ["Category", "Example", "Label", "Annotation", "Judge"],
             [
-                [name, d["example_id"], d["label"], d["human"], d["judge"]]
+                [name, d["example_id"], d["label"], d["annotation"], d["judge"]]
                 for name, c in result["categories"].items()
                 for d in c["disagreements"]
             ],

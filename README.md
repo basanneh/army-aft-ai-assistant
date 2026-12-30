@@ -6067,15 +6067,15 @@ The verification above made no live calls. On 2026-12-29, after the merge, **one
 
 Measures the merged AFT-024 pipeline end to end on the 30 frozen development questions: retrieval, supplied context, answer, citations, abstention, failures, latency, tokens and cost.
 
-**Status: the harness is implemented and tested offline. No baseline has been measured, and the judge has not been calibrated.** Both need paid calls, and each paid step (calibration, pilot, rest of the baseline) needs its own approval.
+**Status: the harness is implemented and tested offline. No baseline has been measured.** On 2026-12-30 the judge was calibrated twice on the same twelve examples, with rubric 1.0.0 and then 1.1.0, against **AI-assisted annotations, not independent human ground truth**. The second run is a **regression verification exercise, not independent judge validation**: rubric 1.1.0 was written after seeing the first run's results on those examples. Each paid step (calibration, pilot, rest of the baseline) needs its own approval.
 
 | Part (`backend/src/backend/evaluation/`) | Role |
 |---|---|
 | `rag_baseline.py` | command line, frozen configuration, paid-call checks |
 | `rag_runner.py` | one question at a time through the unchanged `RagService` and `resolve_citations`, then the judge |
-| `judge.py` | versioned rubric `rag_judge@1.0.0`, output schema, strict validation |
+| `judge.py` | versioned rubric `rag_judge@1.1.0` (1.0.0 is kept unchanged), output schema, strict validation |
 | `rag_metrics.py` | formulas, outcomes, strict success, failure analysis, aggregation |
-| `judge_calibration.py`, `calibration/` | twelve constructed examples, frozen human labels, agreement |
+| `judge_calibration.py`, `calibration/` | twelve constructed examples, frozen reference annotations, agreement |
 | `budget.py`, `run_log.py` | cost reservations and call limits; append-only, resumable run log |
 | `rag_report.py`, `rag_simulation.py` | JSON and Markdown reports; simulated providers for offline checks |
 
@@ -6095,6 +6095,19 @@ Code splits the answer into numbered segments and numbers every citation. A repl
 
 **A schema guarantees structure, not truth.** Nothing proves that a label is right or that a segment with one listed claim did not hold a second one. `quoted_share` and `segments_without_claims` are recorded per question to help a reviewer find such gaps.
 
+### Rubric rules that are easy to confuse
+
+- **Groundedness looks at the whole supplied context.** A claim is grounded when its sources, taken together, support all of it, whichever of them the answer cites.
+- **Citation support looks at one source at a time.** A citation supports a claim only if that source alone states or directly implies the whole claim. A claim that needs two sources can therefore be grounded while neither citation supports it. It then lowers citation support and citation completeness, and it is not a strict success. This is deliberate: strict success stays a conservative criterion.
+- **Requirement status rewards correct content, not attempts.** `met`: everything needed is correctly stated. `partial`: some of it is. `missing`: none of it is, whether the answer ignores the requirement or gets it entirely wrong. Validation refuses `met` or `partial` without at least one correct claim.
+
+| Version | Change |
+|---|---|
+| rubric 1.1.0 | the three rules above; 1.0.0 asked for one source supporting the whole claim, and gave `partial` for a wrong attempt |
+| metrics 1.1.0 | groundedness defined over the combined context; `partial` needs a correct claim |
+
+Results from different versions are not comparable, and a run cannot be resumed across them.
+
 ### Formulas
 
 Units: a *claim* is one factual statement in the answer. An *association* is one claim–citation pair, plus every citation that belongs to no claim (never supporting).
@@ -6104,7 +6117,7 @@ Units: a *claim* is one factual statement in the answer. An *association* is one
 | Correctness, verifiable claims | correct / (correct + contradicted) |
 | Correctness, all claims | correct / (correct + contradicted + unverifiable) |
 | Unverifiable rate | unverifiable / all claims |
-| Groundedness | claims supported by the supplied context / all claims |
+| Groundedness | claims supported by the combined supplied context / all claims |
 | Requirement completeness | met / essential requirements (partial is not met) |
 | Citation support | supporting / all associations |
 | Citation completeness | claims with at least one supporting citation / all claims |
@@ -6156,7 +6169,7 @@ Paid commands (these also need `ANTHROPIC_API_KEY` in the environment). **Run ea
 ```bash
 # Calibration, step 2: 12 judge calls
 uv run python -m backend.evaluation.rag_baseline calibrate --provider claude \
-  --frozen-labels ../reports/evaluation/labels.frozen.json \
+  --frozen-labels ../reports/evaluation/labels.frozen.json --annotation-source human \
   --approve-paid-calls --max-cost-usd 1.65 --max-judge-calls 12
 
 # Pilot: the first 3 questions of the baseline
@@ -6171,7 +6184,7 @@ HF_HUB_OFFLINE=1 uv run --group embeddings \
   --approve-paid-calls --max-cost-usd 2.85 --max-generator-calls 30 --max-judge-calls 30
 ```
 
-The label file shows each question, supplied context, reference and answer, with the allowed values at the top. Set `grounded` to `null` only for `no_fact` segments. `freeze` names the first missing or invalid label and refuses any other edit. Label before running the judge and before reading `calibration/*.json`, whose `designed_to_test` field says what each example is for. Labels are bound to the calibration run by hash and cannot be edited after freezing, but the code cannot know whether someone looked at judge results first.
+The label file shows each question, supplied context, reference and answer, with the allowed values at the top. Set `grounded` to `null` only for `no_fact` segments. `freeze` names the first missing or invalid label and refuses any other edit. `--annotation-source` is required: use `ai-assisted` if any AI helped with the labels. The report then says that they are not independent human ground truth, and that agreement can be inflated by shared model bias. Label before running the judge and before reading `calibration/*.json`, whose `designed_to_test` field says what each example is for. Labels are bound to the calibration run by hash and cannot be edited after freezing, but the code cannot know whether someone looked at judge results first.
 
 Exit codes: 0 finished, 1 error, 2 bad arguments, 3 stopped early with a partial report.
 
@@ -6184,7 +6197,8 @@ How to read a report line (made-up numbers): `correctness_all_claims | macro 0.5
 ### Limitations
 
 - Semantic scores come from one LLM judge and are **not human-verified**. It can be wrong or inconsistent, can be influenced by text it evaluates (escaping reduces prompt injection, it does not prevent it), and may favour answers from its own model family.
-- Twelve calibration examples give an indication, not an error rate. None of them tests prompt injection.
+- Twelve calibration examples give an indication, not an error rate. None of them tests prompt injection. Rubric 1.1.0 was written after seeing the judge's results on these same examples, so its agreement on them is not evidence of accuracy on new ones.
+- The judge does not always split a sentence into the same number of claims. This changes claim counts, and so micro averages, even when every label agrees.
 - No development question is known to be unanswerable from the publication, so that behaviour is not measured.
 - A true statement outside the reference excerpts is `unverifiable` and prevents strict success.
 - Thirty questions, one publication, one run: no confidence intervals.
@@ -6203,14 +6217,14 @@ uv run pytest tests/test_rag_judge.py tests/test_rag_metrics.py tests/test_rag_b
 
 ### Verification
 
-No paid API calls and no database writes. These results check the harness; they say nothing about answer quality.
+Measured with rubric and metrics 1.1.0. No paid API calls and no database writes. These results check the harness; they say nothing about answer quality.
 
 | Run | Result |
 |---|---|
-| AFT-040 offline tests | **188 passed** |
+| AFT-040 offline tests | **202 passed** |
 | Branch coverage of the AFT-040 modules, offline tests only | 93–100%, except `rag_baseline.py` at 83%: its database path runs only in the opt-in test |
 | Opt-in real retrieval with simulated providers (AFT-022, AFT-024 and AFT-040) | **8 passed** |
-| Default suite, **run in three parts** | **2,664 passed, 193 skipped**, none failed |
+| Default suite, **run in three parts** | **2,678 passed, 193 skipped**, none failed |
 | Outgoing generator requests compared with `main` before AFT-040 | byte-identical |
 | Ruff lint and format, whitespace checks | passed |
 

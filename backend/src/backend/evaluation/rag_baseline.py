@@ -6,7 +6,7 @@ Usage (from ``backend/``, with the PG* and AFT_* variables of the API)::
     python -m backend.evaluation.rag_baseline freeze --labels labels.json \\
         --labelled-by reviewer-01 --out labels.frozen.json
     python -m backend.evaluation.rag_baseline calibrate --provider mock \\
-        --frozen-labels labels.frozen.json
+        --frozen-labels labels.frozen.json --annotation-source human
     python -m backend.evaluation.rag_baseline run --provider mock
 
 ``labels``, ``freeze`` and ``calibrate`` need no database or embedding model.
@@ -70,6 +70,7 @@ from backend.evaluation.judge import (
     judge_identity,
 )
 from backend.evaluation.judge_calibration import (
+    ANNOTATION_SOURCES,
     CalibrationError,
     agreement,
     freeze_labels,
@@ -406,7 +407,7 @@ def run_baseline(
 def run_calibration(args: argparse.Namespace) -> int:
     dataset, sha256 = development()
     calibration = load_calibration(dataset, sha256)
-    human = load_frozen_labels(args.frozen_labels, calibration)
+    annotations = load_frozen_labels(args.frozen_labels, calibration)
     config = {
         "simulated": args.provider == "mock",
         "metrics_version": METRICS_VERSION,
@@ -416,10 +417,11 @@ def run_calibration(args: argparse.Namespace) -> int:
             "development_sha256": sha256,
             "example_ids": list(calibration.cases),
         },
-        "human_labels": {
-            "sha256": human.labels_sha256,
-            "labelled_by": human.labelled_by,
-            "frozen_at": human.frozen_at,
+        "annotations": {
+            "source": args.annotation_source,
+            "sha256": annotations.labels_sha256,
+            "labelled_by": annotations.labelled_by,
+            "frozen_at": annotations.frozen_at,
         },
         "judge": _judge_config(args.provider),
     }
@@ -443,7 +445,7 @@ def run_calibration(args: argparse.Namespace) -> int:
                 for i, r in log.items("finished").items()
             }
             report = build_calibration_report(
-                log, ledger, agreement(human.labels, judged)
+                log, ledger, agreement(annotations.labels, judged)
             )
             text = render_calibration(report)
             stem = write_report(args.out, log.path.stem, report, text)
@@ -552,15 +554,15 @@ def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="python -m backend.evaluation.rag_baseline")
     commands = parser.add_subparsers(dest="command", required=True)
 
-    labels = commands.add_parser("labels", help="write the empty human label file")
+    labels = commands.add_parser("labels", help="write the empty label file")
     labels.add_argument("--out", type=Path, required=True)
-    freeze = commands.add_parser("freeze", help="validate and freeze human labels")
+    freeze = commands.add_parser("freeze", help="validate and freeze completed labels")
     freeze.add_argument("--labels", type=Path, required=True)
     freeze.add_argument("--labelled-by", required=True)
     freeze.add_argument("--out", type=Path, required=True)
 
     for name, text in (
-        ("calibrate", "compare the judge with frozen human labels"),
+        ("calibrate", "compare the judge with frozen reference annotations"),
         ("run", "evaluate the development questions"),
     ):
         command = commands.add_parser(name, help=text)
@@ -579,6 +581,12 @@ def _parser() -> argparse.ArgumentParser:
             )
         else:
             command.add_argument("--frozen-labels", type=Path, required=True)
+            command.add_argument(
+                "--annotation-source",
+                choices=tuple(ANNOTATION_SOURCES),
+                required=True,
+                help="who made the labels; stated in the report",
+            )
     return parser
 
 

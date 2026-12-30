@@ -141,6 +141,8 @@ RUN = [*PAID, "--max-generator-calls", "3"]
                 "calibrate",
                 "--frozen-labels",
                 "x",
+                "--annotation-source",
+                "human",
                 "--provider",
                 "claude",
                 *PAID,
@@ -150,6 +152,10 @@ RUN = [*PAID, "--max-generator-calls", "3"]
             "ceiling",
         ),
         (["calibrate", "--provider", "mock"], "--frozen-labels"),
+        (
+            ["calibrate", "--provider", "mock", "--frozen-labels", "x"],
+            "--annotation-source",
+        ),
     ],
 )
 def test_arguments_are_refused_before_any_work(
@@ -215,7 +221,7 @@ def test_the_run_configuration_identifies_everything_that_matters(
     assert (j["model"], j["effort"], j["prompt"]) == (
         "claude-sonnet-5-6",
         "medium",
-        "rag_judge@1.0.0",
+        "rag_judge@1.1.0",
     )
     assert config["dataset"]["split"] == "development"
 
@@ -319,7 +325,7 @@ def test_agreement_lists_disagreements_and_their_direction(calibration: Any):
         {
             "example_id": "cal-03",
             "label": "1",
-            "human": "contradicted",
+            "annotation": "contradicted",
             "judge": "correct",
         }
     ]
@@ -345,6 +351,8 @@ def frozen(calibration: Any, tmp_path: Path) -> Path:
 
 def calibrate(frozen: Path, out: Path, *extra: str) -> int:
     argv = ["calibrate", "--provider", "mock", "--frozen-labels", str(frozen)]
+    if "--annotation-source" not in extra:
+        argv += ["--annotation-source", "human"]
     return cli.main([*argv, "--out", str(out), *extra])
 
 
@@ -368,6 +376,43 @@ def test_calibrate_with_the_simulated_judge(frozen: Path, tmp_path: Path):
     assert again["costs"]["calls"]["judge"] == 12
 
 
+def test_reports_never_present_ai_assisted_annotations_as_human(
+    frozen: Path, tmp_path: Path, caplog: pytest.LogCaptureFixture
+):
+    out = tmp_path / "out"
+    ai = ("--annotation-source", "ai-assisted")
+    assert calibrate(frozen, out, *ai) == 0
+    text = next(out.glob("*-report-1.md")).read_text()
+    assert "**Annotations: ai-assisted**" in text
+    assert "NOT independent human ground truth" in text
+    assert "| Annotation | Judge |" in text and "| Human |" not in text
+    data = json.loads(next(out.glob("*-report-1.json")).read_text())
+    assert data["configuration"]["annotations"]["source"] == "ai-assisted"
+    (log,) = out.glob("*.jsonl")
+    assert calibrate(frozen, out, "--resume", str(log)) == 1  # now "human"
+    assert "annotations" in caplog.text
+
+
+@pytest.mark.parametrize("changed", ["metrics", "rubric"])
+def test_a_calibration_cannot_continue_under_other_rules(
+    frozen: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    changed: str,
+):
+    out = tmp_path / "out"
+    with monkeypatch.context() as old:
+        if changed == "metrics":
+            old.setattr(cli, "METRICS_VERSION", "1.0.0")
+        else:
+            old.setattr("backend.evaluation.judge.RUBRIC_VERSION", "1.0.0")
+        assert calibrate(frozen, out) == 0
+    (log,) = out.glob("*.jsonl")
+    assert calibrate(frozen, out, "--resume", str(log)) == 1
+    assert "the configuration changed" in caplog.text
+
+
 def test_calibration_resume_needs_the_same_labels(
     frozen: Path, tmp_path: Path, calibration: Any, caplog: pytest.LogCaptureFixture
 ):
@@ -379,7 +424,7 @@ def test_calibration_resume_needs_the_same_labels(
     other = tmp_path / "other.json"
     other.write_text(json.dumps(freeze(calibration, data)))
     assert calibrate(other, out, "--resume", str(log)) == 1
-    assert "human_labels" in caplog.text
+    assert "annotations" in caplog.text
 
 
 @pytest.mark.parametrize(

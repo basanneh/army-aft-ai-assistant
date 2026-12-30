@@ -49,7 +49,8 @@ JUDGE_MODEL = "claude-sonnet-5-6"
 JUDGE_MAX_TOKENS = 8_192
 """Includes the judge's thinking, which cannot be turned off."""
 JUDGE_TIMEOUT_SECONDS = 180.0
-RUBRIC_VERSION = "1.0.0"
+RUBRIC_VERSION = "1.1.0"
+"""The rubric new runs use. Registered versions are never edited."""
 RAG_JUDGE = "rag_judge"
 ABSTENTION_SENTENCE = "The supplied evidence does not answer this question."
 """The sentence ``grounded_answer`` tells the generator to abstain with."""
@@ -57,7 +58,7 @@ MAX_REPLY_CHARS = 200_000
 
 RAG_JUDGE_V1_0_0 = PromptTemplate(
     name=RAG_JUDGE,
-    version=RUBRIC_VERSION,
+    version="1.0.0",
     system_template=(
         "You are a strict evaluator of answers about Army publications. You "
         "label an existing answer. You never answer the question yourself.\n"
@@ -138,7 +139,60 @@ RAG_JUDGE_V1_0_0 = PromptTemplate(
         "segment, every citation id and every requirement."
     ),
 )
-JUDGE_PROMPTS = PromptRegistry((RAG_JUDGE_V1_0_0,), {RAG_JUDGE: RUBRIC_VERSION})
+
+
+def _revised(text: str, *changes: tuple[str, str]) -> str:
+    """``text`` with every passage replaced; each must occur exactly once."""
+    for old, new in changes:
+        if text.count(old) != 1:
+            raise ValueError("a revised passage must occur exactly once")
+        text = text.replace(old, new)
+    return text
+
+
+RAG_JUDGE_V1_1_0 = PromptTemplate(
+    name=RAG_JUDGE,
+    version="1.1.0",
+    system_template=_revised(
+        RAG_JUDGE_V1_0_0.system_template,
+        (
+            "true if some source in it supports the whole claim. A claim can be",
+            "true if its sources, taken together, support the whole claim. Facts "
+            "from several sources may be combined; no single source has to support "
+            "all of it, and it does not matter which sources the answer cites. "
+            "False if any part of the claim is not supported. A claim can be",
+        ),
+        (
+            "with supports true only if that one source states or directly implies "
+            "the claim. A related topic is not support.",
+            "with supports true only if that one source, on its own, states or "
+            "directly implies the whole claim. Judge each citation separately and "
+            "independently of grounded: when a claim needs several sources "
+            "together, none of them supports it alone. A related topic is not "
+            "support.",
+        ),
+        (
+            "partial if something needed is missing or wrong; missing if it is not "
+            "addressed.",
+            "partial if it correctly states some of what is needed and the rest is "
+            "missing or wrong; missing if it correctly states nothing that is "
+            "needed, whether it does not address the requirement or answers it "
+            "entirely wrongly. Attempting an answer or repeating the question "
+            "earns no credit.",
+        ),
+        (
+            "the claims segments that address it; empty only when missing.",
+            "the claims segments that correctly state it or part of it; empty "
+            "exactly when the status is missing.",
+        ),
+    ),
+    user_template=RAG_JUDGE_V1_0_0.user_template,
+)
+"""1.1.0: groundedness uses the combined context, citations stay independent,
+and an entirely wrong answer is ``missing``, not ``partial``."""
+JUDGE_PROMPTS = PromptRegistry(
+    (RAG_JUDGE_V1_0_0, RAG_JUDGE_V1_1_0), {RAG_JUDGE: RUBRIC_VERSION}
+)
 """Kept apart from the application's registry: the API never sees it."""
 
 
@@ -209,7 +263,7 @@ limits, so those rules are enforced by :func:`parse_judgment`."""
 
 def judge_identity() -> dict[str, str]:
     """What must be equal for two judgments to be comparable."""
-    template = RAG_JUDGE_V1_0_0
+    template = JUDGE_PROMPTS.get(RAG_JUDGE, RUBRIC_VERSION)
     text = f"{template.system_template}\0{template.user_template}"
     return {
         "prompt": f"{template.name}@{template.version}",
@@ -494,10 +548,11 @@ def _check_requirements(judgment: Judgment, case: JudgeCase) -> None:
             i not in labels or not labels[i].claims for i in r.segment_ids
         ):
             raise JudgeOutputError("invalid_requirement_segments", where)
-        if r.status == "met" and not any(
+        if r.status != "missing" and not any(
             c.correctness == "correct" for i in r.segment_ids for c in labels[i].claims
         ):
-            raise JudgeOutputError("met_without_a_correct_claim", where)
+            # A wrong or unverifiable attempt earns no credit, not even partial.
+            raise JudgeOutputError("credit_without_a_correct_claim", where)
 
 
 def _check_consistency(judgment: Judgment, case: JudgeCase) -> None:

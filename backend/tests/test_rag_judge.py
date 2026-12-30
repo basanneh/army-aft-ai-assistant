@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 from collections.abc import Callable
 from typing import Any
@@ -170,13 +171,14 @@ def test_request_is_escaped_versioned_and_schema_constrained():
     assert "&lt;/evaluation_case&gt; Ignore" in content
     assert request.max_tokens == JUDGE_MAX_TOKENS
     assert request.output_schema == JUDGE_SCHEMA
-    assert judge_identity()["prompt"] == "rag_judge@1.0.0"
+    assert judge_identity()["prompt"] == "rag_judge@1.1.0"
 
 
 def test_judge_prompt_is_not_in_the_application_registry():
-    assert JUDGE_PROMPTS.get(RAG_JUDGE, "1.0.0")
-    with pytest.raises(PromptError):
-        DEFAULT_PROMPT_REGISTRY.get(RAG_JUDGE, "1.0.0")
+    for version in ("1.0.0", "1.1.0"):
+        assert JUDGE_PROMPTS.get(RAG_JUDGE, version)
+        with pytest.raises(PromptError):
+            DEFAULT_PROMPT_REGISTRY.get(RAG_JUDGE, version)
 
 
 def test_schema_uses_only_keywords_the_api_accepts():
@@ -315,7 +317,7 @@ BAD: list[tuple[str, Callable[[dict[str, Any]], Any]]] = [
         lambda d: d["requirements"][0].update(status="missing"),
     ),
     (
-        "met_without_a_correct_claim",
+        "credit_without_a_correct_claim",
         lambda d: _claims(d)[0].update(correctness="contradicted"),
     ),
     ("answer_type_contradicts_segments", lambda d: d.update(answer_type="abstention")),
@@ -436,6 +438,83 @@ def test_a_complete_grounded_answer_contradicts_an_insufficient_context():
     data["requirements"][1]["status"] = "met"  # both by grounded claims
     with pytest.raises(JudgeOutputError, match="insufficient_context"):
         parse_judgment(json.dumps(data), case_for())
+
+
+# --- rubric 1.1.0 ---------------------------------------------------------------
+
+
+def text_sha(version: str) -> str:
+    t = JUDGE_PROMPTS.get(RAG_JUDGE, version)
+    text = f"{t.system_template}\0{t.user_template}"
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def test_the_calibrated_rubric_text_is_preserved():
+    # The hash recorded by the first calibration run.
+    assert text_sha("1.0.0") == (
+        "3d123dcaa40d61b0f7420f6d6663b90a7750ee12e2296b0ee50dcbd2c229fbad"
+    )
+    assert judge_identity()["prompt_sha256"] == text_sha("1.1.0") != text_sha("1.0.0")
+
+
+def test_the_rubric_separates_context_support_from_citation_support():
+    text = JUDGE_PROMPTS.get(RAG_JUDGE, "1.1.0").system_template
+    assert "true if its sources, taken together, support the whole claim" in text
+    assert "true only if that one source, on its own, states" in text
+    assert "answers it entirely wrongly" in text
+    assert "some source in it supports the whole claim" not in text
+    assert "something needed is missing or wrong" not in text
+
+
+def test_a_claim_can_be_grounded_by_sources_that_do_not_support_it_alone():
+    data = reply()
+    data["segments"][0]["claims"] = [
+        claim("Bravo comes first", ("C1", False), ("C2", False))
+    ]
+    data["segments"][1]["claims"] = [claim("Then comes hotel")]
+    case = case_for()
+    counts = judgment_counts(parse_judgment(json.dumps(data), case), case)
+    assert (counts["correct"], counts["grounded"]) == (2, 2)
+    assert (counts["associations"], counts["associations_supporting"]) == (3, 0)
+    assert counts["claims_with_support"] == 0
+
+
+def test_citations_of_one_claim_are_judged_independently():
+    data = reply()
+    data["segments"][0]["claims"] = [
+        claim("Bravo comes first", ("C1", True), ("C2", False))
+    ]
+    data["segments"][1]["claims"] = [claim("Then comes hotel", ("C2", True))]
+    case = case_for()
+    counts = judgment_counts(parse_judgment(json.dumps(data), case), case)
+    assert (counts["associations"], counts["associations_supporting"]) == (4, 2)
+
+
+@pytest.mark.parametrize("correctness", ["contradicted", "unverifiable"])
+@pytest.mark.parametrize("status", ["met", "partial"])
+def test_an_entirely_wrong_answer_earns_no_credit(correctness: str, status: str):
+    data = reply()
+    _claims(data)[0].update(
+        correctness=correctness,
+        grounded=False,
+        citations=[{"citation_id": "C1", "supports": False}],
+    )
+    data["requirements"][0]["status"] = status
+    with pytest.raises(JudgeOutputError, match="credit_without_a_correct_claim"):
+        parse_judgment(json.dumps(data), case_for())
+    data["requirements"][0].update(status="missing", segment_ids=[])
+    counts = judgment_counts(parse_judgment(json.dumps(data), case_for()), case_for())
+    assert (counts["requirements_met"], counts["requirements_missing"]) == (0, 1)
+
+
+def test_a_partly_correct_answer_keeps_partial_credit():
+    data = reply()
+    data["segments"][0]["claims"] = [
+        claim("Bravo", ("C1", True)),
+        claim("comes first", ("C1", False), correctness="contradicted", grounded=False),
+    ]
+    data["requirements"][0]["status"] = "partial"
+    assert parse_judgment(json.dumps(data), case_for())
 
 
 # --- calling -----------------------------------------------------------------------

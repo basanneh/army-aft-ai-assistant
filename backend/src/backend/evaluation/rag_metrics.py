@@ -30,9 +30,12 @@ from typing import Any
 
 from backend.retrieval.__main__ import summarize
 
-METRICS_VERSION = "1.0.0"
+METRICS_VERSION = "1.1.0"
 """Part of every run's identity: change it whenever a formula, the answer
-segmentation or the validation of judgments changes."""
+segmentation or the validation of judgments changes.
+
+1.1.0: groundedness is defined over the combined context, and a requirement
+needs a correct claim for ``partial`` as well as for ``met``."""
 
 OUTCOMES: Mapping[str, str] = {
     "answered": "generated, judged as an answer",
@@ -122,7 +125,7 @@ FORMULAS: Mapping[str, tuple[str, tuple[str, ...], bool, str]] = {
         "grounded",
         ("correct", "contradicted", "unverifiable"),
         True,
-        "claims supported by the supplied context / all claims",
+        "claims supported by the combined supplied context / all claims",
     ),
     "requirement_completeness": (
         "requirements_met",
