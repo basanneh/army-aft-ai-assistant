@@ -20,3 +20,23 @@
   --color-brand-900: #333c1f;
   --color-brand-950: #1a200d;
 }
+
+/* Windows tall enough to keep the header and question input fixed. */
+@custom-variant tall (@media (min-height: 30rem));
+
+@layer base {
+  :focus-visible {
+    outline: 2px solid var(--color-brand-600);
+    outline-offset: 2px;
+  }
+
+  /* Olive on olive would be hard to see. */
+  header :focus-visible {
+    outline-color: var(--color-white);
+  }
+
+  /* The drawer is inside the header but has a white background. */
+  dialog :focus-visible {
+    outline-color: var(--color-brand-600);
+  }
+}

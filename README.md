@@ -22,9 +22,9 @@ structured citations (AFT-023) and a FastAPI endpoint that serves them
 (AFT-024) are implemented for local development. A first end-to-end baseline
 (AFT-040) has been measured on 30 development questions with an automated,
 not human-verified judge.
-It also has an initialized React
-frontend that shows a landing page and does not call the API yet. Other
-application features are not yet implemented.
+It also has a React frontend
+with a responsive application layout (FE-002), which does not accept questions
+or call the API yet. Other application features are not yet implemented.
 
 ## Technology Stack
 
