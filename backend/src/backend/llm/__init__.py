@@ -9,9 +9,10 @@
   with the Anthropic Messages API (AFT-019). Standalone generation, not RAG.
 
 Supported: synchronous, single-response text generation with a separate system
-prompt, ``max_tokens`` and ``temperature`` (0-1). Not supported yet:
-streaming, tool calling, structured output, multimodal input, retries,
-fallback, routing and caching. Ollama follows in AFT-039.
+prompt, ``max_tokens`` and ``temperature`` (0-1), and an optional JSON output
+schema for providers and models that can enforce one (AFT-040). Not supported
+yet: streaming, tool calling, multimodal input, retries, fallback, routing and
+caching. Ollama follows in AFT-039.
 """
 
 from backend.llm.claude import (

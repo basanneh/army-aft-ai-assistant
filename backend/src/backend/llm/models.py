@@ -25,6 +25,7 @@ do not use them for these models.
 
 from __future__ import annotations
 
+import json
 from typing import Annotated, Literal
 
 from pydantic import (
@@ -78,6 +79,17 @@ class _Strict(BaseModel):
     )
 
 
+def _json_object_text(value: str) -> str:
+    error = False
+    try:
+        parsed = json.loads(value)
+    except (ValueError, RecursionError):
+        error = True
+    if error or not isinstance(parsed, dict) or not parsed:
+        raise ValueError("must be the JSON text of a non-empty object")
+    return value
+
+
 class ChatMessage(_Strict):
     """One conversation turn. System instructions are not messages: use
     :attr:`GenerationRequest.system_prompt`."""
@@ -99,6 +111,16 @@ class GenerationRequest(_Strict):
     temperature: float = Field(
         default=DEFAULT_TEMPERATURE, ge=MIN_TEMPERATURE, le=MAX_TEMPERATURE
     )
+    output_schema: Annotated[str, AfterValidator(_json_object_text)] | None = None
+    """Optional JSON Schema, as JSON text, that the response text must follow
+    (AFT-040). Text rather than a dict, so the frozen request stays immutable.
+    ``None`` (the default) is ordinary text generation, exactly as before.
+
+    A provider or model without schema-constrained output must raise
+    :class:`~backend.llm.providers.ProviderRequestError`, never ignore the
+    schema. A schema constrains structure only, not whether the content is
+    true, and a response that stopped early may not follow it: check
+    ``finish_reason``, then parse and validate the text again."""
 
 
 class TokenUsage(_Strict):

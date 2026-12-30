@@ -99,7 +99,9 @@ def test_prompt_identity_is_not_sent_to_the_llm() -> None:
         "system_prompt",
         "max_tokens",
         "temperature",
+        "output_schema",
     }
+    assert built.request.output_schema is None  # generation never sends one
 
 
 def test_generation_settings_preserved() -> None:

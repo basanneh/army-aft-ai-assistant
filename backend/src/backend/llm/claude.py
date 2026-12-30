@@ -6,6 +6,9 @@ structurally. It makes one synchronous, non-streaming Messages API call per
 independent :class:`~backend.llm.models.GenerationResponse`. No SDK type
 crosses the interface.
 
+A request's ``output_schema`` is sent as ``output_config.format`` for models
+that support it and refused before any network call otherwise (AFT-040).
+
 Not supported here: streaming, tool calling, prompt caching, retries, fallback
 and provider routing. The SDK client is built with ``max_retries=0`` and every
 failure is raised as a :class:`~backend.llm.providers.ProviderError`; nothing
@@ -77,6 +80,11 @@ class ClaudeModelCapabilities:
     """False: no sampling parameter is sent; only the default 0.0 is accepted."""
     thinking_type: str
     """Sent as ``thinking={"type": thinking_type}`` (a fresh dict per request)."""
+    effort: str | None = None
+    """Sent as ``output_config.effort``; ``None`` sends nothing."""
+    structured_output: bool = False
+    """True once schema-constrained output (``output_config.format``) has been
+    checked for the model. False: a request with a schema is refused."""
 
 
 CLAUDE_MODELS: Mapping[str, ClaudeModelCapabilities] = MappingProxyType(
@@ -89,6 +97,20 @@ CLAUDE_MODELS: Mapping[str, ClaudeModelCapabilities] = MappingProxyType(
             max_output_tokens=128_000,
             accepts_temperature=False,
             thinking_type="disabled",
+        ),
+        # Claude Sonnet 5.6, the AFT-040 evaluation judge: 128K output;
+        # sampling parameters and prefill return 400; thinking cannot be
+        # disabled ("disabled" returns 400) and counts toward max_tokens;
+        # effort defaults to medium, sent explicitly so runs are reproducible;
+        # output_config.format is supported, and output that never matches the
+        # schema stops with "schema_enforcement_failed" (normalized to
+        # "other"). Checked in the official documentation on 2026-12-30.
+        "claude-sonnet-5-6": ClaudeModelCapabilities(
+            max_output_tokens=128_000,
+            accepts_temperature=False,
+            thinking_type="adaptive",
+            effort="medium",
+            structured_output=True,
         ),
     }
 )
@@ -270,6 +292,11 @@ class ClaudeProvider:
                 "the last message must be a user message (prefill is not supported)",
                 provider=CLAUDE_PROVIDER_ID,
             )
+        if request.output_schema is not None and not caps.structured_output:
+            raise ProviderRequestError(
+                "structured output is not supported for this model",
+                provider=CLAUDE_PROVIDER_ID,
+            )
         params: dict[str, Any] = {
             "model": self._model,
             "max_tokens": request.max_tokens,
@@ -282,6 +309,16 @@ class ClaudeProvider:
         }
         if request.system_prompt is not None:
             params["system"] = request.system_prompt
+        output_config: dict[str, Any] = {}
+        if caps.effort is not None:
+            output_config["effort"] = caps.effort
+        if request.output_schema is not None:
+            output_config["format"] = {
+                "type": "json_schema",
+                "schema": json.loads(request.output_schema),
+            }
+        if output_config:
+            params["output_config"] = output_config
         return params
 
 

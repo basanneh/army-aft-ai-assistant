@@ -19,8 +19,9 @@ citation metadata (AFT-014), and a validated golden dataset schema for
 retrieval evaluation with a 40-question v1 dataset and an evaluation harness
 (AFT-015). Grounded answer generation with Claude (AFT-018 to AFT-022),
 structured citations (AFT-023) and a FastAPI endpoint that serves them
-(AFT-024) are implemented for local development; answer quality has not been
-evaluated yet (AFT-040).
+(AFT-024) are implemented for local development; an end-to-end
+evaluation harness (AFT-040) is implemented, but answer quality has not been
+measured yet.
 It also has an initialized React
 frontend that shows a landing page and does not call the API yet. Other
 application features are not yet implemented.
@@ -77,7 +78,7 @@ application features are not yet implemented.
 │   │   ├── vector_store/   # Schema migrations and vector ingestion (AFT-013)
 │   │   ├── retrieval/      # Semantic retrieval over stored vectors (AFT-014)
 │   │   ├── api/            # FastAPI application: POST /api/v1/ask (AFT-024)
-│   │   ├── evaluation/     # Retrieval evaluation: golden dataset, v1 datasets and evaluation harness (AFT-015)
+│   │   ├── evaluation/     # Retrieval evaluation (AFT-015 to AFT-017) and end-to-end RAG evaluation (AFT-040)
 │   │   └── database.py     # PostgreSQL connectivity check (AFT-012)
 │   ├── tests/              # Pytest suite (synthetic PDF fixtures in conftest.py)
 │   ├── pyproject.toml      # Dependencies and tool configuration (Ruff, Pytest, Coverage)
@@ -6052,7 +6053,7 @@ No paid API calls and no database writes.
 
 **F1 (final diff review):** with an OpenTelemetry tracer configured and `ANTHROPIC_OPEN_TELEMETRY_TRACES_CONTENT_MODE=content` set, the Anthropic SDK recorded questions and evidence in trace spans. No tracer is configured in this project, so nothing was exported. `ClaudeProvider.from_env()` now disables SDK tracing; a regression test covers it and FastAPI's telemetry. Verified with the focused, affected and opt-in runs above, not a new full-suite run.
 
-**The live Claude API has not been exercised** through this endpoint.
+The verification above made no live calls. On 2026-12-29, after the merge, **one** real question was sent over HTTP to the local server with the production configuration: HTTP 200 from `claude-haiku-5-5`, 3,253 input and 70 output tokens. This was a manual check of the success path only. Live error handling and answer quality remain untested.
 
 ### Limitations and remaining deployment requirements
 
@@ -6060,7 +6061,160 @@ No paid API calls and no database writes.
 - Health is liveness only; there is no readiness endpoint. A database that fails after startup shows up as 503 responses.
 - There is no connection pooling: each question opens one database connection.
 - Generation can't be cancelled when a client disconnects.
-- Answer quality, and the provisional settings above, are unevaluated until AFT-040.
+- Answer quality, and the provisional settings above, are unevaluated until the [AFT-040 baseline](#rag-evaluation-aft-040) has been run.
+
+## RAG Evaluation (AFT-040)
+
+Measures the merged AFT-024 pipeline end to end on the 30 frozen development questions: retrieval, supplied context, answer, citations, abstention, failures, latency, tokens and cost.
+
+**Status: the harness is implemented and tested offline. No baseline has been measured, and the judge has not been calibrated.** Both need paid calls, and each paid step (calibration, pilot, rest of the baseline) needs its own approval.
+
+| Part (`backend/src/backend/evaluation/`) | Role |
+|---|---|
+| `rag_baseline.py` | command line, frozen configuration, paid-call checks |
+| `rag_runner.py` | one question at a time through the unchanged `RagService` and `resolve_citations`, then the judge |
+| `judge.py` | versioned rubric `rag_judge@1.0.0`, output schema, strict validation |
+| `rag_metrics.py` | formulas, outcomes, strict success, failure analysis, aggregation |
+| `judge_calibration.py`, `calibration/` | twelve constructed examples, frozen human labels, agreement |
+| `budget.py`, `run_log.py` | cost reservations and call limits; append-only, resumable run log |
+| `rag_report.py`, `rag_simulation.py` | JSON and Markdown reports; simulated providers for offline checks |
+
+### Method
+
+1. The development dataset is accepted only by its SHA-256. There is no split option, and no AFT-040 module uses the holdout loader. (The older schema tests in `test_golden_datasets.py` still read the holdout file; they evaluate nothing.)
+2. Each question runs through the production code with the API's settings: semantic retrieval, K=10, 12,000 context characters, `grounded_answer@1.2.0`, `claude-haiku-5-5`, 1,024 output tokens. Other values are refused.
+3. AFT-015 metrics are calculated twice: over the retrieved chunks and over the chunks that remained after context assembly.
+4. The judge (`claude-sonnet-5-6`, effort `medium`) receives the question, the reference excerpts, the context that was actually supplied and the answer. The generator never receives references.
+5. The judge labels small items; Python does all counting. It never returns a score.
+
+**Reference source.** Correctness and completeness are judged against the requirement labels and excerpts of the AFT-015 dataset. No new reference facts were written.
+
+### What the judge must account for
+
+Code splits the answer into numbered segments and numbers every citation. A reply is refused, never repaired or retried, when a segment, requirement or citation is omitted or duplicated, a quote is not in its segment, a citation is invented or taken from another paragraph, an unresolved citation "supports" a claim, or labels contradict each other. The question then counts as a `judge_failure`.
+
+**A schema guarantees structure, not truth.** Nothing proves that a label is right or that a segment with one listed claim did not hold a second one. `quoted_share` and `segments_without_claims` are recorded per question to help a reviewer find such gaps.
+
+### Formulas
+
+Units: a *claim* is one factual statement in the answer. An *association* is one claim–citation pair, plus every citation that belongs to no claim (never supporting).
+
+| Metric | Formula |
+|---|---|
+| Correctness, verifiable claims | correct / (correct + contradicted) |
+| Correctness, all claims | correct / (correct + contradicted + unverifiable) |
+| Unverifiable rate | unverifiable / all claims |
+| Groundedness | claims supported by the supplied context / all claims |
+| Requirement completeness | met / essential requirements (partial is not met) |
+| Citation support | supporting / all associations |
+| Citation completeness | claims with at least one supporting citation / all claims |
+| Citation validity | unique resolved / unique well-formed source IDs; malformed markers are counted separately |
+
+- **Macro** averages the per-question values; **micro** divides summed numerators by summed denominators. Both are reported with counts.
+- A zero denominator is `null`, never 0. Measured zeros always stay in. Every excluded question is listed with its reason.
+- Unknown token usage is `null`, never 0.
+- Latency (median, P95, sample count) covers the service stages plus citation resolution. It is not HTTP request latency.
+
+**Conditional quality** covers only answers with a valid judgment. **System results** cover every attempted question. **Strict success** needs a completed answer, every essential requirement met, every claim correct and grounded, a supporting citation for every claim, and no unresolved or malformed references. Abstentions and technical failures are never strict successes. A judge failure leaves the result undetermined, so the report gives a lower and an upper bound.
+
+### Outcomes and failure analysis
+
+Every attempted question gets exactly one outcome: `answered`, `partial_answer`, `appropriate_abstention`, `incorrect_abstention`, `application_insufficient_evidence`, `context_budget_exhausted`, `incomplete_output`, `empty_output`, `retrieval_failure`, `provider_failure`, `pipeline_failure`, `judge_failure` or `interrupted`.
+
+- An abstention is *appropriate* only when the supplied context lacked the answer. The publication does answer the question, so it is still an end-to-end failure.
+- Missing citations alone never count as an abstention, and an exhausted context budget is always a failure.
+- An unmet requirement is charged to *generation* when its evidence was supplied, to *context budget loss* when it was retrieved and then dropped, and to a *retrieval miss* otherwise.
+
+### Cost controls
+
+- `--provider` is required. Nothing falls back to a mock.
+- `--provider claude` also needs `--approve-paid-calls` and an explicit cost limit and call limits, and refuses values above the planning ceiling: $4.50, 30 generator calls, 30 judge calls (12 for calibration). **The ceiling is for calibration and baseline together, but each command checks only its own run**, so divide it between them.
+- Before each call the worst case is reserved: input bounded by UTF-8 bytes plus 2,000 tokens at 1.25 × the input price, and all allowed output. A call that could pass the limit is not made. Failed, interrupted or unreported calls stay charged at the full reservation.
+- At most one generator and one judge call per question, without retries. A call that may have been billed is never repeated.
+- The run stops, with a report, on an exhausted limit, Ctrl+C, an authentication or configuration error, or three provider failures in a row.
+- Amounts are estimates from list prices checked on 2026-12-30, not the provider's bill. The byte bound is a conservative assumption because the tokenizer is not public.
+
+### Commands
+
+From `backend/`, with the database variables and the API's `AFT_CHUNK_SET_ID` and `AFT_EMBEDDING_FINGERPRINT` set for `run`:
+
+```bash
+# Offline check of the whole harness: real retrieval, simulated answers and judge
+HF_HUB_OFFLINE=1 uv run --group embeddings \
+  python -m backend.evaluation.rag_baseline run --provider mock
+
+# Calibration, step 1 (no calls, no database): write the label file ...
+uv run python -m backend.evaluation.rag_baseline labels --out ../reports/evaluation/labels.json
+# ... replace every null in it by hand, then freeze it
+uv run python -m backend.evaluation.rag_baseline freeze \
+  --labels ../reports/evaluation/labels.json --labelled-by reviewer-01 \
+  --out ../reports/evaluation/labels.frozen.json
+```
+
+Paid commands (these also need `ANTHROPIC_API_KEY` in the environment). **Run each only after its own approval:**
+
+```bash
+# Calibration, step 2: 12 judge calls
+uv run python -m backend.evaluation.rag_baseline calibrate --provider claude \
+  --frozen-labels ../reports/evaluation/labels.frozen.json \
+  --approve-paid-calls --max-cost-usd 1.65 --max-judge-calls 12
+
+# Pilot: the first 3 questions of the baseline
+HF_HUB_OFFLINE=1 uv run --group embeddings \
+  python -m backend.evaluation.rag_baseline run --provider claude --max-questions 3 \
+  --approve-paid-calls --max-cost-usd 0.60 --max-generator-calls 3 --max-judge-calls 3
+
+# The other 27, continuing the pilot's run. The limits include what the pilot used.
+HF_HUB_OFFLINE=1 uv run --group embeddings \
+  python -m backend.evaluation.rag_baseline run --provider claude \
+  --resume ../reports/evaluation/<the pilot's rag-baseline-*.jsonl> \
+  --approve-paid-calls --max-cost-usd 2.85 --max-generator-calls 30 --max-judge-calls 30
+```
+
+The label file shows each question, supplied context, reference and answer, with the allowed values at the top. Set `grounded` to `null` only for `no_fact` segments. `freeze` names the first missing or invalid label and refuses any other edit. Label before running the judge and before reading `calibration/*.json`, whose `designed_to_test` field says what each example is for. Labels are bound to the calibration run by hash and cannot be edited after freezing, but the code cannot know whether someone looked at judge results first.
+
+Exit codes: 0 finished, 1 error, 2 bad arguments, 3 stopped early with a partial report.
+
+### Run logs and reports
+
+Everything goes to the git-ignored `reports/evaluation/`. A run has one `.jsonl` log, flushed to disk around every call, and a numbered `-report-<n>.json` and `.md` per session. Files are never overwritten. `--resume` needs an identical dataset, collection, settings, models, prompts, rubric and metric version; otherwise it names what changed and asks for a new run. The log and JSON report contain answers, and the log also has the supplied context, so treat them as evaluation data. Application logs hold question IDs and outcomes only.
+
+How to read a report line (made-up numbers): `correctness_all_claims | macro 0.500 | micro 0.250 | 2/8 | scored 2 | judge_failure: 1; zero_denominator: 1` means two questions could be scored, their average is 0.5, two of their eight claims were correct, one question had no valid judgment and one answer made no claims.
+
+### Limitations
+
+- Semantic scores come from one LLM judge and are **not human-verified**. It can be wrong or inconsistent, can be influenced by text it evaluates (escaping reduces prompt injection, it does not prevent it), and may favour answers from its own model family.
+- Twelve calibration examples give an indication, not an error rate. None of them tests prompt injection.
+- No development question is known to be unanswerable from the publication, so that behaviour is not measured.
+- A true statement outside the reference excerpts is `unverifiable` and prevents strict success.
+- Thirty questions, one publication, one run: no confidence intervals.
+- **One process per run log.** There is no lock, so two processes resuming the same log at once could both make, and pay for, the same call.
+- A resume detects changed data, settings, models, prompts and versions. It cannot detect changed evaluation code. **Whoever changes a formula, outcome rule, answer segmentation or judgment validation must raise `METRICS_VERSION`** in `rag_metrics.py`; otherwise an old run could continue under new rules.
+
+### Tests
+
+```bash
+# From backend/: offline
+uv run pytest tests/test_rag_judge.py tests/test_rag_metrics.py tests/test_rag_budget.py \
+  tests/test_rag_runner.py tests/test_rag_baseline_cli.py
+```
+
+`tests/test_rag_evaluation_real.py` is opt-in (`AFT_DB_TESTS=1`, `AFT_EMBEDDING_MODELS=1`): the full command over real retrieval with simulated providers.
+
+### Verification
+
+No paid API calls and no database writes. These results check the harness; they say nothing about answer quality.
+
+| Run | Result |
+|---|---|
+| AFT-040 offline tests | **188 passed** |
+| Branch coverage of the AFT-040 modules, offline tests only | 93–100%, except `rag_baseline.py` at 83%: its database path runs only in the opt-in test |
+| Opt-in real retrieval with simulated providers (AFT-022, AFT-024 and AFT-040) | **8 passed** |
+| Default suite, **run in three parts** | **2,664 passed, 193 skipped**, none failed |
+| Outgoing generator requests compared with `main` before AFT-040 | byte-identical |
+| Ruff lint and format, whitespace checks | passed |
+
+**The default suite was not one uninterrupted run.** Sixty test files ran as two parallel processes. `tests/test_chunking.py` then ran alone, so that the AFT-029 timing assertions were not measured under load; its 82 tests passed. Problems that appear only when all files share one process would not show up. That timing test failed in the AFT-024 full run (10.17 s against a 10 s limit); the test and its limit are unchanged.
 
 ## Frontend
 

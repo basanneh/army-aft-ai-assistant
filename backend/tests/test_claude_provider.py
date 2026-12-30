@@ -21,6 +21,7 @@ import pytest
 
 from backend.llm import (
     CLAUDE_MODELS,
+    DEFAULT_CLAUDE_MODEL,
     ChatMessage,
     ClaudeProvider,
     GenerationRequest,
@@ -273,7 +274,9 @@ def test_timeout_is_sent_per_request() -> None:
 
 
 def test_capability_registry_is_read_only() -> None:
-    assert set(CLAUDE_MODELS) == {"claude-haiku-5-5"}
+    # Sonnet 5.6 is the AFT-040 evaluation judge; the default is unchanged.
+    assert set(CLAUDE_MODELS) == {"claude-haiku-5-5", "claude-sonnet-5-6"}
+    assert DEFAULT_CLAUDE_MODEL == "claude-haiku-5-5"
     with pytest.raises(TypeError):
         CLAUDE_MODELS["other"] = CLAUDE_MODELS["claude-haiku-5-5"]  # type: ignore[index]
     with pytest.raises(AttributeError):
@@ -841,3 +844,34 @@ def test_from_env_sends_only_intended_key_and_headers(
     assert sent.headers["authorization"] == f"Bearer {FAKE_KEY}"
     assert "other-token" not in str(sent.headers)
     assert not [h for h in sent.headers if h.startswith("x-leak")]
+
+
+# --- AFT-040: structured output ---------------------------------------------
+
+
+def test_schema_is_refused_before_network_for_an_unsupported_model() -> None:
+    provider, transport = provider_for()  # the generator's model
+    with pytest.raises(ProviderRequestError, match="structured output"):
+        provider.generate(request(output_schema='{"type": "object"}'))
+    assert transport.requests == []
+
+
+def test_judge_model_request_with_and_without_a_schema() -> None:
+    transport = Transport(ok())
+    provider = ClaudeProvider(client_for(transport), model="claude-sonnet-5-6")
+    provider.generate(request())
+    provider.generate(request(output_schema='{"type": "object"}'))
+    plain, structured = transport.bodies
+    assert plain["output_config"] == {"effort": "medium"}
+    assert structured["output_config"] == {
+        "effort": "medium",
+        "format": {"type": "json_schema", "schema": {"type": "object"}},
+    }
+    assert plain["thinking"] == structured["thinking"] == {"type": "adaptive"}
+
+
+def test_schema_enforcement_failure_is_not_a_normal_stop() -> None:
+    transport = Transport(ok(message_json(stop_reason="schema_enforcement_failed")))
+    provider = ClaudeProvider(client_for(transport), model="claude-sonnet-5-6")
+    response = provider.generate(request(output_schema='{"type": "object"}'))
+    assert response.finish_reason == "other"

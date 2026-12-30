@@ -18,7 +18,7 @@ from backend.llm.models import (
     GenerationResponse,
     TokenUsage,
 )
-from backend.llm.providers import ProviderError
+from backend.llm.providers import ProviderError, ProviderRequestError
 
 MOCK_PROVIDER_ID = "mock"
 DEFAULT_MOCK_TEXT = "Simulated response."
@@ -36,6 +36,10 @@ class MockProvider:
     real providers must not keep or persist prompts this way.
 
     ``usage=None`` simulates a provider that reports no token counts.
+
+    A request with an ``output_schema`` is refused unless ``output_schema=True``
+    is configured. The mock never enforces the schema: ``text`` is returned as
+    configured, so tests can also simulate output that violates it.
     """
 
     def __init__(
@@ -47,6 +51,7 @@ class MockProvider:
         finish_reason: FinishReason = "stop",
         latency_ms: float = 0.0,
         error: ProviderError | None = None,
+        output_schema: bool = False,
     ) -> None:
         if error is not None and not isinstance(error, ProviderError):
             raise TypeError("error must be a ProviderError")
@@ -60,12 +65,18 @@ class MockProvider:
             latency_ms=latency_ms,
         )
         self._error = error
+        self._output_schema = output_schema
         self.call_count = 0
         self.requests: list[GenerationRequest] = []
 
     def generate(self, request: GenerationRequest) -> GenerationResponse:
         if not isinstance(request, GenerationRequest):
             raise TypeError("request must be a GenerationRequest")
+        if request.output_schema is not None and not self._output_schema:
+            raise ProviderRequestError(
+                "structured output is not supported by this provider",
+                provider=MOCK_PROVIDER_ID,
+            )
         self.call_count += 1
         self.requests.append(request)
         if self._error is not None:
