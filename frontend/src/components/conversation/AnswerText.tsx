@@ -37,7 +37,9 @@ export function AnswerText({
             onClick={(event) => {
               onOpenSource(sourceId, event.currentTarget);
             }}
-            className="cursor-pointer rounded-sm font-medium text-brand-700 underline underline-offset-2 select-text hover:bg-brand-100"
+            // `focus`, not `focus-visible`: "Back to answer" returns here, and
+            // after a click, too, it must show which reference was used.
+            className="cursor-pointer rounded-sm font-medium text-brand-700 underline underline-offset-2 select-text hover:bg-brand-100 focus:outline-2 focus:outline-offset-2 focus:outline-brand-600"
           >
             {text}
           </button>

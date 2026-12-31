@@ -253,8 +253,11 @@ language model. That is why they are labelled as demonstrations.
   latest one is made when the menu closes.
 - **Scrolling:** `useFollowConversation` keeps the newest message in view unless
   the user scrolls away from it. Only scrolling counts as leaving: a question box,
-  error message or window that changes size does not. Opening technical details
-  counts too: the user is reading there. The user's own question
+  error message or window that changes size does not. Opening or closing technical
+  details counts too, however it happens: the user is reading there. Browser
+  find-in-page opens them without a click, so the hook watches the `open`
+  attribute. In Chrome the resize observer then runs before the mutation
+  observer, so it collects waiting changes itself. The user's own question
   always scrolls into view, from its start if it does not fit together with its
   placeholder. A reply too tall for the window also shows from its start.
 - **Question box height:** CSS `field-sizing` where supported. `useAutoHeight`
@@ -360,13 +363,16 @@ from a mock language model.
 - **Focus:** a reference is a button, not a link, because the URL hash selects the
   view. It moves focus to the card. **Back to answer** returns to the reference
   that was used last for that source, or to the first one if none was used or
-  About was visited since.
+  About was visited since. Both show an outline on any focus, not only after a key
+  press, so that mouse and touch users can see where they are.
 - **Missing metadata** is shown as "Not recorded". An empty page label counts as
   missing, and another page's label is never used instead.
 - **Provenance:** `chunked-source` means that the stored text matched the processed
   file it was made from, not the PDF. The technical details say so.
 - **Not available:** the API sends neither the passage text nor a link to the PDF.
-- **Scrolling:** opening or closing technical details does not move the user.
+- **Scrolling:** opening or closing technical details does not move the user. The
+  unit tests simulate find-in-page. The real one was checked once, with Ctrl+F in
+  Chrome 158 and Firefox 162's own find command. Safari was not checked.
 
 ## Environment configuration
 

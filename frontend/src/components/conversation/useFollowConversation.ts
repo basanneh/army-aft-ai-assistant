@@ -61,9 +61,9 @@ function scrollToEnd(): void {
  *   grows, a user at the end stays at the end.
  * - Opening or closing a message's details does not move the user.
  *
- * The user's intent comes from scrolling and from opening details only. When a size change makes the
- * browser move the scroll position, its scroll event can arrive before or after
- * the resize observer runs. Neither order counts as intent.
+ * The user's intent comes from scrolling and from opening details only. When a
+ * size change makes the browser move the scroll position, its scroll event can
+ * arrive before or after the resize observer runs. Neither order counts as intent.
  */
 export function useFollowConversation(
   itemRef: RefObject<HTMLElement | null>,
@@ -95,14 +95,19 @@ export function useFollowConversation(
       position.following = position.holdEnd = position.atEnd;
     };
     // Opening or closing details is the user reading there: stay, and decide
-    // by the new position, as after scrolling. A key press also sends a click.
+    // by the new position, as after scrolling. Not every way sends a click: the
+    // browser's find-in-page opens details that contain a match.
     let toggled = false;
-    const onClick = ({ target }: MouseEvent) => {
-      if (!(target instanceof Element) || !target.closest("summary")) return;
+    const onToggle = (changes: MutationRecord[]) => {
+      if (changes.length === 0) return;
       toggled = true;
       position.holdEnd = false;
     };
+    const detailsObserver = new MutationObserver(onToggle);
     const observer = new ResizeObserver(() => {
+      // Chrome's find-in-page opens details while rendering, and then this runs
+      // before the mutation observer. Its changes are already waiting.
+      onToggle(detailsObserver.takeRecords());
       if (position.holdEnd) scrollToEnd();
       measure(position);
       if (toggled) position.following = position.holdEnd = position.atEnd;
@@ -111,16 +116,22 @@ export function useFollowConversation(
 
     // Captured, because an element's scroll events do not bubble.
     document.addEventListener("scroll", onScroll, { capture: true });
-    document.addEventListener("click", onClick, { capture: true });
     const region = document.getElementById(CONTENT_ID);
     if (region !== null) observer.observe(region);
     // On short windows the page grows instead of the region shrinking.
     observer.observe(document.body);
     const list = itemRef.current?.parentElement;
-    if (list) observer.observe(list);
+    if (list) {
+      observer.observe(list);
+      // Only `details` in messages: nothing else in there has this attribute.
+      detailsObserver.observe(list, {
+        subtree: true,
+        attributeFilter: ["open"],
+      });
+    }
     return () => {
       document.removeEventListener("scroll", onScroll, { capture: true });
-      document.removeEventListener("click", onClick, { capture: true });
+      detailsObserver.disconnect();
       observer.disconnect();
     };
   }, [itemRef]);

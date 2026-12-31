@@ -96,6 +96,16 @@ describe("references", () => {
     }
   });
 
+  // jsdom has no styles. That the outline is drawn was checked in browsers.
+  it("show their outline on any focus, as sources do", async () => {
+    await show(REPEATED);
+    const outline = /(^| )focus:outline-2 .*focus:outline-brand-600/;
+    for (const button of references(2)) {
+      expect(button.className).toMatch(outline);
+    }
+    expect(card(2).className).toMatch(outline);
+  });
+
   it("remember the place for each source separately", async () => {
     await show(REPEATED);
     fireEvent.click(nth(references(2), 1));
