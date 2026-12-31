@@ -17,6 +17,11 @@ function isPythonWhitespace(character: string): boolean {
   );
 }
 
+/** Whether the API would call `text` blank. */
+export function isBlank(text: string): boolean {
+  return Array.from(text).every(isPythonWhitespace);
+}
+
 /**
  * Checks a question against the API's documented rules, without changing it.
  *
@@ -26,7 +31,7 @@ function isPythonWhitespace(character: string): boolean {
 export function checkQuestion(text: string): QuestionProblem | null {
   if (/\p{Surrogate}/u.test(text)) return "invalid_characters";
   if (countCharacters(text) > MAX_QUESTION_CHARS) return "too_long";
-  if (Array.from(text).every(isPythonWhitespace)) return "blank";
+  if (isBlank(text)) return "blank";
   if (text.includes("\0")) return "invalid_characters";
   return null;
 }

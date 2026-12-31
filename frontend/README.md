@@ -3,11 +3,11 @@
 The browser client for the Army Fitness AI Assistant: a single-page React
 application written in TypeScript, built with Vite and styled with Tailwind CSS.
 
-**Current status (FE-003):** the chat interface works with **simulated replies**.
-It does not call the API or a language model, and every reply is labelled
-"Demonstration, not Army guidance". There is no authentication, persistence or
-backend connection yet. The interface states that the application is unofficial
-and limited to ATP 7-22.02.
+**Current status (FE-004):** the chat sends each question to the backend API and
+shows its answer. Each question is answered independently, without conversation
+memory. Source details are not shown yet (FE-005). There is no authentication,
+persistence or streaming. The interface states that the application is
+unofficial and limited to ATP 7-22.02.
 
 > This is an independent project. It is not an official U.S. Army application and
 > is not affiliated with or endorsed by the U.S. Army or the Department of Defense.
@@ -67,6 +67,23 @@ npm ci
 equivalent of `uv sync --locked`). Commit `package-lock.json` whenever
 dependencies change, and use `npm install <package>` only to add or upgrade one.
 
+## Running with the API
+
+The page calls `/api/v1/ask` on its own origin. In development, Vite forwards
+`/api/` to FastAPI, so the browser never makes a cross-origin request and the API
+needs no CORS settings.
+
+1. Start the backend on port 8000. See "HTTP API" in the
+   [root README](../README.md#http-api-aft-024).
+2. Run `npm run dev` and open <http://localhost:5173>.
+
+> **Every question costs money.** The backend calls the paid Claude API. It has no
+> mock mode, and the frontend never falls back to simulated replies.
+
+If the backend is not running, asking a question shows "The assistant could not
+be reached". To use another address, set `AFT_API_PROXY_TARGET`
+([Environment configuration](#environment-configuration)).
+
 ## Commands
 
 All commands run from `frontend/`.
@@ -90,8 +107,23 @@ npm run build     # writes dist/ (git-ignored)
 npm run preview   # serves dist/ locally to check the production build
 ```
 
-`dist/` is a static site (HTML, JavaScript and CSS) that any static file host
-can serve.
+`dist/` is a static site (HTML, JavaScript and CSS) `dist/` is a static site (HTML, JavaScript and CSS). Vite's proxy is not part of
+it, so production needs its own routing.
+
+### Production routing requirements
+
+Nothing is deployed yet. A deployment must:
+
+- serve `dist/` and `/api/` from **one origin**, over HTTPS;
+- forward `/api/` to FastAPI **with the path unchanged** (`/api/v1/ask`);
+- leave `/api/` out of any rule that returns `index.html` for unknown paths.
+  Otherwise the page gets HTML with status 200 and reports an unreadable response;
+- wait **longer than 60 seconds** for a response, so that the proxy does not give
+  up before the browser does;
+- keep all credentials in the backend's environment.
+
+> **Do not expose it publicly yet.** The API has no authentication and no limit per
+> user, and every question costs money. Both must be solved first.
 
 ### Third-party license notices
 
@@ -129,11 +161,13 @@ text, rather than by CSS classes.
   `toBeInTheDocument()` and cleans up after each test.
 - Tests import `describe`, `it`, `expect` and `vi` from `vitest` explicitly;
   there are no global test functions.
-- Tests need no backend or network. The application tests assert that `fetch`
-  is never called.
+- Tests need no backend or network: `fetch` is replaced where it is used.
+- `src/test/askResponses.ts` has one valid response for each RAG status. They are
+  placeholders, not guidance. If the API's contract changes, change them, the
+  types and the parser together: nothing generates them from the backend.
 - jsdom does not calculate layout, and it has no modal dialogs or `matchMedia`.
   `setup.ts` adds minimal stand-ins, so these tests do **not** prove responsive
-  layout, scrolling, focus trapping or Escape. For FE-002 and FE-003 those were
+  layout, scrolling, focus trapping or Escape. For FE-002 to FE-004 those were
   checked once in headless Chrome. Question box height, scrolling and
   announcements were also checked in headless Firefox 162, with `field-sizing` on
   and switched off; Firefox 128 itself was not tested. Repeatable browser tests with Playwright are
@@ -142,6 +176,13 @@ text, rather than by CSS classes.
   and Chrome's accessibility tree was checked with the menu open and closed. That
   does not show what a screen reader says. Verification with one is deferred to
   FE-006.
+- **One browser check failed once, cause unknown.** In FE-004's one-off Chrome
+  checks of the production build, the About page check at 1440 × 900 failed on the
+  first page load while other browser checks were running. It tests for sideways
+  scrolling and for the page's wording together, and did not record which one
+  failed. It passed in two later full runs and six separate loads. FE-006 must
+  investigate it: check the two separately, on a first load and under load, and do
+  not hide it with automatic test retries.
 - **The IME tests use simulated key events.** They check the code's rule for not
   sending while text is being composed. They are not verification in real Safari,
   with a real input method, or with a mobile keyboard.
@@ -183,9 +224,12 @@ These FE-002 screenshots show the frame, from before chat was enabled.
 
 ## Chat
 
-| Desktop                                                                         | Mobile                                                                        | Waiting                                                               | Failed                                                                               |
-| ------------------------------------------------------------------------------- | ----------------------------------------------------------------------------- | --------------------------------------------------------------------- | ------------------------------------------------------------------------------------ |
-| ![Conversation on desktop](../docs/screenshots/fe-003-desktop-conversation.png) | ![Conversation on mobile](../docs/screenshots/fe-003-mobile-conversation.png) | ![Waiting for a reply](../docs/screenshots/fe-003-mobile-loading.png) | ![Failed reply with a Try again button](../docs/screenshots/fe-003-mobile-error.png) |
+| Desktop                                                                         | Mobile                                                                        | No complete answer                                                                               | API not reachable                                                                            |
+| ------------------------------------------------------------------------------- | ----------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------- |
+| ![Conversation on desktop](../docs/screenshots/fe-004-desktop-conversation.png) | ![Conversation on mobile](../docs/screenshots/fe-004-mobile-conversation.png) | ![Incomplete reply and a search without results](../docs/screenshots/fe-004-mobile-outcomes.png) | ![Failed request with a Try again button](../docs/screenshots/fe-004-mobile-unreachable.png) |
+
+The replies above come from the real API and real retrieval, but from a mock
+language model. That is why they are labelled as demonstrations.
 
 - **State:** `useConversation` runs in `App`, above the views, so visiting About
   keeps the messages, the draft and a request in progress. Everything is in
@@ -196,10 +240,10 @@ These FE-002 screenshots show the frame, from before chat was enabled.
 - **Answer service:** `App` takes an `AnswerService`
   ([`src/chat/answerService.ts`](src/chat/answerService.ts)). It receives one
   question and an `AbortSignal`, never earlier messages, because the API has no
-  conversation memory.
+  conversation memory. The default is `createApiAnswerService`.
 - **One request at a time:** sending and retrying are both blocked while a
   request is pending. Retries happen only when the user presses **Try again**.
-- **Cancellation:** unmounting the app aborts the request. That is not a failure,
+- **Cancellation:** unmounting or reloading the app aborts the request. That is not a failure,
   and a reply that still arrives is ignored. There is no cancel button.
 - **Announcements:** `AppShell` holds the only status live region. It stays
   mounted in both views, so a reply that arrives while About is open is
@@ -216,10 +260,68 @@ These FE-002 screenshots show the frame, from before chat was enabled.
   does the same in browsers without it, such as Firefox 128. The minimum and
   maximum heights are CSS in both cases.
 
-**To see the error state,** ask exactly `/demo-error`. Only the simulated service
-([`src/chat/demoAnswerService.ts`](src/chat/demoAnswerService.ts)) knows this
-phrase. FE-004's API client must not include it: there it is an ordinary
-question.
+**Demonstration service:** `createDemoAnswerService`
+([`src/chat/demoAnswerService.ts`](src/chat/demoAnswerService.ts)) simulates
+replies for working on the interface without a backend. The application never
+uses it by itself, and it is not in the production bundle. Pass it to `App` to use
+it. Only this service treats the question `/demo-error` as a request to fail; for
+the API it is an ordinary question.
+
+### API client
+
+```text
+useConversation → ApiAnswerService → askQuestion → fetch POST /api/v1/ask
+                                          └→ parseAskResponse (validation)
+```
+
+- **Types** ([`src/api/types.ts`](src/api/types.ts)) mirror
+  `backend/src/backend/api/schemas.py`, with the same field names.
+- **Validation** ([`src/api/parse.ts`](src/api/parse.ts)): TypeScript types do not
+  exist when the program runs, so every response is checked, as Pydantic does in
+  the backend. First each field, then the rules between fields: for example,
+  which fields each `rag_status` allows, and that every citation's offsets point
+  at its own `[Source N]` marker. A response that breaks a rule is not shown.
+  Unknown extra fields are ignored. Missing metadata stays `null`.
+- **For FE-005:** a completed message keeps the whole validated `response`.
+  Marker offsets count Unicode code points, so use `Array.from(answer)`, not
+  string indexes.
+
+A successful request (HTTP 200) is not always an answer:
+
+| `rag_status`               | Shown                                                                     | Try again       |
+| -------------------------- | ------------------------------------------------------------------------- | --------------- |
+| `generated`                | The answer                                                                | No              |
+| `incomplete`               | The partial text and a notice that it stopped early                       | Only if no text |
+| `empty_output`             | No answer was produced                                                    | Yes             |
+| `insufficient_evidence`    | The search returned no passages; the publication may still have an answer | No              |
+| `context_budget_exhausted` | A server limit prevented an answer; not the question's fault              | No              |
+
+`insufficient_evidence` means only that retrieval returned nothing, which is rare.
+If the model itself writes that the passages do not answer the question, the API
+reports `generated`, and that text is shown like any other answer.
+
+| Failure                                                | Shown                             | Try again |
+| ------------------------------------------------------ | --------------------------------- | --------- |
+| 422                                                    | Why the question was not accepted | No        |
+| 500, and other statuses                                | A problem with the assistant      | Yes       |
+| 502 `provider_error`                                   | Unusable language model response  | Yes       |
+| 503                                                    | Busy, search or model unavailable | Yes       |
+| 504, or no response within 60 seconds                  | Took too long                     | Yes       |
+| Network failure, or a 5xx that is not the API's own    | Could not be reached              | Yes       |
+| Malformed JSON, or a response that breaks the contract | A response that cannot be read    | Yes       |
+
+- **After a 422** the question returns to the question box to be corrected. It
+  replaces an empty or whitespace-only draft, but never a question the user has
+  already begun, and it is not sent again until the user sends it.
+- **Only the application's own messages are shown,** never the server's error text
+  or an exception's. Answers are always plain text.
+- **Nothing is retried automatically,** and a failure is never replaced by a
+  simulated reply.
+
+> **A timeout or cancellation does not stop the server.** It only stops this page
+> from waiting. The backend may still finish the answer, and **the Claude call may
+> still be charged**. Pressing **Try again** sends a new question, which can cost a
+> second time.
 
 ### Question rules
 
@@ -227,14 +329,13 @@ question.
 before sending: 1 to 1,000 characters, not blank, no NUL or broken Unicode. It
 counts Unicode code points, as the API does, so an emoji such as 😀 is one
 character. The question is sent unchanged. Only the server can check the API's
-512-token limit, so FE-004 must show that error.
+512-token limit, so that error arrives as a 422.
 
-### Where later stories connect
+### Where FE-005 connects
 
-| Story            | Connection point                                                                                                                                                                                                                                                                                              |
-| ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| FE-004 API       | Implement `AnswerService` with `demonstration: false` and pass it to `App`. That removes the demonstration labels, but the text about simulated replies in `AboutView` must be changed by hand. The API sends no CORS headers, so the browser needs a development proxy or a backend change. Not decided yet. |
-| FE-005 citations | Citations can render inside `AssistantMessage`, below the text. `Answer` needs the citation fields.                                                                                                                                                                                                           |
+Citations can render inside `AssistantMessage`, below the text, from
+`message.response`. The About page says that source details are not shown yet;
+change that too.
 
 ## Environment configuration
 
@@ -242,9 +343,11 @@ Copy [`.env.example`](.env.example) to `.env.local` and adjust the values.
 `.env.local` and every other `.env.*` file are git-ignored; only `.env.example`
 is committed.
 
-| Variable            | Purpose                                                                                                                     |
-| ------------------- | --------------------------------------------------------------------------------------------------------------------------- |
-| `VITE_API_BASE_URL` | Base URL of the backend API. **Placeholder only:** nothing reads it yet. Backend integration is planned for a future story. |
+| Variable               | Purpose                                                                                                                          |
+| ---------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
+| `AFT_API_PROXY_TARGET` | Where `npm run dev` and `npm run preview` forward `/api/`. Default `http://127.0.0.1:8000`. Never sent to the browser. Optional. |
+
+The browser code reads no variables, and the frontend needs no credentials.
 
 > **Warning: `VITE_` variables are public.** Vite embeds every `VITE_`-prefixed
 > variable into the JavaScript bundle sent to the browser, where anyone can read
@@ -323,14 +426,15 @@ frontend/
 ├── tsconfig.json           # References the two configurations below
 ├── tsconfig.app.json       # Strict TypeScript for src/ (browser and tests)
 ├── tsconfig.node.json      # Strict TypeScript for vite.config.ts (Node.js)
-├── vite.config.ts          # Vite plugins (React, Tailwind) and Vitest settings
+├── vite.config.ts          # Vite plugins, API proxy and Vitest settings
 └── src/
     ├── main.tsx            # Mounts <App /> into #root
     ├── App.tsx             # Chooses the view and sets the page title
     ├── navigation.ts       # Destinations and the current view (URL hash)
     ├── publication.ts      # The publication named in the interface
     ├── index.css           # Tailwind import, brand colors, focus styles
-    ├── chat/               # Messages, state, question rules, answer service
+    ├── api/                # API types, response validation, client
+    ├── chat/               # Messages, state, outcomes, answer services
     ├── views/              # AssistantView, AboutView
     ├── components/
     │   ├── layout/         # AppShell, AppHeader, Sidebar, MobileNav, ...
@@ -351,4 +455,8 @@ Generated and ignored: `node_modules/`, `dist/`, `coverage/` and `*.tsbuildinfo`
 - **TypeScript is pinned to 6.0.x.** TypeScript 7 is available, but
   `typescript-eslint` 8 supports only TypeScript below 6.1. Upgrade when
   `typescript-eslint` supports TypeScript 7.
+- **Real Claude answers have not been tried in the interface.** FE-004 was checked
+  with the real API and retrieval but a mock language model.
+- **The contract is copied by hand.** A backend change that breaks it shows up as
+  an unreadable response, not as a build error.
 - **No favicon:** deliberately empty, since the project uses no logos or insignia.

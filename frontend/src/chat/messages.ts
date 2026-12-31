@@ -1,3 +1,7 @@
+import type { AskResponse } from "../api/types.ts";
+import type { Answer } from "./answerService.ts";
+import type { FailureReason } from "./failures.ts";
+
 export interface UserMessage {
   id: number;
   role: "user";
@@ -16,8 +20,8 @@ interface AssistantMessageBase {
 export type AssistantMessage = AssistantMessageBase &
   (
     | { status: "pending" }
-    | { status: "complete"; text: string }
-    | { status: "failed" }
+    | { status: "complete"; text: string; response: AskResponse | null }
+    | { status: "failed"; reason: FailureReason }
     | { status: "cancelled" }
   );
 
@@ -37,8 +41,8 @@ export const EMPTY_CONVERSATION: Conversation = {
 export type ConversationAction =
   | { type: "asked"; id: number; question: string; demonstration: boolean }
   | { type: "retried"; id: number; demonstration: boolean }
-  | { type: "answered"; id: number; text: string }
-  | { type: "failed"; id: number }
+  | { type: "answered"; id: number; answer: Answer }
+  | { type: "failed"; id: number; reason: FailureReason }
   | { type: "cancelled"; id: number };
 
 function replaceAssistant(
@@ -91,9 +95,25 @@ export function conversationReducer(
       return replaceAssistant(conversation, id, (message) => ({
         ...message,
         status: "complete",
-        text: action.text,
+        text: action.answer.text,
+        response: action.answer.response,
+        // A backend running its own mock model is a demonstration too.
+        demonstration:
+          message.demonstration || action.answer.response?.provider === "mock",
       }));
     case "failed":
+      return replaceAssistant(
+        conversation,
+        id,
+        ({ question, demonstration }) => ({
+          id,
+          role: "assistant",
+          question,
+          demonstration,
+          status: "failed",
+          reason: action.reason,
+        }),
+      );
     case "cancelled":
       return replaceAssistant(
         conversation,
@@ -103,7 +123,7 @@ export function conversationReducer(
           role: "assistant",
           question,
           demonstration,
-          status: action.type,
+          status: "cancelled",
         }),
       );
   }

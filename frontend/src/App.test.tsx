@@ -121,14 +121,14 @@ describe("application", () => {
     expect(window.location.hash).toBe("#/about");
   });
 
-  it("enables the composer and says that replies are simulated", () => {
+  it("enables the composer and warns about AI answers", () => {
     render(<App />);
     const form = screen.getByRole("form", { name: "Ask a question" });
 
     const input = within(form).getByRole("textbox", { name: "Your question" });
     expect(input).toBeEnabled();
     expect(input).toHaveAccessibleDescription(
-      "Replies are simulated, not Army guidance.",
+      "AI answers can be wrong. Do not enter personal or sensitive information.",
     );
   });
 
@@ -138,7 +138,22 @@ describe("application", () => {
     expect(container.querySelectorAll("img, svg, picture")).toHaveLength(0);
   });
 
-  it("does not contact a backend", () => {
+  it("explains on About how questions are handled", () => {
+    goTo("#/about");
+    render(<App />);
+
+    expect(
+      screen.getByRole("region", { name: "Current status" }),
+    ).toHaveTextContent(/does not know your earlier questions/);
+    expect(
+      screen.getByRole("region", { name: "Your questions" }),
+    ).toHaveTextContent(/Claude, an AI model from Anthropic/);
+    expect(screen.getByRole("main")).not.toHaveTextContent(
+      /simulated|demonstration/i,
+    );
+  });
+
+  it("does not contact the API until a question is asked", () => {
     const fetchSpy = vi.spyOn(globalThis, "fetch");
 
     render(<App />);

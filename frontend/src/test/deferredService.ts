@@ -1,11 +1,12 @@
 import { act } from "@testing-library/react";
+import type { AskResponse } from "../api/types.ts";
 import type { Answer, AnswerService } from "../chat/answerService.ts";
 
 interface Call {
   question: string;
   signal: AbortSignal;
   /** Settle the request and let React update. */
-  answer: (text: string) => Promise<void>;
+  answer: (text: string, response?: AskResponse) => Promise<void>;
   fail: (error?: Error) => Promise<void>;
 }
 
@@ -29,9 +30,9 @@ export function createDeferredService(demonstration = true) {
       calls.push({
         question,
         signal,
-        answer: (text) =>
+        answer: (text, response) =>
           settle(() => {
-            resolve({ text });
+            resolve({ text, response: response ?? null });
           }),
         fail: (error = new Error("SECRET DETAIL")) =>
           settle(() => {
