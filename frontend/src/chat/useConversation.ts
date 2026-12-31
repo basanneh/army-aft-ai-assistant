@@ -8,7 +8,7 @@ import {
 } from "./messages.ts";
 import { AnswerError, needsNewQuestion } from "./failures.ts";
 import { describeOutcome } from "./outcomes.ts";
-import { checkQuestion } from "./question.ts";
+import { checkQuestion, isBlank } from "./question.ts";
 
 export interface ConversationControls {
   messages: readonly Message[];
@@ -71,7 +71,9 @@ export function useConversation(service: AnswerService): ConversationControls {
       const reason = error instanceof AnswerError ? error.reason : "unknown";
       dispatch({ type: "failed", id, reason });
       // Give the question back to be corrected, unless another was begun.
-      if (needsNewQuestion(reason)) setDraft((now) => now || question);
+      if (needsNewQuestion(reason)) {
+        setDraft((now) => (isBlank(now) ? question : now));
+      }
     }
     current.current = null;
   }

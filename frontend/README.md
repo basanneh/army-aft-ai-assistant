@@ -310,8 +310,9 @@ reports `generated`, and that text is shown like any other answer.
 | Network failure, or a 5xx that is not the API's own    | Could not be reached              | Yes       |
 | Malformed JSON, or a response that breaks the contract | A response that cannot be read    | Yes       |
 
-- **After a 422** the question returns to the question box to be corrected, unless
-  the user has already begun another.
+- **After a 422** the question returns to the question box to be corrected. It
+  replaces an empty or whitespace-only draft, but never a question the user has
+  already begun, and it is not sent again until the user sends it.
 - **Only the application's own messages are shown,** never the server's error text
   or an exception's. Answers are always plain text.
 - **Nothing is retried automatically,** and a failure is never replaced by a

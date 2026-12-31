@@ -25,8 +25,10 @@ const items = () =>
   within(screen.getByRole("region", { name: "Conversation" })).queryAllByRole(
     "listitem",
   );
+const type = (value: string) =>
+  fireEvent.change(input(), { target: { value } });
 function ask(question: string) {
-  fireEvent.change(input(), { target: { value: question } });
+  type(question);
   fireEvent.keyDown(input(), { key: "Enter", keyCode: 13 });
 }
 
@@ -104,6 +106,28 @@ describe("the application's own service", () => {
 
     expect(items()[1]).toHaveTextContent(FAILURE_MESSAGES.model_error);
     expect(document.body).not.toHaveTextContent(/VENDOR TEXT|REQUEST-ID/);
+  });
+
+  it("gives a question back after a 422, over a blank draft, without resending", async () => {
+    render(<App />);
+    respond(
+      {
+        error: {
+          code: "invalid_request",
+          message: "The request is invalid.",
+          request_id: "0",
+          details: [{ field: "question", code: "too_long" }],
+        },
+      },
+      422,
+    );
+    ask("Bad question");
+    type(" \n");
+    await act(() => new Promise((resolve) => setTimeout(resolve, 50)));
+
+    expect(input()).toHaveValue("Bad question");
+    expect(items()).toHaveLength(2);
+    expect(fetchMock).toHaveBeenCalledOnce();
   });
 
   it("treats the demonstration's error phrase as a question", async () => {
@@ -255,13 +279,44 @@ describe("a rejected question", () => {
     expect(items()[3]).toHaveTextContent(GENERATED.answer);
   });
 
-  it("does not replace a question begun in the meantime", async () => {
-    const { call } = setUp();
-    ask("Bad question");
-    fireEvent.change(input(), { target: { value: "Another" } });
-    await call(0).fail(new AnswerError("question_too_long"));
-    expect(input()).toHaveValue("Another");
-  });
+  const BLANK: [string, string][] = [
+    ["empty", ""],
+    ["spaces", "   "],
+    ["a tab", "\t"],
+    ["newlines", "\n\n"],
+    ["mixed whitespace", " \t\n \u00a0\n"],
+  ];
+
+  it.each(BLANK)(
+    "returns unchanged if the box holds only: %s",
+    async (_name, draft) => {
+      const { calls, call } = setUp();
+      const question = "  Bad\nquestion ";
+      ask(question);
+      type(draft);
+      await call(0).fail(new AnswerError("question_too_long"));
+
+      expect(input()).toHaveValue(question);
+      // Only given back: not sent again, and not added to the conversation.
+      await act(() => new Promise((resolve) => setTimeout(resolve, 50)));
+      expect(calls).toHaveLength(1);
+      expect(items()).toHaveLength(2);
+    },
+  );
+
+  it.each(["Another", "  Another\n\tone ", "a", "?"])(
+    "leaves a question begun in the meantime exactly as it is: %j",
+    async (draft) => {
+      const { calls, call } = setUp();
+      ask("Bad question");
+      type(draft);
+      await call(0).fail(new AnswerError("question_too_long"));
+
+      expect(input()).toHaveValue(draft);
+      expect(calls).toHaveLength(1);
+      expect(items()).toHaveLength(2);
+    },
+  );
 });
 
 it.each(
@@ -283,5 +338,18 @@ it.each(
     expect(retry()).not.toBeNull();
     expect(input()).toHaveValue("");
     expect(calls).toHaveLength(1);
+  },
+);
+
+it.each(["", " \n", "Another"])(
+  "leaves the draft %j alone after a failure that is not a 422",
+  async (draft) => {
+    const { call } = setUp();
+    ask("Question");
+    type(draft);
+    await call(0).fail(new AnswerError("unreachable"));
+
+    expect(input()).toHaveValue(draft);
+    expect(retry()).not.toBeNull();
   },
 );
