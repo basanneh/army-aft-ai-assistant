@@ -26,7 +26,7 @@ function App({ answerService = demoAnswerService }: AppProps) {
   }, [currentView]);
 
   return (
-    <AppShell currentView={currentView}>
+    <AppShell currentView={currentView} status={conversation.status}>
       {currentView === "about" ? (
         <AboutView />
       ) : (

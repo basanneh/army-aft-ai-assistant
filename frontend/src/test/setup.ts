@@ -22,6 +22,8 @@ HTMLDialogElement.prototype.close = function () {
   this.open = false;
   const opener = openedFrom.get(this);
   if (opener instanceof HTMLElement) opener.focus();
+  // Browsers send this later, as a separate task.
+  queueMicrotask(() => this.dispatchEvent(new Event("close")));
 };
 window.matchMedia = (query) =>
   Object.assign(new EventTarget(), {
@@ -34,3 +36,10 @@ window.matchMedia = (query) =>
 
 // jsdom does not lay out or scroll. Scrolling is checked in a real browser.
 Element.prototype.scrollIntoView = () => undefined;
+window.ResizeObserver = class {
+  observe = () => undefined;
+  unobserve = () => undefined;
+  disconnect = () => undefined;
+};
+// As in current browsers. Tests of the fallback override it.
+CSS.supports = () => true;

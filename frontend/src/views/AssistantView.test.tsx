@@ -242,6 +242,29 @@ describe("navigation", () => {
     expect(screen.getByRole("region", { name: "Conversation" })).toHaveFocus();
   });
 
+  it.each([
+    ["success", "Demonstration reply received."],
+    ["failure", "The request failed. You can try again."],
+  ])("announces a %s that arrives while About is open", async (kind, text) => {
+    const { call } = setUp();
+    const region = status();
+    expect(region).toBeEmptyDOMElement();
+    type("Question");
+    press();
+    goTo("#/about");
+    expect(status()).toHaveTextContent("Waiting for a reply…");
+
+    await (kind === "success"
+      ? call(0).answer("The whole reply")
+      : call(0).fail());
+
+    // The same element throughout, or screen readers would miss the change.
+    expect(status()).toBe(region);
+    expect(region.textContent).toBe(text);
+    goTo("#/");
+    expect(status()).toBe(region);
+  });
+
   it("still shows the request as pending on return", () => {
     setUp();
     type("Question");
@@ -251,6 +274,95 @@ describe("navigation", () => {
 
     expect(status()).toHaveTextContent("Waiting for a reply…");
     expect(askButton()).toHaveAttribute("aria-disabled", "true");
+  });
+});
+
+describe("announcements while the menu is open", () => {
+  const openMenu = () => {
+    const menu = screen.getByRole("button", { name: "Menu" });
+    menu.focus();
+    fireEvent.click(menu);
+  };
+  const closeMenu = async () => {
+    fireEvent.click(screen.getByRole("button", { name: "Close" }));
+    // Browsers report the closing a moment later.
+    await act(() => Promise.resolve());
+  };
+  /** Everything the live region says from now on. */
+  const record = () => {
+    const said: (string | null)[] = [];
+    const region = status();
+    const observer = new MutationObserver(() => said.push(region.textContent));
+    observer.observe(region, {
+      childList: true,
+      characterData: true,
+      subtree: true,
+    });
+    return said;
+  };
+
+  it.each([
+    ["success", "Demonstration reply received."],
+    ["failure", "The request failed. You can try again."],
+  ])("delivers a %s once, when the menu closes", async (kind, text) => {
+    const { call } = setUp();
+    type("Question");
+    press();
+    openMenu();
+    const said = record();
+
+    await (kind === "success" ? call(0).answer("Reply") : call(0).fail());
+    expect(said).toEqual([]);
+
+    await closeMenu();
+    expect(said).toEqual([text]);
+    expect(screen.getByRole("button", { name: "Menu" })).toHaveFocus();
+
+    openMenu();
+    await closeMenu();
+    expect(said).toEqual([text]);
+  });
+
+  it("says nothing if nothing changed", async () => {
+    setUp();
+    type("Question");
+    press();
+    const said = record();
+    openMenu();
+    await closeMenu();
+    expect(said).toEqual([]);
+  });
+
+  it("delivers it when the menu closes by changing view", async () => {
+    const { call } = setUp();
+    type("Question");
+    press();
+    openMenu();
+    const said = record();
+    await call(0).answer("Reply");
+
+    goTo("#/about");
+    await act(() => Promise.resolve());
+
+    expect(said).toEqual(["Demonstration reply received."]);
+  });
+
+  it("keeps holding back if the menu is reopened at once", async () => {
+    const { call } = setUp();
+    type("Question");
+    press();
+    openMenu();
+    const said = record();
+    await call(0).answer("Reply");
+
+    // The late close event must not count while the menu is open again.
+    fireEvent.click(screen.getByRole("button", { name: "Close" }));
+    openMenu();
+    await act(() => Promise.resolve());
+    expect(said).toEqual([]);
+
+    await closeMenu();
+    expect(said).toEqual(["Demonstration reply received."]);
   });
 });
 

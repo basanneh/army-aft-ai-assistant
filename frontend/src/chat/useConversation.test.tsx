@@ -111,6 +111,7 @@ describe("cancellation", () => {
       rerender();
       expect(call(0).signal.aborted).toBe(true);
       expect(result.current.active?.status).toBe("cancelled");
+      expect(result.current.status).toBe("The request was cancelled.");
 
       act(() => {
         result.current.retry(2);

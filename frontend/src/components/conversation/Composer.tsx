@@ -1,19 +1,19 @@
 import { type KeyboardEvent, useRef, useState } from "react";
-import type { AssistantMessage } from "../../chat/messages.ts";
 import {
   checkQuestion,
   countCharacters,
   MAX_QUESTION_CHARS,
   type QuestionProblem,
 } from "../../chat/question.ts";
+import { useAutoHeight } from "./useAutoHeight.ts";
 
 interface ComposerProps {
   draft: string;
   onDraftChange: (draft: string) => void;
   onSend: () => void;
   pending: boolean;
-  /** The assistant message that changed last, announced to screen readers. */
-  active: AssistantMessage | null;
+  /** What happened last. Shown only: `AppShell` announces it. */
+  status: string;
   /** Whether replies are simulated. */
   demonstration: boolean;
 }
@@ -26,23 +26,6 @@ const PROBLEMS: Record<QuestionProblem, string> = {
   invalid_characters:
     "Your question contains characters that cannot be sent. Remove them and try again.",
 };
-
-function statusText(active: AssistantMessage | null): string {
-  switch (active?.status) {
-    case undefined:
-      return "Enter sends. Shift+Enter adds a line.";
-    case "pending":
-      return "Waiting for a reply…";
-    case "complete":
-      return active.demonstration
-        ? "Demonstration reply received."
-        : "Reply received.";
-    case "failed":
-      return "The request failed. You can try again.";
-    case "cancelled":
-      return "The request was cancelled.";
-  }
-}
 
 /** Enter sends, unless it adds a line or belongs to an input method (IME). */
 function isSendKey(event: KeyboardEvent): boolean {
@@ -62,11 +45,13 @@ export function Composer({
   onDraftChange,
   onSend,
   pending,
-  active,
+  status,
   demonstration,
 }: ComposerProps) {
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const [attempted, setAttempted] = useState(false);
+
+  useAutoHeight(inputRef, draft);
 
   const problem = checkQuestion(draft);
   // An empty box is a mistake only once the user tries to send it.
@@ -138,7 +123,7 @@ export function Composer({
         {shownProblem !== null && PROBLEMS[shownProblem]}
       </p>
       <div className="mt-2 flex justify-between gap-4 text-sm text-neutral-600">
-        <p role="status">{statusText(active)}</p>
+        <p>{status || "Enter sends. Shift+Enter adds a line."}</p>
         {length > MAX_QUESTION_CHARS * 0.8 && (
           <p className="shrink-0 tabular-nums">
             {length.toLocaleString("en-US")} / {LIMIT}

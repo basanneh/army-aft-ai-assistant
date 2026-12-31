@@ -6,6 +6,11 @@ import { SourceNote } from "./SourceNote.tsx";
 /** Tailwind's `lg` breakpoint, where the sidebar replaces the drawer. */
 const DESKTOP_QUERY = "(min-width: 64rem)";
 
+interface MobileNavProps {
+  currentView: ViewId;
+  onOpenChange: (open: boolean) => void;
+}
+
 /**
  * Menu button and navigation drawer for small screens.
  *
@@ -13,7 +18,7 @@ const DESKTOP_QUERY = "(min-width: 64rem)";
  * makes the page behind it inert, closes it on Escape and returns focus to the
  * menu button.
  */
-export function MobileNav({ currentView }: { currentView: ViewId }) {
+export function MobileNav({ currentView, onOpenChange }: MobileNavProps) {
   const dialogRef = useRef<HTMLDialogElement>(null);
   const close = () => dialogRef.current?.close();
 
@@ -42,7 +47,10 @@ export function MobileNav({ currentView }: { currentView: ViewId }) {
       <button
         type="button"
         aria-haspopup="dialog"
-        onClick={() => dialogRef.current?.showModal()}
+        onClick={() => {
+          dialogRef.current?.showModal();
+          onOpenChange(true);
+        }}
         className="min-h-11 rounded-md border border-brand-300 px-4 font-medium text-white hover:bg-brand-800"
       >
         Menu
@@ -51,6 +59,11 @@ export function MobileNav({ currentView }: { currentView: ViewId }) {
       <dialog
         ref={dialogRef}
         aria-label="Menu"
+        // Fires for every way of closing, after the page behind is usable again.
+        // It arrives late enough that the drawer may have been reopened.
+        onClose={(event) => {
+          onOpenChange(event.currentTarget.open);
+        }}
         onClick={(event) => {
           // The panel fills the dialog, so only the backdrop hits it directly.
           if (event.target === event.currentTarget) close();

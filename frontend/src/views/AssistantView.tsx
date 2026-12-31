@@ -21,7 +21,7 @@ export function AssistantView({
             onDraftChange={conversation.setDraft}
             onSend={conversation.send}
             pending={pending}
-            active={active}
+            status={conversation.status}
             demonstration={demonstration}
           />
         }

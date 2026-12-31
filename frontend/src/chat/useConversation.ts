@@ -7,12 +7,15 @@ import {
   type Message,
 } from "./messages.ts";
 import { checkQuestion } from "./question.ts";
+import { describeStatus } from "./status.ts";
 
 export interface ConversationControls {
   messages: readonly Message[];
   /** The assistant message that changed last, if any. */
   active: AssistantMessage | null;
   pending: boolean;
+  /** What happened last, for display and announcement. Empty at first. */
+  status: string;
   /** Whether new answers will be simulated. */
   demonstration: boolean;
   draft: string;
@@ -69,10 +72,12 @@ export function useConversation(service: AnswerService): ConversationControls {
     current.current = null;
   }
 
-  const active = messages.find(({ id }) => id === activeId);
+  const activeMessage = messages.find(({ id }) => id === activeId);
+  const active = activeMessage?.role === "assistant" ? activeMessage : null;
   return {
     messages,
-    active: active?.role === "assistant" ? active : null,
+    active,
+    status: describeStatus(active),
     pending: messages.some(
       (message) => message.role === "assistant" && message.status === "pending",
     ),

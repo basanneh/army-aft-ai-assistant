@@ -134,8 +134,14 @@ text, rather than by CSS classes.
 - jsdom does not calculate layout, and it has no modal dialogs or `matchMedia`.
   `setup.ts` adds minimal stand-ins, so these tests do **not** prove responsive
   layout, scrolling, focus trapping or Escape. For FE-002 and FE-003 those were
-  checked once in headless Chrome; repeatable browser tests with Playwright are
+  checked once in headless Chrome. Question box height, scrolling and
+  announcements were also checked in headless Firefox 162, with `field-sizing` on
+  and switched off; Firefox 128 itself was not tested. Repeatable browser tests with Playwright are
   planned for FE-006.
+- **No screen reader has been tested.** Tests check when the live region changes,
+  and Chrome's accessibility tree was checked with the menu open and closed. That
+  does not show what a screen reader says. Verification with one is deferred to
+  FE-006.
 - **The IME tests use simulated key events.** They check the code's rule for not
   sending while text is being composed. They are not verification in real Safari,
   with a real input method, or with a mobile keyboard.
@@ -195,9 +201,20 @@ These FE-002 screenshots show the frame, from before chat was enabled.
   request is pending. Retries happen only when the user presses **Try again**.
 - **Cancellation:** unmounting the app aborts the request. That is not a failure,
   and a reply that still arrives is ignored. There is no cancel button.
-- **Scrolling:** the user's own question always scrolls into view. A reply does
-  so only if its placeholder was on screen, so reading earlier messages is not
-  interrupted.
+- **Announcements:** `AppShell` holds the only status live region. It stays
+  mounted in both views, so a reply that arrives while About is open is
+  announced. It says what happened, never the reply's text. The line under the
+  question box shows the same words but is not a live region. While the mobile
+  menu is open the page behind it is inert, so the announcement waits and the
+  latest one is made when the menu closes.
+- **Scrolling:** `useFollowConversation` keeps the newest message in view unless
+  the user scrolls away from it. Only scrolling counts as leaving: a question box,
+  error message or window that changes size does not. The user's own question
+  always scrolls into view, from its start if it does not fit together with its
+  placeholder. A reply too tall for the window also shows from its start.
+- **Question box height:** CSS `field-sizing` where supported. `useAutoHeight`
+  does the same in browsers without it, such as Firefox 128. The minimum and
+  maximum heights are CSS in both cases.
 
 **To see the error state,** ask exactly `/demo-error`. Only the simulated service
 ([`src/chat/demoAnswerService.ts`](src/chat/demoAnswerService.ts)) knows this
