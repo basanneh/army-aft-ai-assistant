@@ -24,6 +24,10 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
+# Docker would create a missing dist/ for the mount below as root, and later
+# builds could not write to it.
+mkdir -p dist
+
 # In the background, because bash runs traps only between commands.
 # dist/ is private to the container, so that a build here stays unchanged.
 docker run --rm --init --name "$name" \

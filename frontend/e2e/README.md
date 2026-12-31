@@ -26,6 +26,10 @@ WebKit has a script of its own because it needs system libraries that only an
 administrator can install. With them (`sudo npx playwright install-deps webkit`)
 `npx playwright test --project=webkit` works without Docker.
 
+The container builds into a `dist/` of its own, so yours stays unchanged. If you
+have none, the script first creates an empty one that belongs to you. Otherwise
+Docker would create it as root, and later builds would fail.
+
 ## No paid calls
 
 `npm run preview` normally forwards `/api/` to port 8000, which could be a
