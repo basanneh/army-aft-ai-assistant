@@ -3,9 +3,9 @@
 The browser client for the Army Fitness AI Assistant: a single-page React
 application written in TypeScript, built with Vite and styled with Tailwind CSS.
 
-**Current status (FE-004):** the chat sends each question to the backend API and
+**Current status (FE-005):** the chat sends each question to the backend API and
 shows its answer. Each question is answered independently, without conversation
-memory. Source details are not shown yet (FE-005). There is no authentication,
+memory. Answers link to structured source details. There is no authentication,
 persistence or streaming. The interface states that the application is
 unofficial and limited to ATP 7-22.02.
 
@@ -167,7 +167,7 @@ text, rather than by CSS classes.
   types and the parser together: nothing generates them from the backend.
 - jsdom does not calculate layout, and it has no modal dialogs or `matchMedia`.
   `setup.ts` adds minimal stand-ins, so these tests do **not** prove responsive
-  layout, scrolling, focus trapping or Escape. For FE-002 to FE-004 those were
+  layout, scrolling, focus trapping or Escape. For FE-002 to FE-005 those were
   checked once in headless Chrome. Question box height, scrolling and
   announcements were also checked in headless Firefox 162, with `field-sizing` on
   and switched off; Firefox 128 itself was not tested. Repeatable browser tests with Playwright are
@@ -253,7 +253,11 @@ language model. That is why they are labelled as demonstrations.
   latest one is made when the menu closes.
 - **Scrolling:** `useFollowConversation` keeps the newest message in view unless
   the user scrolls away from it. Only scrolling counts as leaving: a question box,
-  error message or window that changes size does not. The user's own question
+  error message or window that changes size does not. Opening or closing technical
+  details counts too, however it happens: the user is reading there. Browser
+  find-in-page opens them without a click, so the hook watches the `open`
+  attribute. In Chrome the resize observer then runs before the mutation
+  observer, so it collects waiting changes itself. The user's own question
   always scrolls into view, from its start if it does not fit together with its
   placeholder. A reply too tall for the window also shows from its start.
 - **Question box height:** CSS `field-sizing` where supported. `useAutoHeight`
@@ -282,9 +286,7 @@ useConversation → ApiAnswerService → askQuestion → fetch POST /api/v1/ask
   which fields each `rag_status` allows, and that every citation's offsets point
   at its own `[Source N]` marker. A response that breaks a rule is not shown.
   Unknown extra fields are ignored. Missing metadata stays `null`.
-- **For FE-005:** a completed message keeps the whole validated `response`.
-  Marker offsets count Unicode code points, so use `Array.from(answer)`, not
-  string indexes.
+- A completed message keeps the whole validated `response`.
 
 A successful request (HTTP 200) is not always an answer:
 
@@ -331,11 +333,46 @@ counts Unicode code points, as the API does, so an emoji such as 😀 is one
 character. The question is sent unchanged. Only the server can check the API's
 512-token limit, so that error arrives as a 422.
 
-### Where FE-005 connects
+### Source references
 
-Citations can render inside `AssistantMessage`, below the text, from
-`message.response`. The About page says that source details are not shown yet;
-change that too.
+| Desktop                                                                                      | Technical details                                                                | Mobile                                                                               | Source opened                                                             | Invalid references                                                                  |
+| -------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------ | ------------------------------------------------------------------------- | ----------------------------------------------------------------------------------- |
+| ![Answer with source references and cards](../docs/screenshots/fe-005-desktop-citations.png) | ![Technical details of a source](../docs/screenshots/fe-005-desktop-details.png) | ![Answer with references on mobile](../docs/screenshots/fe-005-mobile-citations.png) | ![A source card with focus](../docs/screenshots/fe-005-mobile-source.png) | ![Explanation of invalid references](../docs/screenshots/fe-005-mobile-invalid.png) |
+
+The page and chapter details above are real metadata. The answers are placeholders
+from a mock language model.
+
+> **What a reference means.** A resolved reference names a passage that was given
+> to the AI model. It does **not** show that the passage supports the statement, or
+> that the statement is correct. Nothing in the interface may suggest otherwise.
+
+| `citation_status`    | Shown                                                                                               |
+| -------------------- | --------------------------------------------------------------------------------------------------- |
+| `resolved`           | Each `[Source N]` is a button that opens its source card below the answer                           |
+| `invalid_references` | The same for valid references. The others stay plain text, with a note saying why they lead nowhere |
+| `missing_references` | "This reply does not reference any source." The model's own "I cannot answer" also has this status  |
+| `not_applicable`     | No sources. An incomplete reply says that references in it were not checked                         |
+
+- **Data:** [`src/chat/citations.ts`](src/chat/citations.ts) splits the answer and
+  words the metadata. It only displays what the parser validated.
+- **Offsets:** the API counts Unicode code points and JavaScript counts UTF-16
+  units, so 😀 is one character there and two here. `stringIndexes` converts them.
+- **Repeated references** share one card, which says how often it is referenced.
+- **Scope:** Source 1 means something different in every answer. `CitedReply` keeps
+  each reply's own elements, so a reference cannot open another reply's source.
+- **Focus:** a reference is a button, not a link, because the URL hash selects the
+  view. It moves focus to the card. **Back to answer** returns to the reference
+  that was used last for that source, or to the first one if none was used or
+  About was visited since. Both show an outline on any focus, not only after a key
+  press, so that mouse and touch users can see where they are.
+- **Missing metadata** is shown as "Not recorded". An empty page label counts as
+  missing, and another page's label is never used instead.
+- **Provenance:** `chunked-source` means that the stored text matched the processed
+  file it was made from, not the PDF. The technical details say so.
+- **Not available:** the API sends neither the passage text nor a link to the PDF.
+- **Scrolling:** opening or closing technical details does not move the user. The
+  unit tests simulate find-in-page. The real one was checked once, with Ctrl+F in
+  Chrome 158 and Firefox 162's own find command. Safari was not checked.
 
 ## Environment configuration
 
@@ -449,6 +486,17 @@ Generated and ignored: `node_modules/`, `dist/`, `coverage/` and `*.tsbuildinfo`
 > the Python template rule `lib/`, which ignores **any** directory named `lib`,
 > including `frontend/src/lib/`. Files there would silently never be committed.
 > Use another name (for example `src/utils/`), or narrow the rule first.
+
+## Carried into FE-006
+
+- Test with a real screen reader.
+- Check Safari and mobile browsers.
+- Investigate the intermittent About page failure from FE-004 (see
+  [Testing](#testing)).
+- Add repeatable automated end-to-end tests. The browser checks so far were one-off
+  scripts.
+- Citation focus after navigation: after a visit to About, **Back to answer** goes to
+  the first reference to a source, not to the one used last.
 
 ## Known limitations
 

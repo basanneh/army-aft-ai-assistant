@@ -52,7 +52,7 @@ function describeReply(
         ...RECEIVED,
         text,
         notice:
-          "This reply stopped before it was finished. It may leave out something important.",
+          "This reply stopped before it was finished. It may leave out something important, and any source references in it were not checked.",
         status: "Incomplete reply received.",
       };
     case "empty_output":

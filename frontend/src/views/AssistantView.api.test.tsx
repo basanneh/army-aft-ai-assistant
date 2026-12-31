@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, within } from "@testing-library/react";
+import { act, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AskResponse } from "../api/types.ts";
 import App from "../App.tsx";
@@ -21,9 +21,12 @@ import { createDeferredService } from "../test/deferredService.ts";
 const input = () => screen.getByRole("textbox", { name: "Your question" });
 const status = () => screen.getByRole("status");
 const retry = () => screen.queryByRole("button", { name: "Try again" });
+/** The messages, without the sources listed inside them. */
 const items = () =>
-  within(screen.getByRole("region", { name: "Conversation" })).queryAllByRole(
-    "listitem",
+  Array.from(
+    screen
+      .getByRole("region", { name: "Conversation" })
+      .querySelectorAll("ol > li"),
   );
 const type = (value: string) =>
   fireEvent.change(input(), { target: { value } });
@@ -155,7 +158,7 @@ describe("outcomes of a successful request", () => {
     [
       "incomplete",
       INCOMPLETE,
-      /Partial.*stopped before it was finished/,
+      /Partial.*stopped before it was finished.*references in it were not checked/,
       "Incomplete reply received.",
       false,
     ],

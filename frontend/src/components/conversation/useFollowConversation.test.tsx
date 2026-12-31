@@ -1,6 +1,7 @@
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import App from "../../App.tsx";
+import { GENERATED } from "../../test/askResponses.ts";
 import { createDeferredService } from "../../test/deferredService.ts";
 
 // jsdom has no layout, so this fakes one scrolling region whose last message
@@ -273,4 +274,121 @@ it("shows the user's next question even after scrolling away", async () => {
     ask("Next");
   });
   expect(layout.top).toBe(end());
+});
+
+describe("technical details", () => {
+  const DETAILS = 300;
+  const details = () => {
+    const element = screen.getByText("Technical details").parentElement;
+    if (!(element instanceof HTMLDetailsElement)) throw new Error("No details");
+    return element;
+  };
+  type Way = "summary" | "script" | "find-in-page";
+  /**
+   * Opens or closes the details. After a click or a script, the mutation observer
+   * runs before the resize observer. Chrome's find-in-page sends no click, and
+   * there the resize observer runs first. This only simulates that order: the
+   * real find-in-page was checked in a browser.
+   */
+  async function toggleDetails(pixels: number, way: Way = "summary") {
+    const wasOpen = details().open;
+    if (way === "summary") fireEvent.click(screen.getByText(/^Technical/));
+    else details().open = !wasOpen;
+    expect(details().open).toBe(!wasOpen);
+    if (way !== "find-in-page") await Promise.resolve();
+    layout.content += pixels;
+    layout.item += pixels;
+    layout.top = Math.min(layout.top, end());
+    resizeCallbacks.forEach((callback) => {
+      callback();
+    });
+    await Promise.resolve();
+  }
+  async function answered() {
+    const deferred = setUp();
+    ask();
+    layout.content += 220;
+    layout.item = 300;
+    await deferred.call(0).answer(GENERATED.answer, GENERATED);
+    expect(layout.top).toBe(end());
+    return deferred;
+  }
+
+  describe.each<Way>(["summary", "script", "find-in-page"])("by %s", (way) => {
+    it("do not move the user when opened or closed", async () => {
+      await answered();
+      const top = layout.top;
+      await toggleDetails(DETAILS, way);
+      expect(layout.top).toBe(top);
+      // Nor afterwards: the user is reading them.
+      composerTakes(24);
+      expect(layout.top).toBe(top);
+      composerTakes(-24);
+      await toggleDetails(-DETAILS, way);
+      expect(layout.top).toBe(top);
+    });
+
+    it("leave a user at the end following again once closed", async () => {
+      await answered();
+      await toggleDetails(DETAILS, way);
+      await toggleDetails(-DETAILS, way);
+      composerTakes(112);
+      expect(layout.top).toBe(end());
+    });
+
+    it("keep their place when opened further up", async () => {
+      await answered();
+      userScrollsTo(200);
+      await toggleDetails(DETAILS, way);
+      await toggleDetails(-DETAILS, way);
+      composerTakes(24);
+      expect(layout.top).toBe(200);
+    });
+
+    it("stay at a match the browser scrolled to", async () => {
+      await answered();
+      await toggleDetails(DETAILS, way);
+      userScrollsTo(layout.top + 50);
+      const top = layout.top;
+      composerTakes(24);
+      expect(layout.top).toBe(top);
+    });
+  });
+
+  it("are observed in the message list only, until it is left", async () => {
+    const observe = vi.spyOn(MutationObserver.prototype, "observe");
+    const disconnect = vi.spyOn(MutationObserver.prototype, "disconnect");
+    await answered();
+    const forOpen = observe.mock.calls.flatMap(([target, options], index) =>
+      options?.attributeFilter?.includes("open")
+        ? [{ target, observer: observe.mock.contexts[index] }]
+        : [],
+    );
+    expect(forOpen).toHaveLength(1);
+    expect(forOpen[0]?.target).toBe(region().querySelector("ol"));
+    expect(disconnect.mock.contexts).not.toContain(forOpen[0]?.observer);
+
+    window.history.replaceState(null, "", "#/about");
+    fireEvent(window, new HashChangeEvent("hashchange"));
+
+    expect(disconnect.mock.contexts).toContain(forOpen[0]?.observer);
+    expect(resizeCallbacks.size).toBe(0);
+  });
+
+  it("are not left when a reply arrives, but a new question is shown", async () => {
+    const { call } = await answered();
+    layout.item = 80;
+    ask("Next");
+    expect(layout.top).toBe(end());
+    await toggleDetails(DETAILS);
+    const top = layout.top;
+    layout.content += 200;
+    layout.item = 280;
+    await call(1).answer("Reply");
+    expect(layout.top).toBe(top);
+
+    layout.item = 80;
+    ask("Another");
+    expect(layout.top).toBe(end());
+  });
 });

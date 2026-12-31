@@ -32,7 +32,10 @@ export function AboutView() {
           </p>
           <p className="mt-2 max-w-prose">
             Markers such as [Source 1] in an answer refer to passages that were
-            given to the AI model. Details of those sources are not shown yet.
+            given to the AI model. Select one to see the publication, chapter
+            and pages it came from. A reference shows where a passage is. It
+            does not show that the passage supports the statement, or that the
+            statement is correct.
           </p>
         </section>
 
