@@ -4,7 +4,8 @@
 
 1. Resolve the ``grounded_answer`` prompt version in the injected registry
    (an unknown explicit version fails before any retrieval).
-2. Semantic retrieval through the injected retriever. No connection is
+2. Retrieval through the injected retriever: semantic (the default) or hybrid,
+   as the type of the request says. No connection is
    passed, so the retriever opens, uses and closes its own connection: the
    database work is finished before generation starts.
 3. Check the response against the request (type, chunk set, embedding
@@ -29,7 +30,7 @@ from __future__ import annotations
 import logging
 import re
 import time
-from typing import Protocol
+from typing import Any, Protocol
 
 from backend.context import InvalidRetrievalInputError, assemble_context
 from backend.llm import GenerationResponse, LLMProvider, ProviderResponseError
@@ -48,6 +49,9 @@ from backend.rag.models import (
     classify,
 )
 from backend.retrieval import (
+    HybridChunk,
+    HybridRequest,
+    HybridResponse,
     IncompatibleEmbeddingSpaceError,
     RetrievalCollection,
     RetrievalRequest,
@@ -65,17 +69,18 @@ characters and still be confidential. They stay in the result."""
 
 
 class Retriever(Protocol):
-    """What the service needs from a retriever. :class:`SemanticRetriever`
-    satisfies it; the service never passes a connection."""
+    """What the service needs from a retriever. ``SemanticRetriever`` answers a
+    ``RetrievalRequest``, ``HybridRetriever`` a ``HybridRequest``; the service
+    never passes a connection."""
 
-    def search(self, request: RetrievalRequest) -> RetrievalResponse: ...
+    def search(self, request: Any) -> RetrievalResponse | HybridResponse: ...
 
 
 def _ms(start: float) -> float:
     return (time.perf_counter() - start) * 1000.0
 
 
-def check_response(request: RetrievalRequest, response: object) -> None:
+def check_response(request: RetrievalRequest | HybridRequest, response: object) -> None:
     """Check that a retrieval response answers *this* request.
 
     The response does not record the query, so the checks cover what it
@@ -87,9 +92,12 @@ def check_response(request: RetrievalRequest, response: object) -> None:
         IncompatibleEmbeddingSpaceError: A different embedding space.
         InvalidRetrievalInputError: Anything else that does not match.
     """
-    if not isinstance(response, RetrievalResponse):
+    expected = (
+        HybridResponse if isinstance(request, HybridRequest) else RetrievalResponse
+    )
+    if not isinstance(response, expected):
         raise InvalidRetrievalInputError(
-            "the retriever must return a semantic RetrievalResponse"
+            f"the retriever must return a {expected.__name__} for this request"
         )
     if not isinstance(response.collection, RetrievalCollection):
         raise InvalidRetrievalInputError("response collection metadata is malformed")
@@ -109,7 +117,9 @@ def check_response(request: RetrievalRequest, response: object) -> None:
             "the retrieval response has more results than the request's top_k"
         )
     for position, result in enumerate(response.results, start=1):
-        if not isinstance(result, RetrievedChunk):
+        if isinstance(result, HybridChunk):
+            result = result.source
+        elif not isinstance(result, RetrievedChunk):
             continue  # rejected with its position by the context assembler
         if request.chapter is not None and (
             getattr(result.chapter, "number", None) != request.chapter
@@ -129,8 +139,9 @@ class RagService:
     """Answers one question from one explicitly selected collection.
 
     The retriever, provider and prompt registry are injected; nothing is
-    chosen automatically. Semantic retrieval is the only path: hybrid,
-    lexical and reranked responses are rejected.
+    chosen automatically. A semantic request accepts only a semantic response
+    and a hybrid request only a hybrid one; lexical and reranked responses are
+    always rejected.
     """
 
     def __init__(
@@ -150,7 +161,9 @@ class RagService:
         self._provider = provider
         self._registry = registry
 
-    def answer(self, request: RetrievalRequest, options: RagOptions) -> RagResult:
+    def answer(
+        self, request: RetrievalRequest | HybridRequest, options: RagOptions
+    ) -> RagResult:
         """Retrieve, assemble, and either abstain or generate.
 
         Raises (unchanged, never converted into an abstention):
@@ -165,8 +178,8 @@ class RagService:
                 something other than a ``GenerationResponse`` raises
                 ``ProviderResponseError``.
         """
-        if not isinstance(request, RetrievalRequest):
-            raise TypeError("request must be a RetrievalRequest")
+        if not isinstance(request, (RetrievalRequest, HybridRequest)):
+            raise TypeError("request must be a RetrievalRequest or HybridRequest")
         if not isinstance(options, RagOptions):
             raise TypeError("options must be RagOptions")
         started = time.perf_counter()

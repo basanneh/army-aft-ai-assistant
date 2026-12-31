@@ -20,7 +20,7 @@ from backend.llm import (
     TokenUsage,
 )
 from backend.prompts import GROUNDED_ANSWER, PromptIdentity
-from backend.retrieval import RetrievalCollection, RetrievalResponse
+from backend.retrieval import HybridResponse, RetrievalCollection, RetrievalResponse
 
 RagStatus = Literal[
     "generated",
@@ -171,7 +171,7 @@ class RagResult:
     question: str
     status: RagStatus
     answer: str
-    retrieval: RetrievalResponse
+    retrieval: RetrievalResponse | HybridResponse
     context: AssembledContext
     prompt: PromptIdentity | None
     generation: GenerationResponse | None
@@ -183,7 +183,7 @@ class RagResult:
             and self.question.strip()
             and self.status in STATUSES
             and type(self.answer) is str
-            and isinstance(self.retrieval, RetrievalResponse)
+            and isinstance(self.retrieval, (RetrievalResponse, HybridResponse))
             and isinstance(self.context, AssembledContext)
             and isinstance(self.timings, RagTimings)
             and self.context.collection is self.retrieval.collection

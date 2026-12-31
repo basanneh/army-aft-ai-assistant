@@ -199,13 +199,21 @@ def test_claude_mode_without_a_key_fails_and_never_uses_a_mock(
 
 
 @pytest.mark.parametrize(
-    "name", ["AFT_TOP_K", "AFT_MAX_CONTEXT_CHARS", "AFT_MAX_OUTPUT_TOKENS"]
+    ("name", "value"),
+    [
+        ("AFT_TOP_K", "7"),
+        ("AFT_MAX_CONTEXT_CHARS", "7"),
+        ("AFT_MAX_OUTPUT_TOKENS", "7"),
+        ("AFT_RETRIEVAL_STRATEGY", "hybrid"),
+    ],
 )
-def test_non_baseline_settings_are_refused(monkeypatch: pytest.MonkeyPatch, name: str):
+def test_non_baseline_settings_are_refused(
+    monkeypatch: pytest.MonkeyPatch, name: str, value: str
+):
     monkeypatch.setenv("AFT_CHUNK_SET_ID", "47")
     monkeypatch.setenv("AFT_EMBEDDING_FINGERPRINT", FINGERPRINT)
     cli.baseline_settings()
-    monkeypatch.setenv(name, "7")
+    monkeypatch.setenv(name, value)
     with pytest.raises(EvaluationInputError, match=name):
         cli.baseline_settings()
 

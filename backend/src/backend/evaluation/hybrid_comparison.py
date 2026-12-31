@@ -1,7 +1,11 @@
 """Semantic, lexical and hybrid retrieval on the development split (AFT-016).
 
-Runs seven configurations with the AFT-015 harness, mapping and metrics,
-against the locked collection (recursive 1000, pinned BGE Small space).
+Runs every configuration in ``CONFIGS`` with the AFT-015 harness, mapping and
+metrics, against the locked collection (recursive 1000, pinned BGE Small space).
+Two different lexical methods are compared, alone and fused with semantic
+retrieval: ``lexical`` and ``hybrid`` use PostgreSQL ``ts_rank_cd`` (the original
+AFT-016 experiment), ``bm25`` and ``bm25-hybrid`` use BM25 (the follow-up).
+Reports written before the follow-up contain ``ts_rank_cd`` only.
 Every configuration uses real searches (no slicing), at diagnostic depth 20
 (``max(20, K)``). Hybrid uses ``candidate_k = 20`` per method and
 ``rank_constant = 60``: experimental starting values, not a tuned or
@@ -34,7 +38,10 @@ import json
 import logging
 import re
 import sys
-from collections.abc import Mapping, Sequence
+import time
+import tracemalloc
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import asdict
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -75,7 +82,13 @@ from backend.evaluation.splits import load_development
 from backend.ingestion.chunking_strategies import ChunkingConfig
 from backend.ingestion.pdf_extractor import write_json_atomic
 from backend.ingestion.schema import bounded_text
-from backend.retrieval import HybridRetriever, LexicalRetriever, SemanticRetriever
+from backend.retrieval import (
+    Bm25Retriever,
+    HybridRetriever,
+    LexicalRetriever,
+    SemanticRetriever,
+)
+from backend.retrieval.bm25 import K1, B
 
 logger = logging.getLogger("backend.evaluation.hybrid_comparison")
 
@@ -90,6 +103,12 @@ CONFIGS: tuple[tuple[str, str, int], ...] = (
     ("lexical-k10", "lexical", 10),
     ("hybrid-k5", "hybrid", 5),
     ("hybrid-k10", "hybrid", 10),
+    ("bm25-k5", "bm25", 5),
+    ("bm25-k10", "bm25", 10),
+    ("bm25-k20", "bm25", 20),
+    ("bm25-hybrid-k5", "bm25-hybrid", 5),
+    ("bm25-hybrid-k10", "bm25-hybrid", 10),
+    ("bm25-hybrid-k20", "bm25-hybrid", 20),
 )
 AFT015_COMPLETE = {"semantic-k5": 21, "semantic-k10": 25, "semantic-k20": 28}
 """AFT-015 development evidence completeness (of 30), as reported."""
@@ -106,6 +125,8 @@ def rankers(
     semantic: SemanticRetriever,
     lexical: LexicalRetriever,
     hybrid: HybridRetriever,
+    bm25: Bm25Retriever,
+    bm25_hybrid: HybridRetriever,
     chunk_set_id: int,
     conn: psycopg.Connection,
 ) -> Ranker:
@@ -113,8 +134,10 @@ def rankers(
         return semantic_ranker(semantic, chunk_set_id=chunk_set_id, conn=conn)
     if method == "lexical":
         return lexical_ranker(lexical, chunk_set_id=chunk_set_id, conn=conn)
+    if method == "bm25":
+        return lexical_ranker(bm25, chunk_set_id=chunk_set_id, conn=conn)
     return hybrid_ranker(
-        hybrid,
+        {"hybrid": hybrid, "bm25-hybrid": bm25_hybrid}[method],
         chunk_set_id=chunk_set_id,
         conn=conn,
         candidate_k=CANDIDATE_K,
@@ -142,9 +165,11 @@ def complete_ids(config: Mapping[str, Any]) -> set[str]:
 def compare(configs: Mapping[str, Any], dataset: GoldenDataset) -> dict[str, Any]:
     """Per-question improvements and regressions against semantic at the same K."""
     out: dict[str, Any] = {}
-    for k in (5, 10):
-        base = complete_ids(configs[f"semantic-k{k}"])
-        for method in ("lexical", "hybrid"):
+    for k in (5, 10, 20):
+        for method in ("lexical", "hybrid", "bm25", "bm25-hybrid"):
+            if f"{method}-k{k}" not in configs:
+                continue
+            base = complete_ids(configs[f"semantic-k{k}"])
             other = complete_ids(configs[f"{method}-k{k}"])
             out[f"{method}-k{k}-vs-semantic-k{k}"] = {
                 "improved": sorted(other - base),
@@ -153,6 +178,72 @@ def compare(configs: Mapping[str, Any], dataset: GoldenDataset) -> dict[str, Any
                 "neither_complete": len(dataset.queries) - len(base | other),
             }
     return out
+
+
+def question_changes(configs: Mapping[str, Any]) -> dict[str, list[dict[str, Any]]]:
+    """Every question whose missing essential evidence or best evidence rank
+    differs from semantic retrieval at the same K. Completeness alone hides
+    partial gains, losses and evidence that moved."""
+
+    def state(entry: Mapping[str, Any], k: int) -> dict[str, Any]:
+        ranks = [
+            r for r in entry["satisfied_at_rank"].values() if r is not None and r <= k
+        ]
+        return {
+            "missing": sorted(entry["unsatisfied_essential_at_k"]),
+            "first_rank": min(ranks, default=None),
+        }
+
+    out: dict[str, list[dict[str, Any]]] = {}
+    for method in ("bm25", "bm25-hybrid"):
+        for k in (5, 10, 20):
+            base = configs[f"semantic-k{k}"]["per_query"]
+            changed = []
+            for qid, entry in configs[f"{method}-k{k}"]["per_query"].items():
+                old, new = base[qid], entry
+                if "retrieval_error" in (old["classification"], new["classification"]):
+                    continue
+                before, after = state(old, k), state(new, k)
+                if before != after:
+                    lost = len(after["missing"]) - len(before["missing"])
+                    effect = "loss" if lost > 0 else "gain" if lost < 0 else "moved"
+                    changed.append(
+                        {
+                            "query_id": qid,
+                            "effect": effect,
+                            "semantic": before,
+                            method: after,
+                        }
+                    )
+            out[f"{method}-k{k}-vs-semantic-k{k}"] = changed
+    return out
+
+
+def index_resources(build: Callable[[], Bm25Retriever]) -> dict[str, Any]:
+    """What a BM25 index costs. Time and memory come from separate builds,
+    because tracing memory slows Python down."""
+    started = time.perf_counter()
+    retriever = build()
+    build_ms = (time.perf_counter() - started) * 1000
+    tracemalloc.start()
+    try:
+        kept = build()
+        held, peak = tracemalloc.get_traced_memory()
+        del kept
+    finally:
+        tracemalloc.stop()
+    return {
+        "chunks": len(retriever.index),
+        "terms": retriever.index.terms,
+        "postings": retriever.index.postings,
+        "average_length": retriever.index.average_length,
+        "k1": K1,
+        "b": B,
+        "build_ms": build_ms,
+        "python_bytes_held": held,
+        "python_bytes_peak": peak,
+        "identity": asdict(retriever.identity),
+    }
 
 
 def subsets(dataset: GoldenDataset) -> dict[str, list[str]]:
@@ -304,6 +395,8 @@ def run_comparison(
     semantic: SemanticRetriever,
     lexical: LexicalRetriever,
     hybrid: HybridRetriever,
+    bm25: Bm25Retriever,
+    bm25_hybrid: HybridRetriever,
     classes: Mapping[str, str],
     chunk_tokens: Mapping[str, int],
     chunk_chars: Mapping[str, int],
@@ -315,6 +408,7 @@ def run_comparison(
     for name, method, k in CONFIGS:
         ranker = rankers(
             method, semantic=semantic, lexical=lexical, hybrid=hybrid,
+            bm25=bm25, bm25_hybrid=bm25_hybrid,
             chunk_set_id=chunk_set_id, conn=conn,
         )  # fmt: skip
         warmup_failures = warm_up(ranker, dataset, k)
@@ -323,8 +417,8 @@ def run_comparison(
             "method": method,
             "k": k,
             "depth": max(DEPTH, k),
-            "candidate_k": CANDIDATE_K if method == "hybrid" else None,
-            "rank_constant": RANK_CONSTANT if method == "hybrid" else None,
+            "candidate_k": CANDIDATE_K if "hybrid" in method else None,
+            "rank_constant": RANK_CONSTANT if "hybrid" in method else None,
             "queries": {
                 "attempted": len(run.outcomes),
                 "scored": len(run.scored),
@@ -470,6 +564,27 @@ def render(report: Mapping[str, Any]) -> str:
             f"{len(v['regressed'])} {v['regressed']}; both {v['both_complete']}, "
             f"neither {v['neither_complete']}"
         )
+    lines += ["", "## Changed questions (essential evidence, BM25)", ""]
+    for key, changed in report["question_changes"].items():
+        lines.append(f"- **{key}:** {len(changed)} changed")
+        method = key.partition("-k")[0]
+        for c in changed:
+            old, new = c["semantic"], c[method]
+            lines.append(
+                f"  - {c['query_id']} ({c['effect']}): missing {old['missing']} → "
+                f"{new['missing']}, first evidence at rank {old['first_rank']} → "
+                f"{new['first_rank']}"
+            )
+    r = report["bm25_index"]
+    lines += [
+        "",
+        "## BM25 index",
+        "",
+        f"{r['chunks']} chunks, {r['terms']} terms, {r['postings']} postings; built in "
+        f"{r['build_ms']:.1f} ms; {r['python_bytes_held'] / 1e6:.1f} MB held, "
+        f"{r['python_bytes_peak'] / 1e6:.1f} MB peak while building (Python "
+        "allocations).",
+    ]
     lines += ["", "## Subsets (complete questions)", ""]
     for group, ids in report["subsets"].items():
         counts = ", ".join(
@@ -536,9 +651,16 @@ def _run(args: argparse.Namespace) -> int:
         chunks = load_chunks(conn, collection.chunk_set_id)
         evidence = map_evidence(dataset, collection, chunks)
         classes = load_content_classes(conn, collection.chunk_set_id)
+
+        def build() -> Bm25Retriever:
+            return Bm25Retriever.build(collection.chunk_set_id)
+
+        resources = index_resources(build)
+        bm25 = build()
         configs = run_comparison(
             dataset, evidence, conn,
-            semantic=semantic, lexical=lexical, hybrid=hybrid, classes=classes,
+            semantic=semantic, lexical=lexical, hybrid=hybrid, bm25=bm25,
+            bm25_hybrid=HybridRetriever(semantic, bm25), classes=classes,
             chunk_tokens={c.chunk_id: service.count_tokens(c.text) for c in chunks},
             chunk_chars={c.chunk_id: len(c.text) for c in chunks},
         )  # fmt: skip
@@ -563,6 +685,8 @@ def _run(args: argparse.Namespace) -> int:
         "configurations": configs,
         "aft015_complete": AFT015_COMPLETE,
         "comparison": compare(configs, dataset),
+        "question_changes": question_changes(configs),
+        "bm25_index": resources,
         "subsets": groups,
         "subset_complete": subset_counts(configs, groups),
         "targets": targets(configs),
@@ -570,7 +694,10 @@ def _run(args: argparse.Namespace) -> int:
             "Development split only; the holdout dataset is not loaded.",
             "Hybrid: candidate_k=20 per method, rank_constant=60 (experimental, "
             "untuned); RRF scores order results and are not probabilities.",
-            "Lexical: PostgreSQL ts_rank_cd over to_tsvector('english', text); not BM25.",
+            "lexical and hybrid: PostgreSQL ts_rank_cd over to_tsvector('english', "
+            "text), every query word required; not BM25.",
+            f"bm25 and bm25-hybrid: BM25 (Lucene IDF, k1={K1}, b={B}, untuned) over the "
+            "same stored lexemes, collection-wide statistics.",
             "Precision@K divides by K even when fewer than K chunks are returned.",
             "Latency: real top-K requests after 2 warm-ups, one reused connection.",
             "Context sizes are BGE WordPiece estimates of chunk text, not LLM tokens.",

@@ -44,6 +44,11 @@ class IncompleteCollectionError(RetrievalError):
     """The collection's vectors do not cover all of its eligible chunks."""
 
 
+class LexicalIndexError(RetrievalError):
+    """An in-memory lexical index cannot be built from, or no longer matches,
+    the stored collection."""
+
+
 class RetrievalDatabaseError(RetrievalError):
     """A database error, reduced to its class, SQLSTATE and constraint."""
 
@@ -189,6 +194,11 @@ class RetrievalResponse:
 
 # --- AFT-016: lexical and hybrid retrieval --------------------------------------
 
+TS_RANK_CD = "ts_rank_cd"
+BM25 = "bm25"
+"""How a lexical ranking was scored. Two different methods: see
+``LexicalRetriever`` and ``Bm25Retriever``."""
+
 MAX_QUERY_CHARS = 1000
 """Lexical and hybrid query limit (the golden dataset's query limit)."""
 DEFAULT_CANDIDATE_K = 20
@@ -333,12 +343,13 @@ class ChunkSource:
 
 @dataclass(frozen=True, slots=True)
 class LexicalChunk:
-    """One full-text match.
+    """One lexical match.
 
-    ``lexical_score`` is PostgreSQL ``ts_rank_cd`` (cover density) of the
-    query against the chunk's English ``tsvector``. It is **not BM25** (no
-    inverse document frequency, no length saturation), is comparable only
-    within one query, and is not a probability of relevance.
+    What ``lexical_score`` means depends on the response's ``method``.
+    ``ts_rank_cd`` is PostgreSQL's cover density of the query against the
+    chunk's English ``tsvector``: **not BM25** (no inverse document frequency,
+    no length saturation). ``bm25`` is a BM25 score. Either is comparable only
+    within one query and method, and is not a probability of relevance.
     """
 
     rank: int
@@ -387,6 +398,7 @@ class LexicalResponse:
     """At most ``top_k``; fewer, or none, when fewer chunks match."""
     timings: RetrievalTimings
     """``encoding_ms`` is 0.0: lexical search encodes nothing."""
+    method: str = TS_RANK_CD
 
 
 @dataclass(frozen=True, slots=True)
@@ -397,3 +409,4 @@ class HybridResponse:
     semantic_candidates: int
     lexical_candidates: int
     """Candidate counts before fusion (lexical may be fewer, or zero)."""
+    lexical_method: str = TS_RANK_CD

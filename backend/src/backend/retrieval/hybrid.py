@@ -8,12 +8,16 @@ Order of work for :meth:`HybridRetriever.search`:
    encoding.
 4. One ``REPEATABLE READ, READ ONLY`` transaction, so both methods see the
    same snapshot: the AFT-014 schema, collection, space and coverage checks;
-   the exact semantic search; the full-text search. Both take
+   the exact semantic search; the lexical search. Both take
    ``candidate_k`` candidates with the same chunk set, chapter and
    content-class predicates.
 5. :func:`~backend.retrieval.fusion.reciprocal_rank_fusion` over the two
    rankings, keyed by ``(chunk_set_id, chunk_id)``; the top ``top_k`` unique
    chunks are returned with both original ranks and scores.
+
+The lexical method is the injected retriever's: PostgreSQL ``ts_rank_cd``
+(:class:`LexicalRetriever`, the original experiment) or BM25
+(:class:`~backend.retrieval.bm25.Bm25Retriever`, the API's hybrid mode).
 
 A valid empty lexical ranking is a normal input to fusion (the result is
 then the semantic order). Any failure in either method raises: there is no
@@ -33,7 +37,7 @@ import psycopg
 
 from backend.database import connect as default_connect
 from backend.retrieval.fusion import reciprocal_rank_fusion
-from backend.retrieval.lexical import LexicalRetriever, chunk_source, search_rows
+from backend.retrieval.lexical import LexicalRetriever, chunk_source
 from backend.retrieval.models import (
     HybridChunk,
     HybridRequest,
@@ -79,7 +83,7 @@ class HybridRetriever:
     """Semantic + lexical retrieval fused by RRF, in one database snapshot.
 
     Reuses the semantic retriever's loaded embedding service and the lexical
-    retriever's SQL. Not thread-safe (the embedding service is not).
+    retriever's search. Not thread-safe (the embedding service is not).
     """
 
     def __init__(
@@ -149,13 +153,14 @@ class HybridRetriever:
         )
         logger.info(
             "Hybrid: %d of top %d from chunk set %d (space %s, candidates %d "
-            "semantic / %d lexical, k=%d) in %.1f ms (encode %.1f, database %.1f)",
+            "semantic / %d %s, k=%d) in %.1f ms (encode %.1f, database %.1f)",
             len(results),
             request.top_k,
             request.chunk_set_id,
             fingerprint[:12],
             len(semantic),
             len(lexical),
+            self._lexical.method,
             request.rank_constant,
             timings.total_ms,
             encoding_ms,
@@ -167,6 +172,7 @@ class HybridRetriever:
             timings=timings,
             semantic_candidates=len(semantic),
             lexical_candidates=len(lexical),
+            lexical_method=self._lexical.method,
         )
 
     def _run(
@@ -181,7 +187,7 @@ class HybridRetriever:
             collection, semantic = semantic_rows(
                 cur, semantic_request, query_vector, self._semantic.service.fingerprint
             )
-            lexical = search_rows(cur, lexical_request)
+            lexical = self._lexical.rows(cur, lexical_request)
         return collection, semantic, lexical, _ms(time.perf_counter() - t)
 
 

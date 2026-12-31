@@ -8,7 +8,8 @@ English configuration is named explicitly, never taken from the session.
 
 ``ts_rank_cd`` is not BM25: it weighs how many query terms occur and how
 close together, with no inverse document frequency and no length
-saturation. Scores are comparable only within one query.
+saturation. Scores are comparable only within one query. For BM25 see
+:mod:`backend.retrieval.bm25`.
 
 Guarantees shared with AFT-014 (same helpers): one ``REPEATABLE READ, READ
 ONLY`` transaction with a statement timeout; the schema must be current;
@@ -36,6 +37,7 @@ from backend.database import connect as default_connect
 from backend.ingestion.chunking import ChunkSpan
 from backend.ingestion.contextual import ChapterRef, PageLabel
 from backend.retrieval.models import (
+    TS_RANK_CD,
     ChunkSource,
     CollectionNotFoundError,
     LexicalChunk,
@@ -170,6 +172,8 @@ class LexicalRetriever:
     ``connect`` opens a connection when :meth:`search` is not given one.
     """
 
+    method = TS_RANK_CD
+
     def __init__(
         self, *, connect: Callable[[], psycopg.Connection] = default_connect
     ) -> None:
@@ -223,8 +227,9 @@ class LexicalRetriever:
             total_ms=_ms(time.perf_counter() - started),
         )
         logger.info(
-            "Lexical: %d of top %d from chunk set %d (chapter=%s, class=%s) in "
+            "Lexical (%s): %d of top %d from chunk set %d (chapter=%s, class=%s) in "
             "%.1f ms (database %.1f)",
+            self.method,
             len(results),
             request.top_k,
             request.chunk_set_id,
@@ -233,7 +238,18 @@ class LexicalRetriever:
             timings.total_ms,
             database_ms,
         )
-        return LexicalResponse(collection=collection, results=results, timings=timings)
+        return LexicalResponse(
+            collection=collection,
+            results=results,
+            timings=timings,
+            method=self.method,
+        )
+
+    def rows(
+        self, cur: psycopg.Cursor, request: LexicalRequest
+    ) -> list[dict[str, Any]]:
+        """The ranked rows, inside the caller's read-only transaction."""
+        return search_rows(cur, request)
 
     def _run(
         self, conn: psycopg.Connection, request: LexicalRequest
@@ -247,5 +263,5 @@ class LexicalRetriever:
                 prepare=False,
             )
             collection = _check_lexical_collection(cur.fetchone(), request.chunk_set_id)
-            rows = search_rows(cur, request)
+            rows = self.rows(cur, request)
         return collection, rows, _ms(time.perf_counter() - t)

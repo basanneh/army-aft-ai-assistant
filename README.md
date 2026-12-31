@@ -1757,6 +1757,15 @@ against `< 6`), with a machine load average of about 3. The cause is not
 established. The assertions were not changed; it remains AFT-029 technical
 debt.
 
+**Timing test in the AFT-016 follow-up (BM25, 2026-12-31).** The offline suite,
+split into three parts that ran at the same time, gave 2,779 passed, 1 failed, 207
+skipped (opt-in). The failure was
+`test_chunking_strategies.py::test_recursive_is_linear_on_pathological_text[words]`:
+0.0462 s against 0.0057 s, ratio 8.13, limit `< 6`. It passed in 3/3 reruns of its
+file and later in 3/3 isolated reruns of the case itself. Load from the parallel
+parts is the likely cause, but this is not proven. The code under test and the
+assertions were not changed. It joins the AFT-029 technical debt above.
+
 ### Security
 
 - **Content is untrusted data.** It is sliced and copied, never executed,
@@ -4201,7 +4210,7 @@ observations, not proven causes:
 
 ## Hybrid Retrieval (AFT-016)
 
-Three retrievers in `backend.retrieval`, all over one explicitly selected
+Four retrievers in `backend.retrieval`, all over one explicitly selected
 chunk set and only its **eligible** chunks:
 
 | Retriever | Module | Ranks by | Needs |
@@ -4209,6 +4218,7 @@ chunk set and only its **eligible** chunks:
 | `SemanticRetriever` (AFT-014, unchanged) | `semantic.py` | exact cosine distance | the embedding model and the pinned space |
 | `LexicalRetriever` | `lexical.py` | PostgreSQL full-text search, `ts_rank_cd` | the database only |
 | `HybridRetriever` | `hybrid.py` | Reciprocal Rank Fusion of both | both |
+| `Bm25Retriever` (follow-up) | `bm25.py` | BM25, in memory | the database, and an index built at startup |
 
 **Lexical search.** Migration 2 adds a stored, generated column
 `aft.chunks.search_vector = to_tsvector('english'::regconfig, text)` with a
@@ -4280,7 +4290,12 @@ planner settings.)
 
 ### Development comparison
 
-`python -m backend.evaluation.hybrid_comparison` runs seven configurations
+> **This section describes PostgreSQL `ts_rank_cd`, not BM25.** "Lexical" and
+> "hybrid" here, and in every AFT-016 and AFT-017 report from December 2026
+> before the 31st, mean `LexicalRetriever`. BM25 was measured later: see
+> [BM25 and production hybrid retrieval](#bm25-and-production-hybrid-retrieval-aft-016-follow-up).
+
+`python -m backend.evaluation.hybrid_comparison` ran these seven configurations
 on the **frozen 30-question development dataset only** (the holdout file is
 never opened: checked with a file-open audit hook), with the AFT-015 harness,
 evidence mapping and metric definitions, real searches, depth `max(20, K)`:
@@ -4296,10 +4311,10 @@ HF_HUB_OFFLINE=1 uv run --group embeddings python -m backend.evaluation.hybrid_c
 | Semantic K=5 | 21/30 (70.0%) | 0.260 | 0.867 | 0.811 | 0.797 | 0.600 | 1.000 (n=30) | 913 | 35.4 / 41.6 |
 | Semantic K=10 | 25/30 (83.3%) | 0.147 | 0.900 | 0.817 | 0.867 | 0.800 | 1.000 (n=30) | 1871 | 33.4 / 42.4 |
 | Semantic K=20 | 28/30 (93.3%) | 0.078 | 0.967 | 0.822 | 0.950 | 1.000 | 1.000 (n=30) | 3709 | 34.1 / 46.5 |
-| Lexical K=5 | 2/30 (6.7%) | 0.027 | 0.133 | 0.133 | 0.108 | 0.200 | 1.000 (n=7) | 0 | 2.9 / 4.2 |
-| Lexical K=10 | 3/30 (10.0%) | 0.017 | 0.167 | 0.139 | 0.142 | 0.400 | 1.000 (n=7) | 0 | 2.5 / 3.4 |
-| Hybrid K=5 (20 + 20) | 21/30 (70.0%) | 0.260 | 0.867 | 0.783 | 0.797 | 0.600 | 1.000 (n=30) | 910.5 | 33.9 / 47.7 |
-| Hybrid K=10 (20 + 20) | 25/30 (83.3%) | 0.147 | 0.900 | 0.788 | 0.867 | 0.800 | 1.000 (n=30) | 1873 | 37.1 / 57.3 |
+| Lexical K=5 (`ts_rank_cd`) | 2/30 (6.7%) | 0.027 | 0.133 | 0.133 | 0.108 | 0.200 | 1.000 (n=7) | 0 | 2.9 / 4.2 |
+| Lexical K=10 (`ts_rank_cd`) | 3/30 (10.0%) | 0.017 | 0.167 | 0.139 | 0.142 | 0.400 | 1.000 (n=7) | 0 | 2.5 / 3.4 |
+| Hybrid K=5 (`ts_rank_cd`, 20 + 20) | 21/30 (70.0%) | 0.260 | 0.867 | 0.783 | 0.797 | 0.600 | 1.000 (n=30) | 910.5 | 33.9 / 47.7 |
+| Hybrid K=10 (`ts_rank_cd`, 20 + 20) | 25/30 (83.3%) | 0.147 | 0.900 | 0.788 | 0.867 | 0.800 | 1.000 (n=30) | 1873 | 37.1 / 57.3 |
 
 Requirement recall and requirement satisfaction equal essential coverage in
 every semantic and hybrid row (lexical: recall 0.117 / 0.150, satisfaction
@@ -4357,8 +4372,8 @@ experimentation, with migration 2 (stored search vector and GIN index)
 retained. Hybrid retrieval is not the production default.
 
 **Deferred work** (not in AFT-016; each needs its own approval): lexical
-retrieval for natural-language questions, e.g. OR-style query construction,
-BM25-style weighting, keyword extraction or query rewriting; reranking is
+retrieval for natural-language questions (since done with BM25 in the follow-up
+below), keyword extraction or query rewriting; reranking is
 AFT-017 (see Cross-Encoder Reranking).
 
 **Limitations:** one publication; English stemming only; 30 questions (one
@@ -4380,6 +4395,129 @@ Each configuration reports attempted, scored and failed query counts; when
 no query is scored, metrics, latency and context size are `null`
 ("unavailable"), never zero. It exits 1 when a configuration has a
 retrieval error or missing evidence; the report is still written.
+
+## BM25 and production hybrid retrieval (AFT-016 follow-up)
+
+The API can answer from semantic and BM25 rankings combined. **Semantic retrieval
+stays the default.** Hybrid is on only with this server setting, and clients
+cannot choose it:
+
+```bash
+AFT_RETRIEVAL_STRATEGY=hybrid   # default: semantic
+```
+
+Hybrid takes 20 candidates from each method and fuses them with the same RRF
+(constant 60). Prompts, context format, citations and API responses are the same in
+both modes. Reranking stays off.
+
+### Two lexical methods
+
+| | `LexicalRetriever` | `Bm25Retriever` |
+| --- | --- | --- |
+| Score | PostgreSQL `ts_rank_cd`: how many query words, how close together | BM25: rarer words count more, repetition and length count less |
+| A chunk matches if it has | **every** query word | **any** query word |
+| Runs in | PostgreSQL, GIN index | memory of the API process |
+| Used by | the original AFT-016 and AFT-017 experiments, kept for comparison | the API's hybrid mode |
+
+### Scoring
+
+```text
+score(q, d) = Σ idf(t) · tf / (tf + k1 · (1 − b + b · len(d) / avg_len))
+idf(t)      = ln(1 + (N − df + 0.5) / (df + 0.5))
+```
+
+The sum is over the distinct words `t` of the question. `tf` is how often `t` occurs
+in the chunk, `df` how many chunks contain it, `N` the number of chunks, and `len`
+the chunk's number of words without stop words. `k1 = 1.2` and `b = 0.75` are the
+usual values and were not tuned.
+
+This is **Lucene's variant**: the `1 +` keeps the IDF positive even for a word in
+every chunk, and the original formula's constant factor `k1 + 1` is left out, which
+changes no order.
+
+- **Words** come from `aft.chunks.search_vector`, where the number of positions of a
+  word is its `tf`. PostgreSQL also parses the question, with the same rules. In
+  chunk set 47 all 25,108 counts equal those of PostgreSQL's parser. PostgreSQL
+  limits positions (255 per word); a chunk that reaches a limit is refused.
+- **Filters use collection-wide statistics.** `N`, `df` and `avg_len` cover every
+  eligible chunk. A chapter or content-class filter limits which chunks can be
+  returned, before the top candidates are taken, and does not change a score.
+- **Ties** keep document order. No match is a valid result: hybrid then returns the
+  semantic order.
+- **Checked against `bm25s` 0.3.17** (`method="lucene"`) with identical words and
+  parameters: 20,010 scores differ by at most 0.0000007. `bm25s` is not a
+  dependency; its test is skipped where it is not installed.
+
+### Index lifecycle
+
+- **Start:** built once per worker, only in hybrid mode. If that fails, the server
+  does not start.
+- **Size** (667 chunks): 1,804 words, 2.7 MB held and 6.1 MB while building, about
+  0.14 seconds. Each worker has its own copy.
+- **Threads** share the index without a lock, because it never changes.
+- **Staleness:** every search compares a digest of all indexed data (order, ids,
+  filters, words and positions) and the checkpoint's hash, in the same database
+  snapshot as the semantic search. A difference is an error:
+  `server_misconfigured`, never an abstention or a semantic answer. The check
+  takes about 12 ms and grows with the collection.
+- **Refresh:** restart the server.
+
+### Results on the 30 development questions
+
+The same command as above now also runs BM25 (31 December 2026). No setting was
+tuned, and the holdout was not opened. The semantic and
+`ts_rank_cd` rows reproduce their earlier reports exactly, and a second run
+reproduced every number except latency.
+
+| Config | Complete | P@K | Hit@K | MRR@K | Ess. coverage | BGE tokens median |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Semantic K=5 | 21/30 | 0.260 | 0.867 | 0.811 | 0.797 | 913 |
+| BM25 K=5 | 20/30 | 0.227 | 0.900 | 0.741 | 0.794 | 999 |
+| BM25 hybrid K=5 | 24/30 | 0.280 | 0.933 | 0.828 | 0.867 | 1,043 |
+| Semantic K=10 | 25/30 | 0.147 | 0.900 | 0.817 | 0.867 | 1,871 |
+| BM25 K=10 | 24/30 | 0.137 | 1.000 | 0.755 | 0.897 | 2,275 |
+| BM25 hybrid K=10 | 27/30 | 0.157 | 1.000 | 0.836 | 0.950 | 2,110 |
+| Semantic K=20 | 28/30 | 0.078 | 0.967 | 0.822 | 0.950 | 3,709 |
+| BM25 K=20 | 27/30 | 0.078 | 1.000 | 0.755 | 0.950 | 4,572 |
+| BM25 hybrid K=20 | 29/30 | 0.082 | 1.000 | 0.836 | 0.983 | 4,005 |
+
+**BM25 hybrid against semantic, question by question:**
+
+| K | Newly complete | No longer complete | Partly worse |
+| --- | --- | --- | --- |
+| 5 | d017, d025, d028 | none | d016 misses one more requirement; first evidence one rank later in d008, d014, d015, d019 |
+| 10 | d004, d017, d025 | **d020** loses one of its requirements | first evidence one rank later in d008, d014, d015, d019, and from rank 6 to 9 in d027 |
+| 20 | d004 | none | as at K=10 |
+
+d010 stays incomplete in every configuration. At K=10 the API's limit of 12,000
+characters excluded no chunk in either mode, so 25 and 27 are also the counts of
+the evidence that reaches the prompt.
+
+**Acronyms.** Only one development question has one (d025, "ATP 7-22.02"): its first
+evidence moves from rank 15 to rank 3. As a separate one-off check, "What is X?" was
+asked for 49 acronyms and drill codes of the publication (such as CD2 or PD4). It
+counted how many of the top 5 chunks contain the literal term, out of 146 possible:
+semantic 64, BM25 134, hybrid 129. This shows that the term is found, **not** that
+the chunk answers the question.
+
+**Costs.** Median retrieval time at K=10 was 65.5 ms against 49.5 ms for semantic (P95
+87.3 and 68.8; 150 searches each, one local machine). Most of the difference is the
+staleness check. Hybrid also returns more contents and index pages: 43 of 300 chunks
+against 26.
+
+**Limitations:** one publication and 30 questions, where one question is 3.3 points.
+These questions had already been used in the BM25 practice notebook, so this is not
+a blind test. **Answer quality with hybrid retrieval has not been measured.** The
+AFT-040 baseline is for semantic retrieval, and its runner refuses to start in
+hybrid mode.
+
+### Tests
+
+```bash
+# From backend/
+uv run pytest tests/test_bm25.py                              # offline
+AFT_DB_TESTS=1 uv run pytest tests/test_bm25_integration.py   # local database
+```
 
 ## Cross-Encoder Reranking (AFT-017)
 
@@ -4524,6 +4662,7 @@ How it runs:
   as verified by an audit hook. The AFT-015 metric definitions are
   unchanged.
 - **Hybrid settings:** `candidate_k = 20` per method and `rank_constant = 60`.
+  Its lexical half is PostgreSQL's `ts_rank_cd`, not BM25.
 - **Diagnostic depth:** a reranked configuration's diagnostic depth D is its
   candidate pool. The pool is never enlarged for the harness, so
   `ranking_miss` means "in the pool, cut by K".
@@ -5394,7 +5533,7 @@ RetrievalRequest + RagOptions
         │
         ▼
 1. resolve the grounded_answer prompt version in the injected registry  ── unknown version: PromptVersionError (no retrieval)
-2. retriever.search(request)        SemanticRetriever; opens and closes its own connection
+2. retriever.search(request)        SemanticRetriever, or HybridRetriever if configured; opens and closes its own connection
 3. check the response against the request (type, chunk set, embedding space, top_k, filters)
 4. assemble_context(response, max_chars=options.max_context_chars)
 5. context empty? ── yes ──► nothing retrieved:          RagResult(status="insufficient_evidence")
@@ -5427,7 +5566,7 @@ The 8,000-character budget and 256 output tokens in the examples are illustrativ
 
 ### Dependency injection
 
-- **Retriever:** any object with `search(request) -> RetrievalResponse` (the `Retriever` protocol). In production that's `SemanticRetriever`. Hybrid, lexical and reranked responses are rejected: semantic retrieval stays the only production path, and nothing activates BM25-style or reranked retrieval automatically.
+- **Retriever:** any object with a matching `search(request)` (the `Retriever` protocol). A `RetrievalRequest` accepts only a semantic `RetrievalResponse`, and a `HybridRequest` only a `HybridResponse`. In production that's `SemanticRetriever` unless the server is set to hybrid (see AFT-016 follow-up). Lexical and reranked responses are rejected, and nothing activates hybrid or reranked retrieval automatically.
 - **Provider:** any `LLMProvider`. `backend.rag` never imports the Anthropic SDK. There's no provider factory, no default provider, no routing, no retry and no fallback, and `MockProvider` is never used unless you pass it in.
 - **Registry:** the same injected `PromptRegistry` resolves the version before retrieval and renders the prompt. The resolved version is passed to the builder explicitly, so a version can't be resolved in one registry and rendered from another.
 
@@ -5845,6 +5984,7 @@ Read once at startup. Clients can't change any of it. An invalid value stops sta
 |---|---|---|
 | `AFT_CHUNK_SET_ID` | required | The collection to search |
 | `AFT_EMBEDDING_FINGERPRINT` | required | Its complete 64-character embedding-space fingerprint |
+| `AFT_RETRIEVAL_STRATEGY` | `semantic` | `semantic` or `hybrid` (semantic and BM25). Hybrid needs `AFT_TOP_K` of at most 20 |
 | `AFT_TOP_K` | 10 | Evaluated for **retrieval** only (AFT-015: 0.833 of development questions complete, 0.700 at K=5) |
 | `AFT_MAX_CONTEXT_CHARS` | 12,000 | **Provisional.** Fits all 10 chunks for each of the 30 development questions (largest: 10,056 characters); 8,000 did for only 16 |
 | `AFT_MAX_OUTPUT_TOKENS` | 1,024 | **Provisional.** At most the Claude model's own limit |
@@ -6303,7 +6443,7 @@ Proposals from the baseline. **None is implemented**; each needs its own approve
 
 | Area | Evidence | Proposal |
 |---|---|---|
-| Retrieval | All 4 requirements missed for lack of evidence are retrieval misses; evidence is complete for 25/30 questions | Compare K=20 end to end. AFT-016 measured 28/30 at K=20 and no gain from BM25 fusion at K=10. K=20 roughly doubles the context (3,709 against 1,871 tokens), so the 12,000-character limit must be reviewed too. d004 is still missed at K=20 |
+| Retrieval | All 4 requirements missed for lack of evidence are retrieval misses; evidence is complete for 25/30 questions | Compare K=20 end to end. AFT-016 measured 28/30 at K=20 and no gain from `ts_rank_cd` fusion at K=10 (this table first called that BM25, which was wrong; BM25 was measured in the AFT-016 follow-up). K=20 roughly doubles the context (3,709 against 1,871 tokens), so the 12,000-character limit must be reviewed too. d004 is still missed at K=20 |
 | Context ordering | d005: one exercise was split over two chunks and supplied in reverse, and the answer presents it as two sequences | Keep chunks of one section together and in document order |
 | Prompting | At least 13 of 30 answers add a remark about what the evidence does not say; many add background that was not asked for; d009 misstates which counts have forceful jumps | A new prompt version that answers only the question and mentions a gap only when a requested part is missing |
 | Citations | Claims without a supporting citation in d003, d012, d017, d020 and d028, among others | Ask for a citation on every factual sentence, from a source that states the whole claim |

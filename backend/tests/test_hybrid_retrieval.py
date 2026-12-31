@@ -36,6 +36,13 @@ from backend.retrieval import (
     SemanticRetriever,
 )
 from backend.retrieval import hybrid as hybrid_module
+from backend.retrieval import lexical as lexical_module
+from backend.retrieval.bm25 import (
+    Bm25Document,
+    Bm25Index,
+    Bm25Retriever,
+    IndexIdentity,
+)
 from backend.retrieval.lexical import LEXICAL_SEARCH_SQL, lexical_parameters
 
 pytestmark = pytest.mark.unit
@@ -212,7 +219,7 @@ def recorded(monkeypatch):
 
     monkeypatch.setattr(hybrid_module, "read_only_transaction", transaction)
     monkeypatch.setattr(hybrid_module, "semantic_rows", semantic_rows)
-    monkeypatch.setattr(hybrid_module, "search_rows", search_rows)
+    monkeypatch.setattr(lexical_module, "search_rows", search_rows)
     return calls, state
 
 
@@ -348,7 +355,7 @@ def test_comparison_refuses_holdout_queries():
     with pytest.raises(EvaluationInputError, match="development split only"):
         hc.run_comparison(
             dataset(split="holdout"), None, None, semantic=None, lexical=None,
-            hybrid=None, classes={}, chunk_tokens={}, chunk_chars={},
+            hybrid=None, bm25=None, bm25_hybrid=None, classes={}, chunk_tokens={}, chunk_chars={},
         )  # fmt: skip
 
 
@@ -375,6 +382,45 @@ def test_comparison_lists_improvements_regressions_and_subsets():
     }  # fmt: skip
     assert hc.ABBREVIATION.search("How does ATP 7-22.02 define a grip?")
     assert not hc.ABBREVIATION.search("How do I perform the Rower?")
+
+
+def test_question_changes_show_partial_gains_losses_and_moves():
+    from backend.evaluation import hybrid_comparison as hc
+
+    def entry(missing, ranks, classification="partial"):
+        return {
+            "classification": classification,
+            "unsatisfied_essential_at_k": missing,
+            "satisfied_at_rank": ranks,
+        }
+
+    old = {
+        "gain": entry(["r1", "r2"], {"r1": None, "r2": 15}),
+        "loss": entry([], {"r1": 2}),
+        "moved": entry([], {"r1": 1}),
+        "same": entry([], {"r1": 1}),
+        "failed": entry([], {}, "retrieval_error"),
+    }
+    new = {
+        "gain": entry(["r2"], {"r1": 3, "r2": 15}),
+        "loss": entry(["r1"], {"r1": 12}),
+        "moved": entry([], {"r1": 4}),
+        "same": entry([], {"r1": 1}),
+        "failed": entry([], {"r1": 1}),
+    }
+    configs = {
+        f"{method}-k{k}": {"per_query": old if method == "semantic" else new}
+        for method in ("semantic", "bm25", "bm25-hybrid")
+        for k in (5, 10, 20)
+    }
+    changed = hc.question_changes(configs)["bm25-hybrid-k5-vs-semantic-k5"]
+    assert [(c["query_id"], c["effect"]) for c in changed] == [
+        ("gain", "gain"),
+        ("loss", "loss"),
+        ("moved", "moved"),
+    ]
+    assert changed[0]["semantic"] == {"missing": ["r1", "r2"], "first_rank": None}
+    assert changed[1]["bm25-hybrid"] == {"missing": ["r1"], "first_rank": None}
 
 
 def test_historical_check_reports_differing_rankings():
@@ -588,6 +634,9 @@ def offline_cli(monkeypatch, tmp_path):
         return state["make"](method)
 
     monkeypatch.setattr(hc, "rankers", rankers)
+    index = Bm25Index([Bm25Document(0, "c", {"word": 1})])
+    built = Bm25Retriever(index, IndexIdentity(1, "0" * 64, 1, "0" * 64))
+    monkeypatch.setattr(hc.Bm25Retriever, "build", lambda chunk_set_id: built)
 
     def run(make_ranker):
         state["make"] = make_ranker

@@ -14,6 +14,7 @@ import threading
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
+from dataclasses import replace
 from typing import Any
 
 import anthropic
@@ -57,9 +58,16 @@ from backend.llm import (
     ProviderTimeoutError,
 )
 from backend.rag import RagService
-from backend.retrieval import CollectionNotFoundError, SemanticRetriever
+from backend.retrieval import (
+    CollectionNotFoundError,
+    HybridRequest,
+    LexicalIndexError,
+    RetrievalRequest,
+    SemanticRetriever,
+)
 
 WAIT = 10
+HYBRID = replace(SETTINGS, retrieval_strategy="hybrid")
 ENV = {"AFT_CHUNK_SET_ID": "47", "AFT_EMBEDDING_FINGERPRINT": FP}
 
 
@@ -74,6 +82,7 @@ def test_settings_defaults() -> None:
         max_context_chars=12_000,
         max_output_tokens=1_024,
         max_concurrent_requests=4,
+        retrieval_strategy="semantic",
     )
     options = ApiSettings.from_env({**ENV, "AFT_TOP_K": " "}).rag_options()
     assert options.prompt_version == "1.2.0"
@@ -89,6 +98,8 @@ def test_settings_defaults() -> None:
         ("AFT_EMBEDDING_FINGERPRINT", ""),
         ("AFT_EMBEDDING_FINGERPRINT", FP[:12]),
         ("AFT_TOP_K", "101"),
+        ("AFT_RETRIEVAL_STRATEGY", "bm25"),
+        ("AFT_RETRIEVAL_STRATEGY", "Hybrid"),
         ("AFT_TOP_K", "-1"),
         ("AFT_MAX_CONTEXT_CHARS", "1.5"),
         ("AFT_MAX_OUTPUT_TOKENS", "128001"),
@@ -100,6 +111,24 @@ def test_invalid_settings_name_the_variable_only(name: str, value: str) -> None:
         ApiSettings.from_env({**ENV, name: value})
     if value not in ("", "0"):
         assert value not in str(caught.value)
+
+
+def test_hybrid_retrieval_must_be_chosen() -> None:
+    for blank in ({}, {"AFT_RETRIEVAL_STRATEGY": " "}):
+        request = ApiSettings.from_env({**ENV, **blank}).retrieval_request("q")
+        assert request == RetrievalRequest("q", 47, FP, top_k=10)
+    env = {**ENV, "AFT_RETRIEVAL_STRATEGY": "hybrid"}
+    assert ApiSettings.from_env(env).retrieval_request("q") == HybridRequest(
+        "q", 47, FP, top_k=10, candidate_k=20, rank_constant=60
+    )
+
+
+def test_hybrid_top_k_is_limited_to_the_candidates() -> None:
+    env = {**ENV, "AFT_RETRIEVAL_STRATEGY": "hybrid"}
+    assert ApiSettings.from_env({**env, "AFT_TOP_K": "20"}).top_k == 20
+    with pytest.raises(ApiConfigError, match="AFT_TOP_K must be at most 20"):
+        ApiSettings.from_env({**env, "AFT_TOP_K": "21"})
+    assert ApiSettings.from_env({**ENV, "AFT_TOP_K": "21"}).top_k == 21
 
 
 # ----------------------------------------------------------------- app lifecycle
@@ -197,6 +226,65 @@ def test_build_runtime_checks_the_collection_without_the_llm(
     assert request.top_k == 1
     assert provider.call_count == 0
     assert isinstance(runtime.service, RagService)
+
+
+def test_semantic_mode_never_builds_a_bm25_index(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    retriever = FakeRetriever(response(chunk(1)))
+    monkeypatch.setattr(runtime_module, "SemanticRetriever", lambda service: retriever)
+    for name in ("HybridRetriever", "Bm25Retriever"):
+        monkeypatch.setattr(runtime_module, name, None)  # any use would fail
+    build_runtime(SETTINGS, MockProvider(), load_embeddings=FakeEmbeddings)  # type: ignore[arg-type]
+    assert [type(r) for r in retriever.requests] == [RetrievalRequest]
+
+
+def test_hybrid_mode_builds_one_index_and_checks_the_collection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    semantic, index = object(), object()
+    built: list[Any] = []
+    hybrid = FakeRetriever(None)
+
+    def build(chunk_set_id: int) -> object:
+        built.append(chunk_set_id)
+        return index
+
+    def make_hybrid(first: object, second: object) -> FakeRetriever:
+        assert (first, second) == (semantic, index)
+        return hybrid
+
+    monkeypatch.setattr(runtime_module, "SemanticRetriever", lambda service: semantic)
+    monkeypatch.setattr(runtime_module.Bm25Retriever, "build", build)
+    monkeypatch.setattr(runtime_module, "HybridRetriever", make_hybrid)
+    provider = MockProvider()
+    build_runtime(HYBRID, provider, load_embeddings=FakeEmbeddings)  # type: ignore[arg-type]
+    assert built == [47]
+    (request,) = hybrid.requests
+    assert isinstance(request, HybridRequest) and request.top_k == 1
+    assert provider.call_count == 0
+
+
+def test_a_failed_index_stops_startup_without_a_semantic_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def build(chunk_set_id: int) -> object:
+        raise LexicalIndexError("incomplete term frequencies")
+
+    semantic = FakeRetriever(response(chunk(1)))
+    monkeypatch.setattr(runtime_module, "SemanticRetriever", lambda service: semantic)
+    monkeypatch.setattr(runtime_module.Bm25Retriever, "build", build)
+
+    @contextmanager
+    def factory() -> Iterator[ApiRuntime]:
+        yield build_runtime(HYBRID, MockProvider(), load_embeddings=FakeEmbeddings)  # type: ignore[arg-type]
+
+    with (
+        pytest.raises(StartupError, match="incomplete term frequencies"),
+        TestClient(create_app(runtime_factory=factory)),
+    ):
+        pass
+    assert semantic.requests == []
 
 
 @pytest.fixture
