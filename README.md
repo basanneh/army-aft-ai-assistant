@@ -23,8 +23,9 @@ structured citations (AFT-023) and a FastAPI endpoint that serves them
 (AFT-040) has been measured on 30 development questions with an automated,
 not human-verified judge.
 It also has a React frontend
-with a responsive application layout (FE-002), which does not accept questions
-or call the API yet. Other application features are not yet implemented.
+with a responsive layout (FE-002) and a chat interface (FE-003) whose replies are
+simulated: it does not call the API yet. Other application features are not yet
+implemented.
 
 ## Technology Stack
 

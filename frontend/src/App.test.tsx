@@ -121,14 +121,15 @@ describe("application", () => {
     expect(window.location.hash).toBe("#/about");
   });
 
-  it("does not accept questions yet and says so", () => {
+  it("enables the composer and says that replies are simulated", () => {
     render(<App />);
     const form = screen.getByRole("form", { name: "Ask a question" });
 
     const input = within(form).getByRole("textbox", { name: "Your question" });
-    expect(input).toBeDisabled();
-    expect(input).toHaveAccessibleDescription("Chat is not available yet.");
-    expect(within(form).getByRole("button", { name: "Ask" })).toBeDisabled();
+    expect(input).toBeEnabled();
+    expect(input).toHaveAccessibleDescription(
+      "Replies are simulated, not Army guidance.",
+    );
   });
 
   it("contains no images, logos or insignia", () => {

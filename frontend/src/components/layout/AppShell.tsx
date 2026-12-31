@@ -1,10 +1,12 @@
-import { type ReactNode, useEffect, useRef } from "react";
+import { type ReactNode, useEffect, useRef, useState } from "react";
 import { CONTENT_ID, focusContent, type ViewId } from "../../navigation.ts";
 import { AppHeader } from "./AppHeader.tsx";
 import { Sidebar } from "./Sidebar.tsx";
 
 interface AppShellProps {
   currentView: ViewId;
+  /** Announced to screen readers in every view. */
+  status: string;
   children: ReactNode;
 }
 
@@ -15,8 +17,15 @@ interface AppShellProps {
  * windows (below the `tall` variant in index.css) the whole page scrolls
  * instead, so that the fixed parts cannot squeeze out the content.
  */
-export function AppShell({ currentView, children }: AppShellProps) {
+export function AppShell({ currentView, status, children }: AppShellProps) {
   const previousView = useRef(currentView);
+  const [menuOpen, setMenuOpen] = useState(false);
+
+  // While the menu is open, everything behind it is inert, and a change to the
+  // live region would not be announced. Hold it back; closing the menu then
+  // announces the latest status, or nothing if it did not change.
+  const [announced, setAnnounced] = useState(status);
+  if (!menuOpen && announced !== status) setAnnounced(status);
 
   // Changing the hash does not move focus as loading a page would. Move it to
   // the new view, but leave it alone on first load. This runs after MobileNav's
@@ -41,7 +50,13 @@ export function AppShell({ currentView, children }: AppShellProps) {
         Skip to main content
       </a>
 
-      <AppHeader currentView={currentView} />
+      {/* Always mounted: a live region that appears with its text already in it
+          is usually not announced. */}
+      <p role="status" className="sr-only">
+        {announced}
+      </p>
+
+      <AppHeader currentView={currentView} onMenuOpenChange={setMenuOpen} />
 
       <div className="flex min-h-0 flex-1">
         <Sidebar currentView={currentView} />
