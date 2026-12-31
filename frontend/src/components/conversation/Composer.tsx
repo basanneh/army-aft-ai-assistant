@@ -59,7 +59,10 @@ export function Composer({
   const length = countCharacters(draft);
 
   function submit() {
-    inputRef.current?.focus();
+    // Sending shows the new question. Firefox scrolls to a focused element later
+    // than that, and on a short window would push the question out of view.
+    const sends = !pending && problem === null;
+    inputRef.current?.focus({ preventScroll: sends });
     if (pending) return;
     setAttempted(problem !== null);
     if (problem === null) onSend();

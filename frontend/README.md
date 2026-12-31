@@ -3,7 +3,7 @@
 The browser client for the Army Fitness AI Assistant: a single-page React
 application written in TypeScript, built with Vite and styled with Tailwind CSS.
 
-**Current status (FE-005):** the chat sends each question to the backend API and
+**Current status (FE-006):** the chat sends each question to the backend API and
 shows its answer. Each question is answered independently, without conversation
 memory. Answers link to structured source details. There is no authentication,
 persistence or streaming. The interface states that the application is
@@ -88,17 +88,20 @@ be reached". To use another address, set `AFT_API_PROXY_TARGET`
 
 All commands run from `frontend/`.
 
-| Command                | What it does                                                            |
-| ---------------------- | ----------------------------------------------------------------------- |
-| `npm run dev`          | Start the development server at <http://localhost:5173> with hot reload |
-| `npm run build`        | Type-check, then build the production bundle into `dist/`               |
-| `npm run preview`      | Serve the production build from `dist/` at <http://localhost:4173>      |
-| `npm run lint`         | ESLint, including type-aware rules                                      |
-| `npm run format`       | Format all files with Prettier                                          |
-| `npm run format:check` | Check formatting without changing files (for CI)                        |
-| `npm run typecheck`    | Type-check with the TypeScript compiler (no output files)               |
-| `npm run test`         | Run the tests once and exit (non-interactive, for CI)                   |
-| `npm run test:watch`   | Run the tests in watch mode while developing                            |
+| Command                        | What it does                                                            |
+| ------------------------------ | ----------------------------------------------------------------------- |
+| `npm run dev`                  | Start the development server at <http://localhost:5173> with hot reload |
+| `npm run build`                | Type-check, then build the production bundle into `dist/`               |
+| `npm run preview`              | Serve the production build from `dist/` at <http://localhost:4173>      |
+| `npm run lint`                 | ESLint, including type-aware rules                                      |
+| `npm run format`               | Format all files with Prettier                                          |
+| `npm run format:check`         | Check formatting without changing files (for CI)                        |
+| `npm run typecheck`            | Type-check with the TypeScript compiler (no output files)               |
+| `npm run test`                 | Run the tests once and exit (non-interactive, for CI)                   |
+| `npm run test:watch`           | Run the tests in watch mode while developing                            |
+| `npm run test:e2e`             | Browser tests in Chromium and Firefox ([details](e2e/README.md))        |
+| `npm run test:e2e:webkit`      | Browser tests in WebKit, in Docker                                      |
+| `npm run test:e2e:integration` | Browser tests with the local API and database, and a mock model         |
 
 ### Production build
 
@@ -107,7 +110,7 @@ npm run build     # writes dist/ (git-ignored)
 npm run preview   # serves dist/ locally to check the production build
 ```
 
-`dist/` is a static site (HTML, JavaScript and CSS) `dist/` is a static site (HTML, JavaScript and CSS). Vite's proxy is not part of
+`dist/` is a static site (HTML, JavaScript and CSS). Vite's proxy is not part of
 it, so production needs its own routing.
 
 ### Production routing requirements
@@ -167,22 +170,8 @@ text, rather than by CSS classes.
   types and the parser together: nothing generates them from the backend.
 - jsdom does not calculate layout, and it has no modal dialogs or `matchMedia`.
   `setup.ts` adds minimal stand-ins, so these tests do **not** prove responsive
-  layout, scrolling, focus trapping or Escape. For FE-002 to FE-005 those were
-  checked once in headless Chrome. Question box height, scrolling and
-  announcements were also checked in headless Firefox 162, with `field-sizing` on
-  and switched off; Firefox 128 itself was not tested. Repeatable browser tests with Playwright are
-  planned for FE-006.
-- **No screen reader has been tested.** Tests check when the live region changes,
-  and Chrome's accessibility tree was checked with the menu open and closed. That
-  does not show what a screen reader says. Verification with one is deferred to
-  FE-006.
-- **One browser check failed once, cause unknown.** In FE-004's one-off Chrome
-  checks of the production build, the About page check at 1440 × 900 failed on the
-  first page load while other browser checks were running. It tests for sideways
-  scrolling and for the page's wording together, and did not record which one
-  failed. It passed in two later full runs and six separate loads. FE-006 must
-  investigate it: check the two separately, on a first load and under load, and do
-  not hide it with automatic test retries.
+  layout, scrolling, focus trapping or Escape. The
+  [browser tests](e2e/README.md) do.
 - **The IME tests use simulated key events.** They check the code's rule for not
   sending while text is being composed. They are not verification in real Safari,
   with a real input method, or with a mobile keyboard.
@@ -193,6 +182,18 @@ text, rather than by CSS classes.
 npm run test                          # all tests, once
 npx vitest run src/App.test.tsx       # one file
 npm run test:watch                    # re-run on change
+```
+
+### Browser tests
+
+[Playwright](https://playwright.dev/) tests the production build in Chromium,
+Firefox and WebKit. **[`e2e/README.md`](e2e/README.md)** describes the
+prerequisites, the protection against paid calls, what is and is not verified, and
+how to use the suite in CI.
+
+```bash
+npx playwright install chromium firefox   # once
+npm run test:e2e
 ```
 
 ## Application layout
@@ -362,8 +363,8 @@ from a mock language model.
   each reply's own elements, so a reference cannot open another reply's source.
 - **Focus:** a reference is a button, not a link, because the URL hash selects the
   view. It moves focus to the card. **Back to answer** returns to the reference
-  that was used last for that source, or to the first one if none was used or
-  About was visited since. Both show an outline on any focus, not only after a key
+  that was used last for that source, also after a visit to About, or to the first
+  one if none was used. Both show an outline on any focus, not only after a key
   press, so that mouse and touch users can see where they are.
 - **Missing metadata** is shown as "Not recorded". An empty page label counts as
   missing, and another page's label is never used instead.
@@ -372,7 +373,8 @@ from a mock language model.
 - **Not available:** the API sends neither the passage text nor a link to the PDF.
 - **Scrolling:** opening or closing technical details does not move the user. The
   unit tests simulate find-in-page. The real one was checked once, with Ctrl+F in
-  Chrome 158 and Firefox 162's own find command. Safari was not checked.
+  Chrome 158 and Firefox 162's own find command
+  ([details](e2e/README.md#find-in-page)). Safari was not checked.
 
 ## Environment configuration
 
@@ -396,11 +398,11 @@ Vite reads `.env` files when the dev server starts or a build runs, so restart
 
 ## Code quality
 
-| Tool       | Configuration                                              | Role                 |
-| ---------- | ---------------------------------------------------------- | -------------------- |
-| TypeScript | `tsconfig.json`, `tsconfig.app.json`, `tsconfig.node.json` | Strict type checking |
-| ESLint     | `eslint.config.js`                                         | Linting              |
-| Prettier   | defaults; `.prettierignore`                                | Formatting           |
+| Tool       | Configuration                                                                   | Role                 |
+| ---------- | ------------------------------------------------------------------------------- | -------------------- |
+| TypeScript | `tsconfig.json`, `tsconfig.app.json`, `tsconfig.node.json`, `tsconfig.e2e.json` | Strict type checking |
+| ESLint     | `eslint.config.js`                                                              | Linting              |
+| Prettier   | defaults; `.prettierignore`                                                     | Formatting           |
 
 **TypeScript settings:**
 
@@ -408,6 +410,7 @@ Vite reads `.env` files when the dev server starts or a build runs, so restart
   `noUnusedParameters`, `noFallthroughCasesInSwitch` and `verbatimModuleSyntax`;
 - `tsconfig.app.json` covers `src/`, which runs in the browser and in tests;
 - `tsconfig.node.json` covers `vite.config.ts`, which runs in Node.js;
+- `tsconfig.e2e.json` covers the browser tests and Playwright's configuration;
 - the compiler only type-checks; Vite does the actual compilation.
 
 **ESLint rules:**
@@ -460,10 +463,14 @@ frontend/
 ├── .env.example            # Documented environment variables (placeholders)
 ├── .prettierignore         # Files Prettier skips
 ├── eslint.config.js        # ESLint flat configuration
-├── tsconfig.json           # References the two configurations below
+├── tsconfig.json           # References the three configurations below
 ├── tsconfig.app.json       # Strict TypeScript for src/ (browser and tests)
 ├── tsconfig.node.json      # Strict TypeScript for vite.config.ts (Node.js)
+├── tsconfig.e2e.json       # Strict TypeScript for the browser tests
 ├── vite.config.ts          # Vite plugins, API proxy and Vitest settings
+├── playwright.config.ts    # Browser tests with planned API answers
+├── playwright.integration.config.ts  # Opt-in: real API, mock model
+├── e2e/                    # Browser tests (see e2e/README.md)
 └── src/
     ├── main.tsx            # Mounts <App /> into #root
     ├── App.tsx             # Chooses the view and sets the page title
@@ -480,23 +487,20 @@ frontend/
         └── setup.ts        # Test setup (DOM matchers, cleanup, stand-ins)
 ```
 
-Generated and ignored: `node_modules/`, `dist/`, `coverage/` and `*.tsbuildinfo`.
+Generated and ignored: `node_modules/`, `dist/`, `coverage/`, `test-results/`,
+`playwright-report/` and `*.tsbuildinfo`.
 
 > **Avoid a directory named `lib`.** The repository's `.gitignore` still contains
 > the Python template rule `lib/`, which ignores **any** directory named `lib`,
 > including `frontend/src/lib/`. Files there would silently never be committed.
 > Use another name (for example `src/utils/`), or narrow the rule first.
 
-## Carried into FE-006
+## Not verified yet
 
-- Test with a real screen reader.
-- Check Safari and mobile browsers.
-- Investigate the intermittent About page failure from FE-004 (see
-  [Testing](#testing)).
-- Add repeatable automated end-to-end tests. The browser checks so far were one-off
-  scripts.
-- Citation focus after navigation: after a visit to About, **Back to answer** goes to
-  the first reference to a source, not to the one used last.
+Safari, real phones and tablets, a person using a screen reader, and screen readers
+other than Orca have not been tried. The one failure of the About page check in
+FE-004 could not be reproduced and is unresolved. Details are in
+[`e2e/README.md`](e2e/README.md#what-has-been-verified-and-how).
 
 ## Known limitations
 
@@ -505,6 +509,9 @@ Generated and ignored: `node_modules/`, `dist/`, `coverage/` and `*.tsbuildinfo`
   `typescript-eslint` supports TypeScript 7.
 - **Real Claude answers have not been tried in the interface.** FE-004 was checked
   with the real API and retrieval but a mock language model.
+- **`npm audit` reports two moderate vulnerabilities** (30 December 2026) in
+  `minimatch` and `@isaacs/nonrecursive-glob-match`, which only development tools
+  use. Neither is in the production bundle. Updating them is separate work.
 - **The contract is copied by hand.** A backend change that breaks it shows up as
   an unreadable response, not as a build error.
 - **No favicon:** deliberately empty, since the project uses no logos or insignia.

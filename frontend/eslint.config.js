@@ -7,7 +7,7 @@ import globals from "globals";
 import tseslint from "typescript-eslint";
 
 export default defineConfig([
-  globalIgnores(["dist", "coverage"]),
+  globalIgnores(["dist", "coverage", "test-results", "playwright-report"]),
   {
     // Application, test and Vite config code: type-aware strict rules
     // (including no `any`), React Hooks rules and Fast Refresh safety.
@@ -27,6 +27,11 @@ export default defineConfig([
         tsconfigRootDir: import.meta.dirname,
       },
     },
+  },
+  {
+    // Browser tests: no React here. Playwright's `use` is not React's hook.
+    files: ["e2e/**/*.ts"],
+    rules: { "react-hooks/rules-of-hooks": "off" },
   },
   {
     // This configuration file itself (plain JavaScript, run by Node.js).
