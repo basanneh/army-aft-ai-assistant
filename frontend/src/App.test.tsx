@@ -146,6 +146,11 @@ describe("application", () => {
       screen.getByRole("region", { name: "Current status" }),
     ).toHaveTextContent(/does not know your earlier questions/);
     expect(
+      screen.getByRole("region", { name: "Current status" }),
+    ).toHaveTextContent(
+      /does not show that the passage supports the statement, or that the statement is correct/,
+    );
+    expect(
       screen.getByRole("region", { name: "Your questions" }),
     ).toHaveTextContent(/Claude, an AI model from Anthropic/);
     expect(screen.getByRole("main")).not.toHaveTextContent(

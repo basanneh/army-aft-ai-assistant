@@ -1,6 +1,7 @@
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import App from "../../App.tsx";
+import { GENERATED } from "../../test/askResponses.ts";
 import { createDeferredService } from "../../test/deferredService.ts";
 
 // jsdom has no layout, so this fakes one scrolling region whose last message
@@ -273,4 +274,74 @@ it("shows the user's next question even after scrolling away", async () => {
     ask("Next");
   });
   expect(layout.top).toBe(end());
+});
+
+describe("technical details", () => {
+  const DETAILS = 300;
+  /** Browsers send the click first, then the content changes size. */
+  function toggleDetails(pixels: number) {
+    fireEvent.click(screen.getByText("Technical details"));
+    layout.content += pixels;
+    layout.item += pixels;
+    layout.top = Math.min(layout.top, end());
+    resizeCallbacks.forEach((callback) => {
+      callback();
+    });
+  }
+  async function answered() {
+    const deferred = setUp();
+    ask();
+    layout.content += 220;
+    layout.item = 300;
+    await deferred.call(0).answer(GENERATED.answer, GENERATED);
+    expect(layout.top).toBe(end());
+    return deferred;
+  }
+
+  it("do not move the user when opened or closed", async () => {
+    await answered();
+    const top = layout.top;
+    toggleDetails(DETAILS);
+    expect(layout.top).toBe(top);
+    // Nor afterwards: the user is reading them.
+    composerTakes(24);
+    expect(layout.top).toBe(top);
+    composerTakes(-24);
+    toggleDetails(-DETAILS);
+    expect(layout.top).toBe(top);
+  });
+
+  it("leave a user at the end following again once closed", async () => {
+    await answered();
+    toggleDetails(DETAILS);
+    toggleDetails(-DETAILS);
+    composerTakes(112);
+    expect(layout.top).toBe(end());
+  });
+
+  it("keep their place when opened further up", async () => {
+    await answered();
+    userScrollsTo(200);
+    toggleDetails(DETAILS);
+    toggleDetails(-DETAILS);
+    composerTakes(24);
+    expect(layout.top).toBe(200);
+  });
+
+  it("are not left when a reply arrives, but a new question is shown", async () => {
+    const { call } = await answered();
+    layout.item = 80;
+    ask("Next");
+    expect(layout.top).toBe(end());
+    toggleDetails(DETAILS);
+    const top = layout.top;
+    layout.content += 200;
+    layout.item = 280;
+    await call(1).answer("Reply");
+    expect(layout.top).toBe(top);
+
+    layout.item = 80;
+    ask("Another");
+    expect(layout.top).toBe(end());
+  });
 });

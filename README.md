@@ -24,8 +24,8 @@ structured citations (AFT-023) and a FastAPI endpoint that serves them
 not human-verified judge.
 It also has a React frontend
 with a responsive layout (FE-002) and a chat interface (FE-003) that calls the
-API (FE-004). It does not show source details yet. Other application features are
-not yet implemented.
+API (FE-004) and shows each answer's sources (FE-005). Other application features
+are not yet implemented.
 
 ## Technology Stack
 

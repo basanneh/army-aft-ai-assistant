@@ -59,8 +59,9 @@ function scrollToEnd(): void {
  *   the window is shown from its beginning.
  * - When the conversation area changes size, for example because the question box
  *   grows, a user at the end stays at the end.
+ * - Opening or closing a message's details does not move the user.
  *
- * The user's intent comes from scrolling only. When a size change makes the
+ * The user's intent comes from scrolling and from opening details only. When a size change makes the
  * browser move the scroll position, its scroll event can arrive before or after
  * the resize observer runs. Neither order counts as intent.
  */
@@ -93,13 +94,24 @@ export function useFollowConversation(
       measure(position);
       position.following = position.holdEnd = position.atEnd;
     };
+    // Opening or closing details is the user reading there: stay, and decide
+    // by the new position, as after scrolling. A key press also sends a click.
+    let toggled = false;
+    const onClick = ({ target }: MouseEvent) => {
+      if (!(target instanceof Element) || !target.closest("summary")) return;
+      toggled = true;
+      position.holdEnd = false;
+    };
     const observer = new ResizeObserver(() => {
       if (position.holdEnd) scrollToEnd();
       measure(position);
+      if (toggled) position.following = position.holdEnd = position.atEnd;
+      toggled = false;
     });
 
     // Captured, because an element's scroll events do not bubble.
     document.addEventListener("scroll", onScroll, { capture: true });
+    document.addEventListener("click", onClick, { capture: true });
     const region = document.getElementById(CONTENT_ID);
     if (region !== null) observer.observe(region);
     // On short windows the page grows instead of the region shrinking.
@@ -108,6 +120,7 @@ export function useFollowConversation(
     if (list) observer.observe(list);
     return () => {
       document.removeEventListener("scroll", onScroll, { capture: true });
+      document.removeEventListener("click", onClick, { capture: true });
       observer.disconnect();
     };
   }, [itemRef]);
