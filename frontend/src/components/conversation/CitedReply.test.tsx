@@ -156,15 +156,21 @@ describe("references", () => {
     ).toBeInTheDocument();
   });
 
-  it("still return after a visit to About", async () => {
-    await show(REPEATED);
+  it("return to the one used last after a visit to About, too", async () => {
+    await show(REPEATED, REPEATED);
     fireEvent.click(nth(references(2), 2));
+    fireEvent.click(nth(references(2, 1), 1));
     for (const hash of ["#/about", "#/"]) {
       window.history.replaceState(null, "", hash);
       fireEvent(window, new HashChangeEvent("hashchange"));
     }
     goBack(2);
-    expect(nth(references(2), 0)).toHaveFocus();
+    expect(nth(references(2), 2)).toHaveFocus();
+    goBack(2, 1);
+    expect(nth(references(2, 1), 1)).toHaveFocus();
+    // Never opened, so its first reference.
+    goBack(1);
+    expect(nth(references(1), 0)).toHaveFocus();
   });
 });
 

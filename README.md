@@ -24,8 +24,8 @@ structured citations (AFT-023) and a FastAPI endpoint that serves them
 not human-verified judge.
 It also has a React frontend
 with a responsive layout (FE-002) and a chat interface (FE-003) that calls the
-API (FE-004) and shows each answer's sources (FE-005). Other application features
-are not yet implemented.
+API (FE-004) and shows each answer's sources (FE-005), with browser tests
+(FE-006). Other application features are not yet implemented.
 
 ## Technology Stack
 
@@ -181,7 +181,7 @@ step. Re-run the integration tests against a real publication when you upgrade.
 ## Running Tests
 
 These are **backend** test commands (Pytest), run from `backend/`. Frontend tests
-use Vitest (`npm run test`); see
+use Vitest (`npm run test`) and Playwright (`npm run test:e2e`); see
 [frontend/README.md](frontend/README.md#testing).
 
 Pytest is configured in `pyproject.toml` to discover `test_*.py` files under

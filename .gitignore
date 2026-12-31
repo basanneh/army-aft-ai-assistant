@@ -244,6 +244,9 @@ notebooks/*.pdf.txt
 node_modules/
 coverage/
 *.tsbuildinfo
+# Playwright: traces, screenshots and reports of browser tests
+test-results/
+playwright-report/
 
 # Generated evaluation reports (AFT-015)
 reports/

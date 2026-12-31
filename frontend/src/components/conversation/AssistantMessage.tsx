@@ -28,7 +28,7 @@ export function AssistantMessage({
           ? "Demonstration, not Army guidance"
           : "Assistant"}
       </p>
-      {cited !== null && <CitedReply response={cited} />}
+      {cited !== null && <CitedReply message={message} response={cited} />}
       {cited === null && text !== null && (
         // React escapes the text, so any HTML in it is shown, not interpreted.
         <p className="mt-1 wrap-anywhere whitespace-pre-wrap">{text}</p>

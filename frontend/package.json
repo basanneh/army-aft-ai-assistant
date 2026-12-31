@@ -17,7 +17,10 @@
     "format:check": "prettier --check .",
     "typecheck": "tsc -b",
     "test": "vitest run",
-    "test:watch": "vitest"
+    "test:watch": "vitest",
+    "test:e2e": "playwright test --project=chromium --project=firefox --project=touch-chromium",
+    "test:e2e:webkit": "bash e2e/run-webkit.sh",
+    "test:e2e:integration": "playwright test --config=playwright.integration.config.ts"
   },
   "dependencies": {
     "react": "^19.3.1",
@@ -25,6 +28,7 @@
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
+    "@playwright/test": "1.66.1",
     "@tailwindcss/vite": "^4.3.5",
     "@testing-library/dom": "^10.4.2",
     "@testing-library/jest-dom": "^8.0.0",
