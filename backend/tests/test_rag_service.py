@@ -34,6 +34,7 @@ from backend.context import (
     SourceMetadataMismatchError,
     assemble_context,
 )
+from backend.context.assembly import _from_retrieved
 from backend.llm import (
     ClaudeProvider,
     GenerationRequest,
@@ -68,9 +69,12 @@ from backend.rag import (
 )
 from backend.rag.models import classify
 from backend.retrieval import (
+    HybridChunk,
+    HybridRequest,
     HybridResponse,
     IncompatibleEmbeddingSpaceError,
     InvalidRetrievalRequestError,
+    LexicalIndexError,
     RetrievalDatabaseError,
     RetrievalRequest,
     RetrievalResponse,
@@ -478,6 +482,68 @@ def test_invalid_or_mismatched_retrieval_response(
     service, _, provider = pipeline(resp)
     with pytest.raises(InvalidRetrievalInputError, match=message):
         service.answer(question(**req), OPTIONS)
+    assert provider.calls == 0
+
+
+def hybrid_question(**fields: Any) -> HybridRequest:
+    return HybridRequest(QUESTION, 47, FP, **{"top_k": 5, **fields})
+
+
+def hybrid_response(*sources: RetrievedChunk) -> HybridResponse:
+    """The sources in this order, the first found by BM25 only."""
+    results = tuple(
+        HybridChunk(
+            rank=rank,
+            rrf_score=1 / (60 + rank),
+            semantic_rank=None if rank == 1 else rank,
+            semantic_similarity=None if rank == 1 else 0.5,
+            lexical_rank=rank,
+            lexical_score=2.0,
+            source=_from_retrieved(source),
+        )
+        for rank, source in enumerate(sources, start=1)
+    )
+    return HybridResponse(
+        collection(space_fingerprint=FP), results, TIMINGS, 1, len(results), "bm25"
+    )
+
+
+def test_a_hybrid_request_uses_the_same_pipeline() -> None:
+    hybrid, _, _ = pipeline(hybrid_response(chunk(1), chunk(2)))
+    semantic, _, _ = pipeline(response(chunk(1), chunk(2)))
+    one = hybrid.answer(hybrid_question(), OPTIONS)
+    two = semantic.answer(question(), OPTIONS)
+    assert one.status == "generated"
+    # Same chunks in the same order: same evidence, prompt and provenance.
+    assert one.context.context == two.context.context
+    assert one.prompt == two.prompt
+    assert [s.chunk for s in one.sources] == [s.chunk for s in two.sources]
+    assert isinstance(one.retrieval, HybridResponse)
+    assert one.sources[0].result.semantic_rank is None
+
+
+@pytest.mark.parametrize(
+    ("resp", "req", "message"),
+    [
+        (response(chunk(1)), {}, "HybridResponse"),
+        (hybrid_response(chunk(1), chunk(2)), {"top_k": 1}, "top_k"),
+        (hybrid_response(chunk(1)), {"chapter": 4}, "chapter"),
+        (hybrid_response(chunk(1)), {"content_class": "exercise"}, "content class"),
+    ],
+)
+def test_a_mismatched_hybrid_response_is_rejected(
+    resp: Any, req: dict[str, Any], message: str
+) -> None:
+    service, _, provider = pipeline(resp)
+    with pytest.raises(InvalidRetrievalInputError, match=message):
+        service.answer(hybrid_question(**req), OPTIONS)
+    assert provider.calls == 0
+
+
+def test_a_stale_index_is_an_error_not_an_abstention() -> None:
+    service, _, provider = pipeline(LexicalIndexError("stale"))
+    with pytest.raises(LexicalIndexError):
+        service.answer(hybrid_question(), OPTIONS)
     assert provider.calls == 0
 
 

@@ -55,6 +55,7 @@ from backend.api.settings import (
     DEFAULT_API_TOP_K,
     DEFAULT_MAX_CONTEXT_CHARS,
     DEFAULT_MAX_OUTPUT_TOKENS,
+    DEFAULT_RETRIEVAL_STRATEGY,
     PROMPT_VERSION,
     ApiConfigError,
     ApiSettings,
@@ -171,6 +172,10 @@ def baseline_settings() -> ApiSettings:
     """The API's settings, which must be the approved baseline values."""
     settings = ApiSettings.from_env()
     wanted = {
+        "AFT_RETRIEVAL_STRATEGY": (
+            settings.retrieval_strategy,
+            DEFAULT_RETRIEVAL_STRATEGY,
+        ),
         "AFT_TOP_K": (settings.top_k, DEFAULT_API_TOP_K),
         "AFT_MAX_CONTEXT_CHARS": (
             settings.max_context_chars,

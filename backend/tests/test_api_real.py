@@ -7,6 +7,7 @@ collection and the cached BGE model, read-only. No paid API call.
 from __future__ import annotations
 
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 
 import pytest
@@ -60,6 +61,42 @@ def test_real_startup_and_question(chunk_set_id: int) -> None:  # noqa: F811
         {"field": "question", "code": "too_long"}
     ]
     assert provider.call_count == 3
+
+
+def test_hybrid_mode_answers_with_the_same_contract(
+    chunk_set_id: int,  # noqa: F811
+) -> None:
+    bodies = {}
+    for strategy in ("semantic", "hybrid"):
+        provider = MockProvider(text="Five [Source 1].")
+
+        @contextmanager
+        def factory(
+            strategy: str = strategy, provider: MockProvider = provider
+        ) -> Iterator[ApiRuntime]:
+            settings = ApiSettings(
+                chunk_set_id, GOLDEN_SPACE, retrieval_strategy=strategy
+            )
+            yield build_runtime(settings, provider)
+
+        with TestClient(create_app(runtime_factory=factory)) as client:
+            assert provider.call_count == 0
+            with ThreadPoolExecutor(4) as pool:
+                replies = list(
+                    pool.map(
+                        lambda _, c=client: c.post(URL, json={"question": QUERY}),
+                        range(8),
+                    )
+                )
+        answered = [r.json() for r in replies if r.status_code == 200]
+        assert answered and {r.status_code for r in replies} <= {200, 503}
+        assert all(a["citations"] == answered[0]["citations"] for a in answered)
+        bodies[strategy] = answered[0]
+    semantic, hybrid = bodies["semantic"], bodies["hybrid"]
+    assert semantic.keys() == hybrid.keys()
+    assert semantic["prompt"] == hybrid["prompt"]
+    assert semantic["citations"][0].keys() == hybrid["citations"][0].keys()
+    assert hybrid["citations"][0]["pages"] and hybrid["citation_status"] == "resolved"
 
 
 def test_incompatible_configuration_stops_startup(

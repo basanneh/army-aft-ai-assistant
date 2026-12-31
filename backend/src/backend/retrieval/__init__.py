@@ -17,16 +17,19 @@
   semantic retrieval without reranking stays the default.
 """
 
+from backend.retrieval.bm25 import Bm25Retriever
 from backend.retrieval.fusion import FusedItem, reciprocal_rank_fusion
 from backend.retrieval.hybrid import HybridRetriever
 from backend.retrieval.lexical import LexicalRetriever
 from backend.retrieval.models import (
+    BM25,
     DEFAULT_CANDIDATE_K,
     DEFAULT_HYBRID_TOP_K,
     DEFAULT_RANK_CONSTANT,
     DEFAULT_TOP_K,
     MAX_QUERY_CHARS,
     MAX_TOP_K,
+    TS_RANK_CD,
     ChunkSource,
     CollectionNotFoundError,
     HybridChunk,
@@ -37,6 +40,7 @@ from backend.retrieval.models import (
     InvalidRetrievalRequestError,
     LexicalChunk,
     LexicalCollection,
+    LexicalIndexError,
     LexicalRequest,
     LexicalResponse,
     RetrievalCollection,
@@ -71,6 +75,10 @@ from backend.retrieval.reranking import (
 from backend.retrieval.semantic import SemanticRetriever
 
 __all__ = [
+    "BM25",
+    "TS_RANK_CD",
+    "Bm25Retriever",
+    "LexicalIndexError",
     "DEFAULT_CANDIDATE_K",
     "DEFAULT_HYBRID_TOP_K",
     "DEFAULT_RANK_CONSTANT",

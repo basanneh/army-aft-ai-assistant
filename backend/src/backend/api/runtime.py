@@ -10,8 +10,9 @@ share these objects.
 - ``EmbeddingService`` is documented as not thread-safe, so
   :class:`SerializedEmbeddings` runs one query encoding at a time. The lock
   is not held during database work or generation.
-- ``SemanticRetriever`` opens a connection per search and keeps no other
-  state; the Anthropic client is thread-safe; ``RagService`` and the prompt
+- Every retriever opens a connection per search. The BM25 index never changes
+  after startup, so it needs no lock; the Anthropic client is thread-safe;
+  ``RagService`` and the prompt
   registry are never changed after construction.
 - :class:`RequestLimiter` bounds the requests in progress, and so the
   simultaneous paid calls. A full server rejects at once; it never queues.
@@ -35,7 +36,13 @@ from backend.embeddings import EmbeddingService
 from backend.llm import ClaudeProvider, LLMProvider
 from backend.prompts import DEFAULT_PROMPT_REGISTRY, GROUNDED_ANSWER
 from backend.rag import RagOptions, RagResult, RagService
-from backend.retrieval import RetrievalRequest, SemanticRetriever
+from backend.retrieval import (
+    Bm25Retriever,
+    HybridRequest,
+    HybridRetriever,
+    RetrievalRequest,
+    SemanticRetriever,
+)
 
 STARTUP_QUERY = "startup check"
 """Fixed text for the read-only collection check; not a user question."""
@@ -48,7 +55,9 @@ class ServerBusyError(RuntimeError):
 class AnswerService(Protocol):
     """What the endpoint needs. :class:`~backend.rag.RagService` satisfies it."""
 
-    def answer(self, request: RetrievalRequest, options: RagOptions) -> RagResult: ...
+    def answer(
+        self, request: RetrievalRequest | HybridRequest, options: RagOptions
+    ) -> RagResult: ...
 
 
 class RequestLimiter:
@@ -112,11 +121,19 @@ def build_runtime(
     collection, embedding-space and completeness rules every request gets. It
     runs in the retriever's read-only transaction. The provider is stored and
     never called; the caller keeps ownership of it.
+
+    The BM25 index is built only for the hybrid strategy. If that fails, startup
+    fails: the server never falls back to semantic retrieval.
     """
     DEFAULT_PROMPT_REGISTRY.get(GROUNDED_ANSWER, PROMPT_VERSION)
     embeddings = SerializedEmbeddings(load_embeddings())
     # SemanticRetriever uses only ``fingerprint`` and ``embed_query``.
-    retriever = SemanticRetriever(embeddings)  # type: ignore[arg-type]
+    semantic = SemanticRetriever(embeddings)  # type: ignore[arg-type]
+    retriever: SemanticRetriever | HybridRetriever = semantic
+    if settings.retrieval_strategy == "hybrid":
+        retriever = HybridRetriever(
+            semantic, Bm25Retriever.build(settings.chunk_set_id)
+        )
     retriever.search(settings.retrieval_request(STARTUP_QUERY, top_k=1))
     return ApiRuntime(service=RagService(retriever, provider), settings=settings)
 

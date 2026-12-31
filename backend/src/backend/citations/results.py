@@ -19,7 +19,7 @@ from backend.context import AssembledContext, ContextSource
 from backend.llm import TokenUsage
 from backend.prompts import PromptIdentity
 from backend.rag import RagResult, RagStatus, RagTimings
-from backend.retrieval import RetrievalCollection, RetrievalResponse
+from backend.retrieval import HybridResponse, RetrievalCollection, RetrievalResponse
 
 
 def citation_status(
@@ -155,7 +155,7 @@ class CitedRagResult:
         return self.rag.status
 
     @property
-    def retrieval(self) -> RetrievalResponse:
+    def retrieval(self) -> RetrievalResponse | HybridResponse:
         return self.rag.retrieval
 
     @property

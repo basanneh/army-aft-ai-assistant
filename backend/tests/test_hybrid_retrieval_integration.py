@@ -28,7 +28,7 @@ from backend.retrieval import (
     RetrievalRequest,
     SemanticRetriever,
 )
-from backend.retrieval import hybrid as hybrid_module
+from backend.retrieval import lexical as lexical_module
 from backend.retrieval.lexical import LEXICAL_SEARCH_SQL
 from backend.retrieval.semantic import SEARCH_SQL
 from backend.vector_store.migrations import migrate
@@ -249,7 +249,7 @@ def test_hybrid_lexical_failure_is_not_hidden(collection, monkeypatch):
     def failing(cur, request):
         cur.execute("SELECT 1/0", prepare=False)
 
-    monkeypatch.setattr(hybrid_module, "search_rows", failing)
+    monkeypatch.setattr(lexical_module, "search_rows", failing)
     with pytest.raises(RetrievalDatabaseError) as raised:
         hybrid(svc, report.chunk_set_id)
     assert "DivisionByZero" in str(raised.value)

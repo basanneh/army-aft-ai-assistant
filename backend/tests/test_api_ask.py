@@ -74,6 +74,7 @@ from backend.retrieval import (
     IncompatibleEmbeddingSpaceError,
     IncompleteCollectionError,
     InvalidRetrievalRequestError,
+    LexicalIndexError,
     RetrievalDatabaseError,
     RetrievalError,
     SemanticRetriever,
@@ -423,6 +424,7 @@ FAILURES: list[tuple[Exception, int, str]] = [
     (ProviderRequestError(SECRET), 500, "internal_error"),
     # Subclasses without their own entry, and unmapped errors.
     (CollectionNotFoundError(SECRET), 500, "server_misconfigured"),
+    (LexicalIndexError(SECRET), 500, "server_misconfigured"),
     (IncompatibleEmbeddingSpaceError(SECRET), 500, "server_misconfigured"),
     (IncompleteCollectionError(SECRET), 500, "server_misconfigured"),
     (EmbeddingValidationError(SECRET), 500, "internal_error"),
