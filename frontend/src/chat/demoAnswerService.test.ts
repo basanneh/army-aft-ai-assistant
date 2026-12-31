@@ -23,7 +23,10 @@ it("identifies itself as a demonstration", () => {
 it("answers after the delay", async () => {
   const answer = service.ask("Anything", new AbortController().signal);
   await vi.advanceTimersByTimeAsync(1000);
-  await expect(answer).resolves.toEqual({ text: DEMO_ANSWER });
+  await expect(answer).resolves.toEqual({
+    text: DEMO_ANSWER,
+    response: null,
+  });
 });
 
 it.each([

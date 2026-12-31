@@ -23,9 +23,9 @@ structured citations (AFT-023) and a FastAPI endpoint that serves them
 (AFT-040) has been measured on 30 development questions with an automated,
 not human-verified judge.
 It also has a React frontend
-with a responsive layout (FE-002) and a chat interface (FE-003) whose replies are
-simulated: it does not call the API yet. Other application features are not yet
-implemented.
+with a responsive layout (FE-002) and a chat interface (FE-003) that calls the
+API (FE-004). It does not show source details yet. Other application features are
+not yet implemented.
 
 ## Technology Stack
 
@@ -6345,7 +6345,7 @@ environment variables and structure are documented in
 ```bash
 cd frontend
 npm ci              # install exact versions from package-lock.json
-npm run dev         # development server at http://localhost:5173
+npm run dev         # development server at http://localhost:5173; forwards /api/ to port 8000
 npm run test        # tests (non-interactive)
 npm run build       # production build into dist/
 ```
@@ -6447,7 +6447,8 @@ documented in [.env.example](.env.example); see
 
 The frontend documents its variables in
 [frontend/.env.example](frontend/.env.example). There is currently one,
-`VITE_API_BASE_URL`, a placeholder that nothing reads yet.
+`AFT_API_PROXY_TARGET`, which only Vite's development proxy reads. The frontend
+needs no credentials.
 
 > **Warning:** Vite embeds every `VITE_`-prefixed variable into the JavaScript
 > sent to the browser, so these variables must **never** contain secrets.

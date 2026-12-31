@@ -131,7 +131,9 @@ export function Composer({
         )}
       </div>
       <p id="question-notice" className="text-sm text-neutral-600">
-        {demonstration && "Replies are simulated, not Army guidance."}
+        {demonstration
+          ? "Replies are simulated, not Army guidance."
+          : "AI answers can be wrong. Do not enter personal or sensitive information."}
       </p>
     </form>
   );

@@ -6,8 +6,9 @@ import {
   EMPTY_CONVERSATION,
   type Message,
 } from "./messages.ts";
+import { AnswerError, needsNewQuestion } from "./failures.ts";
+import { describeOutcome } from "./outcomes.ts";
 import { checkQuestion } from "./question.ts";
-import { describeStatus } from "./status.ts";
 
 export interface ConversationControls {
   messages: readonly Message[];
@@ -22,7 +23,7 @@ export interface ConversationControls {
   setDraft: (draft: string) => void;
   /** Sends the draft. Does nothing if it is invalid or a request is pending. */
   send: () => void;
-  /** Asks a failed or cancelled question again, only when the user chooses to. */
+  /** Asks a question again, if that could help. Only the user starts this. */
   retry: (id: number) => void;
 }
 
@@ -62,12 +63,15 @@ export function useConversation(service: AnswerService): ConversationControls {
     // the error: a service may ignore the signal, or fail with an AbortError of
     // its own (a timeout, for example), which is an ordinary failure.
     try {
-      const { text } = await service.ask(question, controller.signal);
+      const answer = await service.ask(question, controller.signal);
       if (controller.signal.aborted) return;
-      dispatch({ type: "answered", id, text });
-    } catch {
+      dispatch({ type: "answered", id, answer });
+    } catch (error) {
       if (controller.signal.aborted) return;
-      dispatch({ type: "failed", id });
+      const reason = error instanceof AnswerError ? error.reason : "unknown";
+      dispatch({ type: "failed", id, reason });
+      // Give the question back to be corrected, unless another was begun.
+      if (needsNewQuestion(reason)) setDraft((now) => now || question);
     }
     current.current = null;
   }
@@ -77,7 +81,7 @@ export function useConversation(service: AnswerService): ConversationControls {
   return {
     messages,
     active,
-    status: describeStatus(active),
+    status: active === null ? "" : describeOutcome(active).status,
     pending: messages.some(
       (message) => message.role === "assistant" && message.status === "pending",
     ),
@@ -96,7 +100,7 @@ export function useConversation(service: AnswerService): ConversationControls {
     retry: (id) => {
       const message = messages.find((candidate) => candidate.id === id);
       if (current.current !== null || message?.role !== "assistant") return;
-      if (message.status !== "failed" && message.status !== "cancelled") return;
+      if (!describeOutcome(message).canRetry) return;
       dispatch({ type: "retried", id, demonstration: service.demonstration });
       void request(id, message.question);
     },

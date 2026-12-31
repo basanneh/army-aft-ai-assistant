@@ -20,13 +20,34 @@ export function AboutView() {
             Current status
           </h2>
           <p className="mt-2 max-w-prose">
-            The assistant is in development. The chat is a demonstration:
-            replies are simulated, no publication is searched, and nothing you
-            enter is sent to a server. Replies are not Army guidance.
+            The assistant is in development. It searches one publication for
+            passages related to your question, and an AI model writes an answer
+            from them. Answers can be wrong or incomplete, and they are not
+            official Army guidance. Check them against the publication.
           </p>
           <p className="mt-2 max-w-prose">
-            Messages are kept only while this page is open. Each question is
-            handled on its own, without reference to earlier ones.
+            Each question is answered on its own. The assistant does not know
+            your earlier questions or its earlier answers, so include everything
+            a question needs.
+          </p>
+          <p className="mt-2 max-w-prose">
+            Markers such as [Source 1] in an answer refer to passages that were
+            given to the AI model. Details of those sources are not shown yet.
+          </p>
+        </section>
+
+        <section aria-labelledby="about-data">
+          <h2 id="about-data" className="text-lg font-semibold text-brand-800">
+            Your questions
+          </h2>
+          <p className="mt-2 max-w-prose">
+            Your question is sent to this application’s server. The server sends
+            it, with the passages it found, to Claude, an AI model from
+            Anthropic. Do not enter personal, medical or sensitive information.
+          </p>
+          <p className="mt-2 max-w-prose">
+            This page keeps the conversation only while it is open. Reloading
+            clears it.
           </p>
         </section>
 

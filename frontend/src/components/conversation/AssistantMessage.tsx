@@ -1,4 +1,5 @@
 import type { AssistantMessage as AssistantMessageModel } from "../../chat/messages.ts";
+import { describeOutcome } from "../../chat/outcomes.ts";
 
 interface AssistantMessageProps {
   message: AssistantMessageModel;
@@ -12,6 +13,7 @@ export function AssistantMessage({
   retryBlocked,
   onRetry,
 }: AssistantMessageProps) {
+  const { text, notice, tone, canRetry } = describeOutcome(message);
   return (
     <div className="rounded-lg border border-neutral-300 bg-white px-4 py-3">
       <p className="text-sm font-semibold text-brand-800">
@@ -19,8 +21,18 @@ export function AssistantMessage({
           ? "Demonstration, not Army guidance"
           : "Assistant"}
       </p>
-      <Body message={message} />
-      {(message.status === "failed" || message.status === "cancelled") && (
+      {text !== null && (
+        // React escapes the text, so any HTML in it is shown, not interpreted.
+        <p className="mt-1 wrap-anywhere whitespace-pre-wrap">{text}</p>
+      )}
+      {notice !== null && (
+        <p
+          className={`mt-1 ${tone === "error" ? "text-red-800" : "text-neutral-600"}`}
+        >
+          {notice}
+        </p>
+      )}
+      {canRetry && (
         <button
           type="button"
           // Not `disabled`, which would drop keyboard focus.
@@ -35,26 +47,4 @@ export function AssistantMessage({
       )}
     </div>
   );
-}
-
-function Body({ message }: { message: AssistantMessageModel }) {
-  switch (message.status) {
-    case "pending":
-      return <p className="mt-1 text-neutral-600">Waiting for a reply…</p>;
-    case "complete":
-      // React escapes the text, so any HTML in it is shown, not interpreted.
-      return (
-        <p className="mt-1 wrap-anywhere whitespace-pre-wrap">{message.text}</p>
-      );
-    case "failed":
-      return (
-        <p className="mt-1 text-red-800">
-          Something went wrong and there is no reply to this question.
-        </p>
-      );
-    case "cancelled":
-      return (
-        <p className="mt-1 text-neutral-600">This request was cancelled.</p>
-      );
-  }
 }

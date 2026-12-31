@@ -1,6 +1,10 @@
+import type { AskResponse } from "../api/types.ts";
+
 export interface Answer {
   /** Plain text. It is never interpreted as HTML or Markdown. */
   text: string;
+  /** The API's validated response, whole. Null if the API was not asked. */
+  response: AskResponse | null;
 }
 
 /**
@@ -10,6 +14,9 @@ export interface Answer {
 export interface AnswerService {
   /** True if answers are simulated. The interface then labels every one. */
   readonly demonstration: boolean;
-  /** Rejects if no answer could be produced. `signal` aborts on cancellation. */
+  /**
+   * Rejects if the request failed, with an `AnswerError` if the reason is known.
+   * `signal` aborts on cancellation.
+   */
   ask(question: string, signal: AbortSignal): Promise<Answer>;
 }
