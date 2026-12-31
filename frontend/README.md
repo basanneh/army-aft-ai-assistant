@@ -115,7 +115,9 @@ it, so production needs its own routing.
 
 ### Production routing requirements
 
-Nothing is deployed yet. A deployment must:
+[nginx.conf](nginx.conf) does this for local containers, without HTTPS; see
+[Containers](../README.md#containers-aft-025). Nothing is deployed yet. A deployment
+must:
 
 - serve `dist/` and `/api/` from **one origin**, over HTTPS;
 - forward `/api/` to FastAPI **with the path unchanged** (`/api/v1/ask`);
@@ -146,8 +148,8 @@ file.
 > the bundle. That means `dist/.vite/license.md` and the CSS header. The license
 > file is in a **hidden directory** (`.vite`), which some upload and sync tools
 > skip by default. Check that your deployment includes it, or copy it to a
-> visible path (for example `THIRD-PARTY-LICENSES.md`) as part of the deployment
-> step.
+> visible path as part of the deployment step. The web image serves it as
+> `/THIRD-PARTY-LICENSES.txt`.
 
 The project's own code remains under the MIT License in the repository root.
 

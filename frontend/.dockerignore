@@ -1,0 +1,14 @@
+# Only what the build needs. New files stay out until they are listed. No .env
+# file is listed, so local settings never reach the image.
+*
+!package.json
+!package-lock.json
+!.npmrc
+!index.html
+!vite.config.ts
+!playwright*.config.ts
+!tsconfig*.json
+!src
+# Type-checked by `npm run build`, not part of the result.
+!e2e
+!nginx.conf
