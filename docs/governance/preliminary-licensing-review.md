@@ -72,7 +72,13 @@ So today, code that only reads processed JSON still loads AGPL code.
 - **Step 2:** PyMuPDF imports are lazy, as described in the section 2 update. The eager imports in `backend/ingestion/__init__.py` remain, but no longer load PyMuPDF.
 - **Packaging:** `pymupdf` moved from `[project].dependencies` to a `pdf` dependency group. It is a default group, so `uv sync` and the ingestion CLI work as before, and a runtime environment can leave it out.
 - **Step 3:** the import guard exists as a test in the normal suite, not yet in CI. There is no CI workflow yet.
-- **Not done:** separate distributions (step 1), separate container images, and an audit of a runtime image's dependency list.
+- **Not done:** separate distributions (step 1).
+
+**Update, AFT-025 (verified 2026-12-31):**
+- `backend/Dockerfile` builds an API image without the `pdf` and `dev` groups. In the built image, PyMuPDF and PyMuPDF4LLM are neither installed nor present as files, and importing the API loads neither. Ingestion still runs on the host; there is no ingestion image.
+- The audit found 58 installed distributions. By their package metadata, none is under the GPL or AGPL. `psycopg` and `psycopg-binary` are LGPL-3.0-only (section 8b), and `tqdm` is MPL-2.0 AND MIT. The base image's Debian packages were not audited.
+- The model weights are not in the image. They are downloaded into a local volume.
+- The images are for local use and are not distributed by this project. Distributing them would raise the open questions in sections 6 and 8b.
 
 This technical separation does **not** answer the legal question below, and it does not resolve any AGPL obligation.
 

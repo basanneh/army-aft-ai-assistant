@@ -1,0 +1,12 @@
+# Only what the API image needs. New files stay out until they are listed.
+*
+!pyproject.toml
+!uv.lock
+!README.md
+!src
+
+# Not used by the API: evaluation code and its datasets (including the holdout),
+# and the embedding experiments.
+src/backend/evaluation
+src/backend/embedding_experiments
+**/__pycache__

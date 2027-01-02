@@ -1,5 +1,9 @@
-# Local development database for the Army AFT AI Assistant (AFT-012):
-# PostgreSQL 17 with pgvector. Development only; see README "Database".
+# The Army AFT AI Assistant on one computer. Development only.
+#
+#   docker compose up -d --wait                  the database alone (AFT-012);
+#                                                see README "Database"
+#   docker compose --profile app up -d --wait    database, API and web page
+#                                                (AFT-025); see README "Containers"
 #
 # Values come from the git-ignored .env next to this file (copy .env.example).
 # The application uses the PG* variables only and never needs the
@@ -21,7 +25,8 @@ services:
       AFT_DB_APP_PASSWORD: ${PGPASSWORD:?set PGPASSWORD in .env}
     ports:
       # Localhost only. 55433 avoids a host PostgreSQL (5432) and the AFT-012
-      # practice container (55432).
+      # practice container (55432). Only tools on this computer need the port
+      # (tests, ingestion, uvicorn without Docker); the API below does not.
       - "127.0.0.1:${PGPORT:-55433}:5432"
     volumes:
       - aft_pgdata:/var/lib/postgresql/data
@@ -38,5 +43,96 @@ services:
       retries: 12
       start_period: 30s
 
+  api:
+    profiles: [app]
+    image: army-aft-api:local
+    pull_policy: build
+    build: ./backend
+    # Variables are named one by one, so the administrator's password never
+    # gets here. An empty value counts as unset. None is required with ":?":
+    # that would also stop the database alone from starting.
+    environment:
+      PGHOST: db
+      PGPORT: "5432"
+      PGDATABASE: ${PGDATABASE:-aft}
+      PGUSER: ${PGUSER:-aft_app}
+      PGPASSWORD: ${PGPASSWORD:?set PGPASSWORD in .env}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      AFT_CHUNK_SET_ID: ${AFT_CHUNK_SET_ID:-}
+      AFT_EMBEDDING_FINGERPRINT: ${AFT_EMBEDDING_FINGERPRINT:-}
+      AFT_TOP_K: ${AFT_TOP_K:-}
+      AFT_RETRIEVAL_STRATEGY: ${AFT_RETRIEVAL_STRATEGY:-}
+      AFT_MAX_CONTEXT_CHARS: ${AFT_MAX_CONTEXT_CHARS:-}
+      AFT_MAX_OUTPUT_TOKENS: ${AFT_MAX_OUTPUT_TOKENS:-}
+      AFT_MAX_CONCURRENT_REQUESTS: ${AFT_MAX_CONCURRENT_REQUESTS:-}
+      HF_HUB_OFFLINE: "1"
+    depends_on:
+      db:
+        condition: service_healthy
+    # No published port: only "web" and this computer's Docker can reach it.
+    networks: [default, web]
+    volumes:
+      - aft_models:/models:ro
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    healthcheck:
+      # The API answers only after its startup checks: settings, model, database
+      # and collection. Later it proves only that the process still answers.
+      test: ["CMD", "python", "-c", "import urllib.request as r; r.urlopen('http://127.0.0.1:8000/api/v1/health', timeout=4)"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      # Time to load the model on a slow CPU. Checked often until it succeeds.
+      start_period: 180s
+      start_interval: 2s
+
+  web:
+    profiles: [app]
+    image: army-aft-web:local
+    pull_policy: build
+    build: ./frontend
+    depends_on:
+      api:
+        condition: service_healthy
+    ports:
+      # Localhost only: there is no login, and every question costs money.
+      - "127.0.0.1:${AFT_WEB_PORT:-8080}:8080"
+    # Not on "default", so it cannot reach the database.
+    networks: [web]
+    read_only: true
+    tmpfs: ["/tmp:uid=101,gid=101"]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+      start_interval: 1s
+
+  # Run by hand, once: docker compose run --rm models
+  # Downloads the embedding model at the revision pinned in backend.embeddings.
+  # The only service that can write to the volume. It gets no credentials.
+  models:
+    profiles: [tools]
+    image: army-aft-api:local
+    pull_policy: build
+    build: ./backend
+    command: ["python", "-c", "from backend.embeddings import EmbeddingService as E; print('ready, fingerprint', E.load(offline=False).fingerprint)"]
+    networks: [web]
+    volumes:
+      - aft_models:/models
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+
+networks:
+  web:
+
 volumes:
   aft_pgdata:
+  aft_models:

@@ -25,7 +25,8 @@ not human-verified judge.
 It also has a React frontend
 with a responsive layout (FE-002) and a chat interface (FE-003) that calls the
 API (FE-004) and shows each answer's sources (FE-005), with browser tests
-(FE-006). Other application features are not yet implemented.
+(FE-006). Docker Compose can run all of it on one computer (AFT-025). Other
+application features are not yet implemented.
 
 ## Technology Stack
 
@@ -63,7 +64,8 @@ API (FE-004) and shows each answer's sources (FE-005), with browser tests
 - Python 3.12 (pinned in [backend/.python-version](backend/.python-version); uv
   fetches it automatically if missing)
 - For the database: Docker Engine with the Compose v2 plugin
-  (`docker compose`); see [Database](#database-postgresql--pgvector).
+  (`docker compose`); see [Database](#database-postgresql--pgvector). It can also
+  run the whole application; see [Containers](#containers-aft-025).
 - For the frontend: Node.js 24.23.0 (pinned in
   [frontend/.nvmrc](frontend/.nvmrc)). Install it per user with
   [nvm](https://github.com/nvm-sh/nvm), without sudo; see
@@ -86,7 +88,8 @@ API (FE-004) and shows each answer's sources (FE-005), with browser tests
 │   ├── uv.lock             # Locked dependency versions
 │   └── .python-version     # Python version pin (3.12)
 ├── docker/postgres/initdb/ # Database initialization (pgvector, runtime role)
-├── compose.yaml            # Local PostgreSQL 17 + pgvector (development only)
+├── compose.yaml            # Database, and with the profile "app" the API and web page (local use only)
+├── compose.mock.yaml       # Tests only: the same with a simulated language model
 ├── .env.example            # Database settings template (copy to .env, never commit .env)
 ├── data/                   # Local data, git-ignored except .gitkeep files
 │   ├── raw/                # Source PDFs (place publications here)
@@ -6204,6 +6207,218 @@ The verification above made no live calls. On 2026-12-29, after the merge, **one
 - Generation can't be cancelled when a client disconnects.
 - Answer quality has one automated, not human-verified baseline ([AFT-040](#rag-evaluation-aft-040)): 7 of 30 questions met the strict criterion as recorded, 8 of 30 after a measurement correction. No alternative to the provisional settings above has been compared end to end.
 
+## Containers (AFT-025)
+
+Docker Compose can run the whole application on one computer. **For local use
+only:** there is no HTTPS and no login, and every question costs money.
+
+```text
+browser → 127.0.0.1:8080 → web (Nginx) ── /api/ ──→ api (FastAPI) → db (PostgreSQL)
+                                                        └→ Claude API
+```
+
+| Service | Image | Reachable from |
+| --- | --- | --- |
+| `web` | the React build in unprivileged Nginx ([frontend/Dockerfile](frontend/Dockerfile)) | this computer, port 8080 (`AFT_WEB_PORT`) |
+| `api` | Python 3.12, CPU-only PyTorch, one worker ([backend/Dockerfile](backend/Dockerfile)) | `web` only |
+| `db` | unchanged, see [Database](#database-postgresql--pgvector) | `api`, and this computer, port 55433 |
+
+`docker compose up -d --wait` still starts **only the database**. The application
+is in the Compose profile `app`.
+
+### First start
+
+From the repository root, with `.env` filled in as described in
+[Database](#database-postgresql--pgvector):
+
+```bash
+# 1. The database
+docker compose up -d --wait
+
+# 2. Create or update the tables. Safe to repeat.
+docker compose run --rm api python -m backend.vector_store migrate
+
+# 3. Download the embedding model (129 MB) into the volume aft_models. Once.
+docker compose run --rm models
+
+# 4. Only for a new database: ingest the publication from the host
+#    (see "Vector Ingestion"). The image has no PDF libraries.
+
+# 5. Set AFT_CHUNK_SET_ID, AFT_EMBEDDING_FINGERPRINT and ANTHROPIC_API_KEY in .env.
+#    This lists the first two:
+docker compose exec -u postgres db psql -U aft_admin -d aft -c \
+  'SELECT DISTINCT chunk_set_id, space_fingerprint FROM aft.chunk_embeddings'
+
+# 6. The application, at http://127.0.0.1:8080
+docker compose --profile app up -d --wait
+```
+
+**Nothing here migrates or ingests by itself.** Without tables, a collection, the
+model or a setting, the API stops and `docker compose logs api` names what is
+missing. `up` builds the images again when the code has changed.
+
+> Images are built from your working folder, so uncommitted changes to
+> `pyproject.toml` and `uv.lock` are included.
+
+```bash
+docker compose --profile app stop    # stop everything, the database included
+docker compose rm -sf api web        # remove the application, keep the database running
+docker compose down                  # remove all containers; the volumes stay
+```
+
+`down -v` also deletes the volumes, and with them the database.
+
+### Models
+
+The volume `army-aft_aft_models` holds the embedding model. Its revision is fixed in
+`backend.embeddings`, and the download prints the fingerprint, which must equal
+`AFT_EMBEDDING_FINGERPRINT`. Only the `models` service can write to the volume and
+needs internet access for it. The API mounts it read-only and works in Hugging
+Face's offline mode.
+
+The image also contains the reranking code and its libraries, but the API does not
+use them. Its model is not downloaded.
+
+### Security
+
+- **Credentials** are environment variables of the running container, never part of
+  an image. The API gets its variables by name, without the database
+  administrator's password. Anyone who can use Docker on this computer can read them
+  with `docker inspect`.
+- **`api` and `web`** run as non-root users with a read-only file system (except
+  `/tmp`, in memory), without Linux capabilities and without a way to gain
+  privileges. `web` cannot reach the database.
+- **Exception for development: PostgreSQL's port stays published**, on localhost
+  only. Tests, ingestion and Uvicorn without Docker need it. The API's container
+  does not: it uses `db:5432`. A deployment should not publish it.
+- **Not in the API image:** PyMuPDF, development tools, evaluation code and the
+  evaluation datasets.
+- **Nginx** forwards only `/api/`, so `/docs` is not reachable. It never sends a
+  question twice, writes no access log and sets a Content Security Policy. Its error
+  log can contain a request's address, never its body.
+
+### Health checks
+
+`GET /api/v1/health` shows that the process answers. The API starts to answer only
+after it has checked its settings, model, database and collection, so the
+**first** "healthy" covers all of these.
+
+**Later it does not.** If the database stops, the container stays "healthy" and
+questions fail with `retrieval_unavailable`. The check never tests the Claude key or
+Claude itself. Docker also does not restart an unhealthy container.
+
+The API has 180 seconds to start before failed checks count, because loading the
+model depends on the CPU. It took 13 to 16 seconds on the development machine.
+
+### Timeouts
+
+| Limit | Seconds |
+| --- | ---: |
+| Browser, whole request | 60 |
+| Nginx, waiting for the API to send something | 75 |
+| API: connecting to the database | 5 |
+| API: one SQL statement | 10 |
+| API: one network step with Claude, such as waiting for data | 30 |
+
+**The API has no limit for a whole request.** Its limits normally add up to less
+than the browser's 60 seconds, but several slow steps can exceed them. The browser
+then reports a timeout while the API continues, so the answer is lost **and can
+still be charged**. Asking again is a second paid question. Nginx waits longer than
+the browser so that it is never the first to give up.
+
+### Testing without costs
+
+[compose.mock.yaml](compose.mock.yaml) replaces Claude with a simulated model.
+Retrieval and the database are real:
+
+```bash
+docker compose -f compose.yaml -f compose.mock.yaml --profile app up -d --wait
+curl -s http://127.0.0.1:8080/api/v1/ask -H 'Content-Type: application/json' \
+  -d '{"question": "How many exercises are in CD2?"}'    # "provider": "mock"
+docker compose rm -sf api web                             # before using Claude again
+```
+
+**Transactions are read-only by default here, not by permission.** The file sets
+`default_transaction_read_only=on`, so PostgreSQL refuses an ordinary write. This
+protects against accidents only: a session can switch itself back to read-write, and
+the API still connects as `aft_app`, which owns the tables and may change them. Only
+a separate database role without write privileges would enforce it. There is none yet.
+
+### Measured (31 December 2026, x86-64, images built without local changes)
+
+| Image | Size on disk | Exported archive |
+| --- | ---: | ---: |
+| `army-aft-api:local` | 2.13 GB | 455 MB |
+| `army-aft-web:local` | 90.5 MB | 26 MB |
+
+PyTorch alone is 809 MB of the API image. After a few questions the API used 427 MB
+of memory, and Nginx 5 MB.
+
+### Verification (31 December 2026)
+
+| Check | Result |
+| --- | --- |
+| New database: initialization, migration twice, pgvector 1.0.0, data kept after `down` | passed, in a separate temporary project |
+| Refused starts: no key, no tables, no collection, no model | passed; each names the cause |
+| Questions through Nginx with real retrieval and `MockProvider`, semantic and hybrid | passed |
+| Browser tests against the containers | 2 passed |
+| Outages: API stopped, database unreachable, API replaced | 502, `retrieval_unavailable`, recovered without a restart of `web` |
+| Nginx timeout and retries | an answer after 65 s arrived; gave up at 75 s; each question was sent once |
+| Production start command, with a synthetic key | started and healthy; no question was sent to Claude |
+| Reranking model loaded offline in the container | passed |
+| Backend tests, offline, without the timing tests | 2,764 passed, 137 skipped |
+| Backend timing tests | 13 passed, **3 failed**, 70 skipped while other checks were running; then all 16 passed in 3/3 runs alone |
+| Database tests, against the temporary database | 81 passed |
+| API and RAG tests over the real collection, read-only | 6 passed |
+| Frontend | 520 unit, 174 browser and 11 integration tests passed |
+
+**Holdout:** the offline backend suite includes `tests/test_golden_datasets.py`, which
+reads the holdout file to validate its structure, sources, separation from the
+development questions and recorded hash. No retrieval, generation, evaluation or
+tuning was performed against the holdout in AFT-025.
+
+The skipped backend tests are opt-in: they need a database, a model or local data.
+The database and API rows above ran part of them. The three timing failures are
+wall-clock comparisons, the known AFT-029 technical debt. Their values were not
+recorded, no code under test changed, and load is the likely cause, not a proven one.
+
+**Not tested:** real Claude answers through the containers, WebKit, and any computer
+other than the development machine.
+
+**Limitations:** tested on x86-64 Linux only. Base images and Nginx are pinned by
+digest, so security updates need a manual change of the digest. The images have known
+vulnerabilities, listed below.
+
+### Vulnerability scan (2 January 2027)
+
+Scanned locally with Trivy 0.77.0, using its vulnerability database of 31 December
+2026. **Nothing has been fixed yet.** Trivy counts a vulnerability once for each
+affected package, so the number of different CVEs is lower.
+
+| Scanned | Critical | High | Medium | Low | Unknown | Fix available |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| `army-aft-web:local`, Alpine packages | **5** | **34** | 36 | 60 | 0 | all |
+| `army-aft-api:local`, Debian packages | 0 | **54** | 107 | 71 | 23 | none |
+| `army-aft-api:local`, Python packages | 0 | 0 | 5 | 1 | 0 | all (`pip`) |
+| `backend/uv.lock` | 0 | 0 | 1 | 0 | 0 | none (`bleach`) |
+| `frontend/package-lock.json` | 0 | 0 | 4 | 2 | 0 | all |
+
+- **Web image:** the critical and high findings are 29 different CVEs. Four of the
+  five critical ones are in Nginx 1.30.6 (fixed in Alpine's 1.30.7) and one is in
+  `brotli-libs`. The high ones are in Nginx, OpenSSL, `curl`, `libexpat`, `libxml2`,
+  `libxslt`, `busybox`, `musl` and `zlib`.
+- **API image:** the high findings are 17 different CVEs in packages of the base
+  image, such as `util-linux`, `libsqlite3-0`, `libc6` and `perl-base`. Debian has not
+  released fixes. The scanned image was a local build that also contained `pandas`,
+  which is not part of this project's committed dependencies.
+- **Not assessed:** whether the application can be attacked through any of them.
+  The PostgreSQL image was not scanned.
+
+**Planned in AFT-026:** a patched and pinned Nginx base image and a new scan of both
+images; scans in CI that fail on critical and high vulnerabilities with a fix; and a
+separate report of those without one, which need a risk review before any public
+deployment. Until then, keep the application on localhost.
+
 ## RAG Evaluation (AFT-040)
 
 Measures the merged AFT-024 pipeline end to end on the 30 frozen development questions: retrieval, supplied context, answer, citations, abstention, failures, latency, tokens and cost.
@@ -6583,7 +6798,8 @@ The backend reads libpq's standard database variables (`PGHOST`, `PGPORT`,
 `backend.api.settings` (see [HTTP API](#http-api-aft-024)). Docker Compose also reads `AFT_DB_ADMIN_USER` and
 `AFT_DB_ADMIN_PASSWORD`, which the application never needs. All of them are
 documented in [.env.example](.env.example); see
-[Database](#database-postgresql--pgvector).
+[Database](#database-postgresql--pgvector). `AFT_WEB_PORT` is the port of the web
+page when the application runs in [Containers](#containers-aft-025).
 
 The frontend documents its variables in
 [frontend/.env.example](frontend/.env.example). There is currently one,

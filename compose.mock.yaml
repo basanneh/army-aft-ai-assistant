@@ -1,0 +1,14 @@
+# Tests only (AFT-025): the containers with a simulated language model, so that
+# questions cost nothing. Retrieval and the database are real. Transactions are
+# read-only by default, which prevents accidental writes; the database role could
+# still write. See README "Containers".
+#
+#   docker compose -f compose.yaml -f compose.mock.yaml --profile app up -d --wait
+services:
+  api:
+    command: ["python", "/mock/container_mock_server.py"]
+    environment:
+      ANTHROPIC_API_KEY: ""
+      PGOPTIONS: "-c default_transaction_read_only=on"
+    volumes:
+      - ./backend/tests/container_mock_server.py:/mock/container_mock_server.py:ro
