@@ -6329,7 +6329,7 @@ the browser so that it is never the first to give up.
 ### Testing without costs
 
 [compose.mock.yaml](compose.mock.yaml) replaces Claude with a simulated model.
-Retrieval and the database are real, and PostgreSQL refuses every write:
+Retrieval and the database are real:
 
 ```bash
 docker compose -f compose.yaml -f compose.mock.yaml --profile app up -d --wait
@@ -6337,6 +6337,12 @@ curl -s http://127.0.0.1:8080/api/v1/ask -H 'Content-Type: application/json' \
   -d '{"question": "How many exercises are in CD2?"}'    # "provider": "mock"
 docker compose rm -sf api web                             # before using Claude again
 ```
+
+**Transactions are read-only by default here, not by permission.** The file sets
+`default_transaction_read_only=on`, so PostgreSQL refuses an ordinary write. This
+protects against accidents only: a session can switch itself back to read-write, and
+the API still connects as `aft_app`, which owns the tables and may change them. Only
+a separate database role without write privileges would enforce it. There is none yet.
 
 ### Measured (31 December 2026, x86-64, images built without local changes)
 
@@ -6366,6 +6372,11 @@ of memory, and Nginx 5 MB.
 | API and RAG tests over the real collection, read-only | 6 passed |
 | Frontend | 520 unit, 174 browser and 11 integration tests passed |
 
+**Holdout:** the offline backend suite includes `tests/test_golden_datasets.py`, which
+reads the holdout file to validate its structure, sources, separation from the
+development questions and recorded hash. No retrieval, generation, evaluation or
+tuning was performed against the holdout in AFT-025.
+
 The skipped backend tests are opt-in: they need a database, a model or local data.
 The database and API rows above ran part of them. The three timing failures are
 wall-clock comparisons, the known AFT-029 technical debt. Their values were not
@@ -6375,8 +6386,38 @@ recorded, no code under test changed, and load is the likely cause, not a proven
 other than the development machine.
 
 **Limitations:** tested on x86-64 Linux only. Base images and Nginx are pinned by
-digest, so security updates need a manual change of the digest. Images were not
-scanned for vulnerabilities.
+digest, so security updates need a manual change of the digest. The images have known
+vulnerabilities, listed below.
+
+### Vulnerability scan (2 January 2027)
+
+Scanned locally with Trivy 0.77.0, using its vulnerability database of 31 December
+2026. **Nothing has been fixed yet.** Trivy counts a vulnerability once for each
+affected package, so the number of different CVEs is lower.
+
+| Scanned | Critical | High | Medium | Low | Unknown | Fix available |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| `army-aft-web:local`, Alpine packages | **5** | **34** | 36 | 60 | 0 | all |
+| `army-aft-api:local`, Debian packages | 0 | **54** | 107 | 71 | 23 | none |
+| `army-aft-api:local`, Python packages | 0 | 0 | 5 | 1 | 0 | all (`pip`) |
+| `backend/uv.lock` | 0 | 0 | 1 | 0 | 0 | none (`bleach`) |
+| `frontend/package-lock.json` | 0 | 0 | 4 | 2 | 0 | all |
+
+- **Web image:** the critical and high findings are 29 different CVEs. Four of the
+  five critical ones are in Nginx 1.30.6 (fixed in Alpine's 1.30.7) and one is in
+  `brotli-libs`. The high ones are in Nginx, OpenSSL, `curl`, `libexpat`, `libxml2`,
+  `libxslt`, `busybox`, `musl` and `zlib`.
+- **API image:** the high findings are 17 different CVEs in packages of the base
+  image, such as `util-linux`, `libsqlite3-0`, `libc6` and `perl-base`. Debian has not
+  released fixes. The scanned image was a local build that also contained `pandas`,
+  which is not part of this project's committed dependencies.
+- **Not assessed:** whether the application can be attacked through any of them.
+  The PostgreSQL image was not scanned.
+
+**Planned in AFT-026:** a patched and pinned Nginx base image and a new scan of both
+images; scans in CI that fail on critical and high vulnerabilities with a fix; and a
+separate report of those without one, which need a risk review before any public
+deployment. Until then, keep the application on localhost.
 
 ## RAG Evaluation (AFT-040)
 
