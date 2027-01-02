@@ -30,6 +30,11 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     --no-editable
 
 FROM base
+# Nothing is installed at run time, and pip has known vulnerabilities (AFT-026).
+# ensurepip holds a second copy. Both stay in the base image's layers, but not in the
+# file system of a container.
+RUN python -m pip uninstall --yes --quiet --root-user-action=ignore pip \
+    && rm -r "$(python -c 'import ensurepip; print(ensurepip.__path__[0])')"
 RUN groupadd --gid 10001 app \
     && useradd --uid 10001 --gid app --no-create-home --home-dir /tmp \
        --shell /usr/sbin/nologin app \

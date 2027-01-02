@@ -250,3 +250,6 @@ playwright-report/
 
 # Generated evaluation reports (AFT-015)
 reports/
+
+# Results of ci/scan.sh
+scan-reports/

@@ -13,8 +13,17 @@ RUN npm run build \
     && mv dist/.vite/license.md dist/THIRD-PARTY-LICENSES.txt \
     && rmdir dist/.vite
 
-# Runs as the unprivileged user "nginx" (uid 101).
-FROM nginxinc/nginx-unprivileged:1.30.6-alpine@sha256:f5116ed4606f3eb015dd4a8e28cb9b351476dc0ad4bc6e9f93b19cec130cdf03
+FROM nginx:1.30.9-alpine-slim@sha256:2192246648c6f5e77d39051cc572201eca0eb006a4bad0347eeab4768415b682
+# Security updates that are newer than the base image. Exact versions: a build
+# gives these packages or fails. When Alpine replaces one, or the base image
+# includes them, update or remove this list (README, "CI/CD").
+RUN apk add --no-cache \
+    busybox=1.37.0-r35 busybox-binsh=1.37.0-r35 ssl_client=1.37.0-r35 zlib=1.4-r0
+# Without root, Nginx cannot change its user or write to /run.
+RUN sed -i -e '/^user /d' -e 's,/run/nginx.pid,/tmp/nginx.pid,' /etc/nginx/nginx.conf
 COPY nginx.conf /etc/nginx/conf.d/default.conf
 COPY --from=build /build/dist /usr/share/nginx/html
+USER 101:101
+# Fails the build if the configuration is invalid for this user.
+RUN nginx -t && rm -rf /tmp/*
 EXPOSE 8080

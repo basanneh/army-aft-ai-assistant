@@ -1,0 +1,15 @@
+# Used by the scripts in this directory: run images that were already built, so
+# that the tested images are the scanned ones.
+services:
+  api:
+    image: ${AFT_CI_API_IMAGE:-aft-ci-api}
+    pull_policy: never
+    build: !reset null
+  models:
+    image: ${AFT_CI_API_IMAGE:-aft-ci-api}
+    pull_policy: never
+    build: !reset null
+  web:
+    image: ${AFT_CI_WEB_IMAGE:-aft-ci-web}
+    pull_policy: never
+    build: !reset null

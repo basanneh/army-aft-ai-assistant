@@ -1,0 +1,62 @@
+# Repeats the scans of main every week (AFT-026), because new vulnerabilities are
+# published without any change here. See the README, "CI/CD".
+name: Security scan
+
+on:
+  schedule:
+    - cron: "23 6 * * 1" # Mondays, 06:23 UTC
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: security-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  scan:
+    name: Repository and images
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Check out without the holdout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /*
+            !/backend/src/backend/evaluation/datasets/holdout/
+      - name: Confirm that the holdout is absent
+        run: test ! -e backend/src/backend/evaluation/datasets/holdout
+      # Every scan runs, also after a failed one.
+      - name: Test the scanner with synthetic credentials
+        run: python3 ci/test_scan.py
+      - name: Scan the repository
+        if: ${{ !cancelled() }}
+        run: ci/scan.sh repository
+      - name: Build and scan the API image
+        if: ${{ !cancelled() }}
+        run: |
+          docker build --tag aft-ci-api backend
+          ci/scan.sh image aft-ci-api
+      - name: Build and scan the web image
+        if: ${{ !cancelled() }}
+        run: |
+          docker build --tag aft-ci-web frontend
+          ci/scan.sh image aft-ci-web
+      # Sanitized by ci/scan_report.py. Trivy's own reports are never kept.
+      - name: Keep the sanitized reports
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: scan-reports
+          path: scan-reports/*.json
+          if-no-files-found: error
+          retention-days: 30

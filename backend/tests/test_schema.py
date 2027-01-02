@@ -596,13 +596,14 @@ def test_many_errors_report_is_bounded() -> None:
     assert "missing page numbers: 2, 3," in message and "and 19 more" in message
 
 
+@pytest.mark.timing
 def test_huge_declared_page_count_is_safe(v20) -> None:
     v20["total_pages"] = 10**12  # malformed: claims a trillion pages
 
-    started = time.perf_counter()
+    started = time.process_time()
     message = rejected(v20)
 
-    assert time.perf_counter() - started < 1.0
+    assert time.process_time() - started < 1.0
     assert len(message) < 1000
     assert f"total_pages is {10**12} but 3 pages present" in message
 

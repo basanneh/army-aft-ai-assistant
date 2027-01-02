@@ -1,9 +1,10 @@
 """Unit tests for chunking configuration and pure range strategies (AFT-008)."""
 
 import itertools
-import time
+from collections.abc import Callable
 
 import pytest
+from cpu_time import fastest, fastest_normal
 
 from backend.ingestion.chunking_strategies import (
     CONFIG_ID_HEX_CHARS,
@@ -215,6 +216,7 @@ def test_config_id_is_128_bits_stable_and_sensitive_to_every_field() -> None:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.timing
 @pytest.mark.slow
 @pytest.mark.parametrize(
     "unit",
@@ -222,17 +224,20 @@ def test_config_id_is_128_bits_stable_and_sensitive_to_every_field() -> None:
     ids=["newlines", "no-separators", "alternating", "sentences", "words"],
 )
 def test_recursive_is_linear_on_pathological_text(unit: str) -> None:
-    def seconds(repeat: int) -> float:
+    def work(repeat: int) -> Callable[[], None]:
         text = unit * repeat
-        started = time.perf_counter()
-        count = sum(1 for _ in recursive_ranges(text, 1000, DEFAULT_SEPARATORS))
-        assert count >= len(text) // 1000
-        return time.perf_counter() - started
 
-    small = seconds(250_000 // len(unit) * 2)
-    large = seconds(1_000_000 // len(unit) * 2)
+        def split() -> None:
+            count = sum(1 for _ in recursive_ranges(text, 1000, DEFAULT_SEPARATORS))
+            assert count >= len(text) // 1000
+
+        return split
+
+    small_work = work(250_000 // len(unit) * 2)
+    large_work = work(1_000_000 // len(unit) * 2)
     # Without coverage, `large` measures 0.004-0.40 s; under coverage up to
     # about 2.2 s. The absolute bound only catches gross (e.g. quadratic)
     # regressions; the ratio below is the linearity check.
-    assert large < 10
+    assert fastest_normal(large_work) < 10
+    small, large = fastest(small_work, large_work)
     assert large / max(small, 1e-3) < 6  # 4x the input, at most 6x the time

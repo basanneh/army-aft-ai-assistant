@@ -7,7 +7,8 @@ frontend's Playwright configuration starts it, from ``backend/``::
 
 It cannot make a paid call: no Claude client is created, Anthropic settings are
 removed from the environment, and Python connections that leave this computer
-are refused. PostgreSQL itself refuses every write.
+are refused. Transactions are read-only by default, which prevents accidental
+writes; the database role could still write.
 
 Special questions (``e2e: ...``) select what the mock model returns. Every other
 question gets a normal answer.

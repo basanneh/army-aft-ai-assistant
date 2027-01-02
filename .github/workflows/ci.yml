@@ -1,0 +1,266 @@
+# Checks every pull request and main (AFT-026). See the README, "CI/CD".
+#
+# - No secrets: nothing here may need one. All model answers are simulated.
+# - Actions are pinned to full commit SHAs, tools to versions or digests.
+# - The evaluation holdout is never checked out.
+# - Nothing is published or deployed.
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ci-${{ github.ref }}
+  # A new push makes the older run of a pull request useless. Runs on main finish.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  UV_VERSION: 0.13.10
+
+jobs:
+  workflows:
+    name: Workflow checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - &checkout
+        name: Check out without the holdout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /*
+            !/backend/src/backend/evaluation/datasets/holdout/
+      - &no-holdout
+        name: Confirm that the holdout is absent
+        run: test ! -e backend/src/backend/evaluation/datasets/holdout
+      - name: actionlint, with ShellCheck
+        run: >
+          docker run --rm --network none --volume "$PWD:/repo:ro" --workdir /repo
+          rhysd/actionlint:1.7.12@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667
+          -color
+      - name: zizmor
+        run: >
+          docker run --rm --network none --volume "$PWD:/repo:ro"
+          ghcr.io/zizmorcore/zizmor:1.34.0@sha256:7f345fd799c6c70a228d2e32e36cd5cf679fd622bc4431bc9cd8a8c02cda27c3
+          --offline --persona pedantic /repo/.github/workflows
+      - name: ShellCheck for the CI scripts
+        run: >
+          docker run --rm --network none --volume "$PWD:/repo:ro" --workdir /repo
+          --entrypoint shellcheck
+          rhysd/actionlint:1.7.12@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667
+          --external-sources --source-path=SCRIPTDIR ci/integration-tests.sh ci/smoke-test.sh ci/check-images.sh ci/scan.sh
+
+  backend:
+    name: Backend
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - *checkout
+      - *no-holdout
+      - &uv
+        name: Install uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+          enable-cache: true
+          cache-dependency-glob: backend/uv.lock
+      - &python-packages
+        name: Install the locked dependencies
+        run: uv sync --locked
+        working-directory: backend
+      - name: Ruff lint
+        run: uv run --locked ruff check src tests ../ci
+        working-directory: backend
+      - name: Ruff format
+        run: uv run --locked ruff format --check src tests ../ci
+        working-directory: backend
+      # test_golden_datasets.py needs the holdout file and runs locally only.
+      - name: Unit tests with coverage
+        run: >
+          uv run --locked pytest -m "not timing"
+          --ignore tests/test_golden_datasets.py
+          --cov --cov-report=
+        working-directory: backend
+      - name: Report coverage
+        run: |
+          {
+            echo '### Backend coverage'
+            uv run --locked coverage report --format=total | sed 's/$/% (branches included)/'
+            echo '<details><summary>Files</summary>'
+            echo
+            uv run --locked coverage report --format=markdown
+            echo '</details>'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+        working-directory: backend
+
+  timing:
+    name: Algorithm timing
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - *checkout
+      - *no-holdout
+      - *uv
+      - *python-packages
+      # CPU time, alone on the runner and without coverage.
+      - name: Timing tests
+        run: uv run --locked pytest -m timing --ignore tests/test_golden_datasets.py --durations=10
+        working-directory: backend
+
+  frontend:
+    name: Frontend
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - *checkout
+      - *no-holdout
+      - &node
+        name: Install Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: frontend/.nvmrc
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - &node-packages
+        name: Install the locked dependencies
+        run: npm ci --no-audit --no-fund
+        working-directory: frontend
+      - name: ESLint
+        run: npm run lint
+        working-directory: frontend
+      - name: Prettier
+        run: npm run format:check
+        working-directory: frontend
+      - name: TypeScript
+        run: npm run typecheck
+        working-directory: frontend
+      - name: Unit tests
+        run: npm test
+        working-directory: frontend
+      - name: Production build
+        run: |
+          npm run build
+          test -s dist/index.html
+          test -s dist/.vite/license.md
+        working-directory: frontend
+
+  scan:
+    name: Dependency scan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - *checkout
+      - *no-holdout
+      - name: Test the scanner with synthetic credentials
+        run: python3 ci/test_scan.py
+      - name: Lockfiles, secrets and Dockerfiles
+        run: ci/scan.sh repository
+      # Sanitized by ci/scan_report.py. Trivy's own report is never kept.
+      - name: Keep the sanitized report
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: scan-repository
+          path: scan-reports/*.json
+          if-no-files-found: error
+          retention-days: 7
+
+  browser:
+    name: Browser tests
+    needs: [frontend]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - *checkout
+      - *no-holdout
+      - *node
+      - *node-packages
+      - name: Install the browsers of the locked Playwright version
+        run: npx --no-install playwright install --with-deps chromium firefox
+        working-directory: frontend
+      - name: Chromium, Firefox and touch
+        run: npm run test:e2e
+        working-directory: frontend
+      - name: Keep the report of a failed run
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: playwright-report
+          path: |
+            frontend/playwright-report/
+            frontend/test-results/
+          retention-days: 7
+
+  integration:
+    name: Database integration
+    needs: [backend]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - *checkout
+      - *no-holdout
+      - *uv
+      - *python-packages
+      - name: Migrations, retrieval, RAG and API on a temporary database
+        run: ci/integration-tests.sh
+
+  docker:
+    name: Docker images
+    needs: [workflows, backend, frontend]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - *checkout
+      - *no-holdout
+      - *uv
+      - *python-packages
+      - name: Build the API image
+        run: docker build --tag aft-ci-api backend
+      - name: Build the web image
+        run: docker build --tag aft-ci-web frontend
+      - name: Check the contents of the images
+        run: ci/check-images.sh aft-ci-api aft-ci-web
+      - name: Run and question the containers
+        run: ci/smoke-test.sh aft-ci-api aft-ci-web
+      # Both scans run, so one report shows all findings.
+      - name: Scan the API image
+        if: ${{ !cancelled() }}
+        run: ci/scan.sh image aft-ci-api
+      - name: Scan the web image
+        if: ${{ !cancelled() }}
+        run: ci/scan.sh image aft-ci-web
+      - name: Keep the sanitized reports
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: scan-images
+          path: scan-reports/*.json
+          if-no-files-found: error
+          retention-days: 7
