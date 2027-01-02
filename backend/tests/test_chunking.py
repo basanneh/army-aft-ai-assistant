@@ -8,12 +8,12 @@ import copy
 import hashlib
 import json
 import logging
-import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 import pytest
+from cpu_time import fastest
 from test_segmentation import FFFD, chapter_page, one_chapter, seg
 
 from backend.ingestion import (
@@ -654,6 +654,7 @@ def test_multi_chapter_documents_never_mix_sections() -> None:
         )
 
 
+@pytest.mark.timing
 @pytest.mark.slow
 @pytest.mark.parametrize(
     "unit",
@@ -663,13 +664,15 @@ def test_multi_chapter_documents_never_mix_sections() -> None:
 def test_pathological_documents_are_linear(unit: str) -> None:
     """Many boundaries in one long line or many sections stay linear."""
 
-    def seconds(chars: int) -> float:
+    def work(chars: int) -> Callable[[], None]:
         segmented = one_chapter(("# H\n" + unit * (chars // len(unit))).strip())
-        started = time.perf_counter()
-        document = chunk_document(segmented, SOURCE, FIXED)
-        assert len(document.warnings) <= 1000
-        return time.perf_counter() - started
 
-    small, large = seconds(250_000), seconds(1_000_000)
+        def chunk() -> None:
+            document = chunk_document(segmented, SOURCE, FIXED)
+            assert len(document.warnings) <= 1000
+
+        return chunk
+
+    small, large = fastest(work(250_000), work(1_000_000))
     assert large < 10
     assert large / max(small, 1e-3) < 6

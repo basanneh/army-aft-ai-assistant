@@ -16,6 +16,7 @@ from types import MappingProxyType
 from typing import Any
 
 import pytest
+from cpu_time import fastest
 
 from backend.ingestion import (
     CleanedDocument,
@@ -1093,9 +1094,9 @@ def test_logs_contain_statistics_only(
 def _measure(specs: Sequence[Pg]) -> tuple[float, int, SegmentedDocument]:
     cleaned = make_cleaned(specs)
     tracemalloc.start()
-    started = time.perf_counter()
+    started = time.process_time()
     segmented = segment_document(cleaned, SOURCE)
-    seconds = time.perf_counter() - started
+    seconds = time.process_time() - started
     peak = tracemalloc.get_traced_memory()[1]
     tracemalloc.stop()
     return seconds, peak, segmented
@@ -1130,6 +1131,7 @@ PATHOLOGICAL: dict[str, Callable[[], list[Pg]]] = {
 }
 
 
+@pytest.mark.timing
 @pytest.mark.slow
 @pytest.mark.parametrize("name", list(PATHOLOGICAL))
 def test_pathological_documents_are_bounded(name: str) -> None:
@@ -1144,18 +1146,14 @@ def test_pathological_documents_are_bounded(name: str) -> None:
     assert segmented.stats["owned_chars"] == text_chars
 
 
+@pytest.mark.timing
 @pytest.mark.slow
 def test_runtime_grows_linearly() -> None:
-    def run(count: int) -> float:
+    def work(count: int) -> Callable[[], object]:
         cleaned = make_cleaned([chapter_page(1, 1, _alternating(count))])
-        timings = []
-        for _ in range(2):
-            started = time.perf_counter()
-            segment_document(cleaned, SOURCE)
-            timings.append(time.perf_counter() - started)
-        return min(timings)
+        return lambda: segment_document(cleaned, SOURCE)
 
-    small, large = run(10_000), run(40_000)
+    small, large = fastest(work(10_000), work(40_000))
     assert large / small < 6, (small, large)
 
 

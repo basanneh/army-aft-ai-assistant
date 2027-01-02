@@ -71,7 +71,7 @@ So today, code that only reads processed JSON still loads AGPL code.
 **Partly implemented in AFT-011 (engineering only):**
 - **Step 2:** PyMuPDF imports are lazy, as described in the section 2 update. The eager imports in `backend/ingestion/__init__.py` remain, but no longer load PyMuPDF.
 - **Packaging:** `pymupdf` moved from `[project].dependencies` to a `pdf` dependency group. It is a default group, so `uv sync` and the ingestion CLI work as before, and a runtime environment can leave it out.
-- **Step 3:** the import guard exists as a test in the normal suite, not yet in CI. There is no CI workflow yet.
+- **Step 3:** the import guard exists as a test in the normal suite, and runs in CI since AFT-026.
 - **Not done:** separate distributions (step 1).
 
 **Update, AFT-025 (verified 2026-12-31):**

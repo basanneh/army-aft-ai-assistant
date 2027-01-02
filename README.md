@@ -25,8 +25,8 @@ not human-verified judge.
 It also has a React frontend
 with a responsive layout (FE-002) and a chat interface (FE-003) that calls the
 API (FE-004) and shows each answer's sources (FE-005), with browser tests
-(FE-006). Docker Compose can run all of it on one computer (AFT-025). Other
-application features are not yet implemented.
+(FE-006). Docker Compose can run all of it on one computer (AFT-025), and GitHub
+Actions checks every change (AFT-026). Other application features are not yet implemented.
 
 ## Technology Stack
 
@@ -90,6 +90,8 @@ application features are not yet implemented.
 ├── docker/postgres/initdb/ # Database initialization (pgvector, runtime role)
 ├── compose.yaml            # Database, and with the profile "app" the API and web page (local use only)
 ├── compose.mock.yaml       # Tests only: the same with a simulated language model
+├── .github/workflows/      # CI and the weekly security scan (AFT-026)
+├── ci/                     # Scripts of the CI jobs, which also run locally
 ├── .env.example            # Database settings template (copy to .env, never commit .env)
 ├── data/                   # Local data, git-ignored except .gitkeep files
 │   ├── raw/                # Source PDFs (place publications here)
@@ -188,13 +190,14 @@ use Vitest (`npm run test`) and Playwright (`npm run test:e2e`); see
 [frontend/README.md](frontend/README.md#testing).
 
 Pytest is configured in `pyproject.toml` to discover `test_*.py` files under
-`backend/tests/`. The registered markers are `unit`, `integration`, and `slow`.
+`backend/tests/`. The registered markers are `unit`, `integration`, `slow` and `timing`.
 Because `--strict-markers` is on, using any other marker fails the run.
 
 ```bash
 uv run pytest                      # Run all tests
 uv run pytest -m unit              # Run only unit tests
 uv run pytest -m "not slow"        # Skip slow tests
+uv run pytest -m timing            # Only the limits on algorithms' CPU time (AFT-026)
 uv run pytest --cov                # Run with a coverage report
 ```
 
@@ -1732,7 +1735,8 @@ wall-clock times (`large / small < 6`). Under CPU load it failed in 2 of about
 5 runs, on different cases (`many-sections`, `list`), and passed on the others
 and in the final full suite; the chunker was not changed. It is AFT-029
 technical debt (for example, take the minimum of several repeats, or measure
-CPU time instead of wall-clock time). AFT-011 did not change the test.
+CPU time instead of wall-clock time). AFT-011 did not change the test. **Resolved in
+AFT-026:** see [Timing tests](#timing-tests).
 
 **Timing tests under coverage (AFT-015 final verification, 2026-12-22).**
 In the full suite run with `--cov` (branch coverage) and every opt-in flag,
@@ -2665,7 +2669,7 @@ technical only. It does not resolve the AGPL or publication-rights questions
   historical top-5 rankings and against the runner's encode path.
 - The `pdf` and `embeddings` groups are uv dependency groups, not package
   extras; separate distributions or images are not built yet.
-- The import guard runs in the test suite; there is no CI workflow yet.
+- The import guard runs in the test suite, and in CI since AFT-026.
 - Configuration checks detect changes to the model's settings, not changes to
   its weights in memory; the weights are covered by the pinned revision.
 
@@ -2785,6 +2789,9 @@ docker compose stop      # stop, keep the container and data
 docker compose down      # remove the container and network; the data volume stays
 docker compose up -d --wait   # data and roles are still there
 ```
+
+These commands act on the database alone. If the application is running too, use
+the commands in [Containers](#containers-aft-025).
 
 The data lives in the named volume `army-aft_aft_pgdata`, which survives
 `down` and container recreation. **Nothing in this project deletes it.**
@@ -6263,10 +6270,16 @@ missing. `up` builds the images again when the code has changed.
 ```bash
 docker compose --profile app stop    # stop everything, the database included
 docker compose rm -sf api web        # remove the application, keep the database running
-docker compose down                  # remove all containers; the volumes stay
+docker compose --profile app down    # remove all containers; the volumes stay
 ```
 
-`down -v` also deletes the volumes, and with them the database.
+**Always name the profile.** Without `--profile app`, `docker compose down` removes
+only the database: `web` and `api` keep running, with the API key.
+
+> **Warning: `-v` destroys data.** `docker compose --profile app down -v` also deletes
+> the volumes: the **whole database** and the downloaded model. So does
+> `docker compose down -v`, for the database. There is no confirmation and no undo.
+> Never add `-v` just to stop the application.
 
 ### Models
 
@@ -6296,6 +6309,8 @@ use them. Its model is not downloaded.
 - **Nginx** forwards only `/api/`, so `/docs` is not reachable. It never sends a
   question twice, writes no access log and sets a Content Security Policy. Its error
   log can contain a request's address, never its body.
+- **Host names:** Nginx answers only as `localhost` and `127.0.0.1` (since AFT-026); see
+  [Protection against DNS rebinding](#protection-against-dns-rebinding).
 
 ### Health checks
 
@@ -6386,13 +6401,16 @@ recorded, no code under test changed, and load is the likely cause, not a proven
 other than the development machine.
 
 **Limitations:** tested on x86-64 Linux only. Base images and Nginx are pinned by
-digest, so security updates need a manual change of the digest. The images have known
-vulnerabilities, listed below.
+digest, so security updates need a manual change of the digest. The API image has known
+vulnerabilities without a fix, see below.
 
 ### Vulnerability scan (2 January 2027)
 
+**The state of AFT-025. AFT-026 fixed the findings with a fix in both images; see
+[Vulnerability policy](#vulnerability-policy) for the current results.**
+
 Scanned locally with Trivy 0.77.0, using its vulnerability database of 31 December
-2026. **Nothing has been fixed yet.** Trivy counts a vulnerability once for each
+2026. Trivy counts a vulnerability once for each
 affected package, so the number of different CVEs is lower.
 
 | Scanned | Critical | High | Medium | Low | Unknown | Fix available |
@@ -6414,10 +6432,203 @@ affected package, so the number of different CVEs is lower.
 - **Not assessed:** whether the application can be attacked through any of them.
   The PostgreSQL image was not scanned.
 
-**Planned in AFT-026:** a patched and pinned Nginx base image and a new scan of both
-images; scans in CI that fail on critical and high vulnerabilities with a fix; and a
-separate report of those without one, which need a risk review before any public
-deployment. Until then, keep the application on localhost.
+The findings without a fix need a risk review before any public deployment. Until
+then, keep the application on localhost.
+
+## CI/CD (AFT-026)
+
+GitHub Actions checks every pull request and every change on `main`. Nothing is
+published or deployed, and no step can make a paid call: no workflow has an API key,
+and every answer comes from `MockProvider`.
+
+```text
+workflow checks ─┐
+backend ─────────┼─→ docker images (build, contents, smoke test, scans)
+frontend ────────┘
+backend ──→ database integration        timing tests      (independent)
+frontend ─→ browser tests               dependency scan   (independent)
+```
+
+If a check fails, the jobs after it are skipped.
+
+| Job in [ci.yml](.github/workflows/ci.yml) | What it does | The same locally |
+| --- | --- | --- |
+| Workflow checks | actionlint, ShellCheck, zizmor (workflow security) | – |
+| Backend | Ruff lint and format, unit tests, coverage report | `cd backend && uv run pytest -m "not timing" --cov` |
+| Algorithm timing | the timing tests, alone and without coverage | `cd backend && uv run pytest -m timing` |
+| Frontend | ESLint, Prettier, TypeScript, unit tests, build | see [frontend/README.md](frontend/README.md#commands) |
+| Dependency scan | lockfiles, secrets, Dockerfiles | `ci/scan.sh repository` |
+| Browser tests | Chromium, Firefox and touch | `cd frontend && npm run test:e2e` |
+| Database integration | migrations, retrieval, RAG and API on a temporary PostgreSQL | `ci/integration-tests.sh` |
+| Docker images | builds both images, then the next four lines | `docker build -t aft-ci-api backend`<br>`docker build -t aft-ci-web frontend` |
+| – contents | no PDF libraries, evaluation data, credentials or root user | `ci/check-images.sh aft-ci-api aft-ci-web` |
+| – smoke test | questions through Nginx, refused host names, a stopped API | `ci/smoke-test.sh aft-ci-api aft-ci-web` |
+| – scans | vulnerabilities and secrets | `ci/scan.sh image aft-ci-api` |
+
+[security.yml](.github/workflows/security.yml) repeats the scans every Monday,
+because vulnerabilities are published without any change here. GitHub turns
+scheduled workflows off after 60 days without activity in a public repository.
+
+**The scripts are safe to run locally.** Each creates its own Compose project
+(`aft-ci-…`) with random passwords and ports and deletes it at the end. They ignore
+`.env` and never touch the project `army-aft` or its database. They need
+`backend/.venv` (`uv sync --locked`). The smoke test downloads the embedding model
+(129 MB), stores four synthetic passages and asks about them.
+
+### Verification (2 January 2027)
+
+**All results here are local,** from a copy without local changes, `.env` or the
+holdout. **No workflow had run on GitHub when this was written.** Actions-only
+behaviour is therefore unproven: runner speed, caches, the order of jobs, and that a
+failed check stops the jobs after it.
+
+| Check | Local result |
+| --- | --- |
+| Backend unit tests | 2,729 passed, 213 skipped (opt-in), 90% coverage |
+| Timing tests | 37 passed; see [Timing tests](#timing-tests) for the failures found before |
+| Database integration | 84 passed |
+| Frontend | 520 unit and 174 browser tests passed |
+| Image contents and smoke test | passed; the smoke test fails with the AFT-025 web image, as it should |
+| Scans | nothing blocks; the AFT-025 web image is blocked with 39 findings |
+| Bad formatting, a failing test | both commands return an error |
+
+### Workflow security
+
+- **Permissions:** read access to the code, nothing else. No repository secrets, no
+  `pull_request_target`, and Git credentials are not kept after the checkout. A pull
+  request from a fork therefore finds nothing to steal.
+- **Pinned:** GitHub Actions to full commit SHAs, tools and base images to versions and
+  digests. The runner image `ubuntu-24.04` is not pinned further; GitHub updates it.
+- **Trivy runs from its own pinned image,** not through its GitHub Action. That action
+  was compromised for a short time in March 2026 (GHSA-69fq-xp46-6x23).
+- **Caches** hold only downloaded uv and npm packages, keyed by the lockfiles.
+
+### Holdout
+
+CI never evaluates the holdout, and its files are **not checked out**. Every job
+confirms that. `tests/test_golden_datasets.py` therefore runs **only locally**, in the
+normal `uv run pytest`. It checks, without any retrieval or model:
+
+- the number, difficulty and category of the questions in both sets;
+- the review state of every question;
+- that the sets share no question, ID or evidence;
+- that each loader refuses the other set;
+- the evidence against the local cleaned publication (skipped if that is missing);
+- the recorded SHA-256 of both files.
+
+Run it after any change to the datasets, their checklists or their hashes here. Also
+local only, because CI has no copy of ATP 7-22.02: the tests over the real
+collection, and the browser suite `test:e2e:integration`.
+
+### Vulnerability policy
+
+| Finding | Result |
+| --- | --- |
+| Critical or high, **with a fix** | **fails** |
+| Critical or high, without a fix | reported separately; needs a **risk review before any public deployment** |
+| Suspected secret | **fails** |
+| Critical or high Dockerfile mistake | **fails** |
+| Medium, low, unknown | counted in the summary, details in the report file |
+
+Exceptions are in [ci/trivyignore.yaml](ci/trivyignore.yaml). Each names the exact
+rule and files, a reason and an expiry date, after which the scan fails again. Every
+report lists the exceptions it used.
+
+**Results on 2 January 2027** (local, Trivy 0.77.0, images without local changes):
+
+| Image | Critical | High | Medium | Low | Unknown |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Web, before | 5 | 34 | 36 | 60 | 0 |
+| **Web, now** | **0** | **0** | **0** | **0** | **0** |
+| API, before | 0 | 54 | 112 | 72 | 23 |
+| **API, now** | **0** | **54** | **107** | **71** | **23** |
+
+- **Web image:** the unprivileged Nginx image used before has had no release since
+  October 2026. The official `nginx:1.30.9-alpine-slim` replaces it and is made
+  unprivileged in [frontend/Dockerfile](frontend/Dockerfile). Four newer Alpine
+  packages are installed in exact versions. Alpine removes old versions, so this build
+  **will fail** one day; then move to a newer base image or update the versions.
+- **API image:** `pip` is removed. The 54 high findings are 17 CVEs in Debian packages
+  of the base image, without a fix from Debian. They were not analysed one by one.
+  Plan: the weekly scan fails as soon as a fix exists; then update the base image's
+  digest. A public deployment needs the risk review first.
+- **Lockfiles:** no critical or high findings. Six findings with a fix (four medium, two
+  low) are in `minimatch`, a development tool of the frontend. One medium finding,
+  without a fix, is in `bleach`, which comes with Jupyter.
+- **Exceptions in use:** one, for 11 matches in seven files of Anthropic's Python SDK.
+  Each was read: documentation of a setting, not a credential. Expires 2 April 2027.
+- **Not scanned:** the PostgreSQL image.
+
+### Protection against DNS rebinding
+
+The web page has no login, and a question costs money. Binding to localhost does not
+keep websites out: a site can point its own name at `127.0.0.1`, and the browser then
+treats the local application as that site. Nginx therefore answers only requests for
+`localhost` and `127.0.0.1`, with any port. Every other host name gets HTTP 421 and
+never reaches the API. The smoke test proves both, and fails with the image from
+AFT-025.
+
+This protects the **containers**. An API started directly with Uvicorn on port 8000
+has no such check.
+
+### Timing tests
+
+The timing tests check that **algorithms stay linear**. They do not measure how long a
+user waits; nothing in CI does.
+
+They compared elapsed time, so they also measured how busy the computer was: 8 of 87
+comparisons under load exceeded the limit of 6 (at most 7.97), the cause of the three
+failures in AFT-025. AFT-026 changed the measurement, **not the limits**:
+
+1. **CPU time instead of elapsed time.** It leaves out waiting: in the same 87
+   comparisons none exceeded the limit (at most 5.21).
+2. **The fastest of three runs, for tests that compare two sizes.** CPU time alone was
+   not enough: two comparisons still failed, at 6.03 and 6.43, because a processor
+   runs slower when its cores are shared. All three runs always happen, so this is
+   not a retry.
+
+| Measured with the final version (development machine) | Result |
+| --- | --- |
+| The 10 tests that compare two sizes, alone | 3 of 3 rounds passed |
+| The same with four busy processes on four threads | no ratio above 6; in 1 of 2 rounds one **absolute** limit failed (10.47 s, limit 10 s) |
+| All 37 timing tests | passed |
+| A splitter made quadratic on purpose | all 5 cases fail, at ratios from 14 to 17 |
+
+**Known technical debt (AFT-029): an absolute limit can still fail under full load,**
+because it depends on the speed of the machine. The failure above was
+`test_chunking.py::test_pathological_documents_are_linear[many-sections]`, with the
+limit `large < 10`. The limit was not raised and the test is not skipped. In CI the
+timing tests have a runner to themselves, but how fast that runner is has not been
+measured yet.
+
+The fastest of three runs has a limit of its own: it would not show a slowdown that
+happens only in some runs.
+
+The opt-in tests over the real publication still measure elapsed time.
+
+### Limitations
+
+- CI does not replace the local checks named under [Holdout](#holdout).
+- WebKit is not tested in CI (`npm run test:e2e:webkit` runs it locally).
+- Nothing requires these checks before a merge: branch protection is not configured.
+  If it is later, require every job. GitHub counts a **skipped** job as passed.
+- A dedicated read-only database role for mock runs is a future improvement. Today
+  transactions are only read-only by default.
+- Coverage is reported without a minimum.
+- The images are x86-64 only and are built without a cache.
+
+### Troubleshooting
+
+| Problem | What to do |
+| --- | --- |
+| Ruff or Prettier format fails | `cd backend && uv run ruff format src tests ../ci`, or `cd frontend && npm run format` |
+| `uv sync --locked` or `npm ci` fails | the lockfile does not match: run `uv lock` or `npm install` and commit the result |
+| The web image cannot install `busybox` or `zlib` | Alpine has replaced that version, see [Vulnerability policy](#vulnerability-policy) |
+| A scan fails without a change | a fix was published: update the package or the base image's digest |
+| A scan fails on an exception | it has expired: check the finding again before you renew it |
+| The smoke test fails at the model download | Hugging Face was not reachable or limits the runner: run the job again |
+| A browser test fails | download `playwright-report` from the run and open it with `npx playwright show-report` |
+| The application answers "421 Misdirected Request" | open it as `http://localhost:8080` or `http://127.0.0.1:8080` |
 
 ## RAG Evaluation (AFT-040)
 

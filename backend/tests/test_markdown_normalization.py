@@ -211,6 +211,7 @@ def test_idempotent_and_content_preserving_on_fuzzed_input() -> None:
         assert _only_whitespace_changed(text, once), repr(text)
 
 
+@pytest.mark.timing
 @pytest.mark.parametrize(
     "text",
     [
@@ -225,9 +226,9 @@ def test_idempotent_and_content_preserving_on_fuzzed_input() -> None:
     ids=["spaces", "long-line", "backticks", "fences", "indented", "pre", "list"],
 )
 def test_pathological_input_is_processed_in_linear_time(text: str) -> None:
-    started = time.perf_counter()
+    started = time.process_time()
     normalize_markdown(text)
-    assert time.perf_counter() - started < 3.0
+    assert time.process_time() - started < 3.0
 
 
 # ---------------------------------------------------------------------------
@@ -297,12 +298,13 @@ def test_extended_html_needs_at_most_three_spaces() -> None:
     assert protected_line_numbers("para\n    <!--\n# x", extended_html=True) == []
 
 
+@pytest.mark.timing
 @pytest.mark.parametrize(
     "text",
     ["<!--\n" * 200_000, "<!--" * 250_000, "<div>\n" * 200_000, "<?\n" * 200_000],
     ids=["comment-lines", "comment-run", "divs", "instructions"],
 )
 def test_extended_html_is_linear(text: str) -> None:
-    started = time.perf_counter()
+    started = time.process_time()
     protected_line_numbers(text, extended_html=True)
-    assert time.perf_counter() - started < 3.0
+    assert time.process_time() - started < 3.0

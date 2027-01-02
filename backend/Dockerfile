@@ -30,6 +30,8 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     --no-editable
 
 FROM base
+# Nothing is installed at run time, and pip has known vulnerabilities (AFT-026).
+RUN python -m pip uninstall --yes --quiet --root-user-action=ignore pip
 RUN groupadd --gid 10001 app \
     && useradd --uid 10001 --gid app --no-create-home --home-dir /tmp \
        --shell /usr/sbin/nologin app \

@@ -165,6 +165,7 @@ def test_iter_lines_matches_protected_line_numbering(text: str) -> None:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.timing
 @pytest.mark.parametrize(
     "line",
     [
@@ -182,10 +183,10 @@ def test_iter_lines_matches_protected_line_numbering(text: str) -> None:
          "emphasis", "setext"],
 )  # fmt: skip
 def test_pathological_lines_are_linear(line: str) -> None:
-    started = time.perf_counter()
+    started = time.process_time()
     heading = parse_atx_heading(line)
     if heading is not None:
         heading_title(heading.text)
     is_container_heading_like(line)
     is_setext_underline(line)
-    assert time.perf_counter() - started < 2.0
+    assert time.process_time() - started < 2.0

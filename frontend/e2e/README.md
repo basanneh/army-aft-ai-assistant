@@ -43,7 +43,10 @@ developer's backend with a real API key. These tests cannot reach it:
 | Everything else      | Goes to a proxy that does not exist, so a request that was not intercepted still cannot leave the computer |
 | WebKit container     | Has no network at all                                                                                      |
 | Integration API      | Creates no Claude client, removes Anthropic settings, and refuses connections to other computers           |
-| Integration database | Must be on this computer. PostgreSQL refuses writes, which is checked at startup                           |
+| Integration database | Must be on this computer. Transactions are read-only by default, which is checked at startup (see below)   |
+
+The read-only default prevents accidental writes only. It is a session setting, not a
+permission: the database role could still write.
 
 `network.e2e.ts` checks the browser layers. The integration tests also check that
 every answer came from the `mock` provider.

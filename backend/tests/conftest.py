@@ -14,6 +14,16 @@ import pytest
 from backend.ingestion import ExtractionResult, extract_pdf
 from backend.ingestion.pdf_extractor import ExtractorInfo, LayoutBox, PageText
 
+
+def pytest_configure(config: pytest.Config) -> None:
+    config.addinivalue_line(
+        "markers",
+        "timing: limits the CPU time of an algorithm (AFT-026). CPU time excludes "
+        "waiting for a busy computer, so these tests say nothing about latency. "
+        "CI runs them alone and without coverage, which slows Python down.",
+    )
+
+
 # Type of the factory returned by the ``make_pdf`` fixture.
 PdfFactory = Callable[..., Path]
 
