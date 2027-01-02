@@ -36,7 +36,10 @@ jobs:
       - name: Confirm that the holdout is absent
         run: test ! -e backend/src/backend/evaluation/datasets/holdout
       # Every scan runs, also after a failed one.
+      - name: Test the scanner with synthetic credentials
+        run: python3 ci/test_scan.py
       - name: Scan the repository
+        if: ${{ !cancelled() }}
         run: ci/scan.sh repository
       - name: Build and scan the API image
         if: ${{ !cancelled() }}
@@ -48,10 +51,12 @@ jobs:
         run: |
           docker build --tag aft-ci-web frontend
           ci/scan.sh image aft-ci-web
-      - name: Keep the full reports
+      # Sanitized by ci/scan_report.py. Trivy's own reports are never kept.
+      - name: Keep the sanitized reports
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: scan-reports
-          path: scan-reports/
+          path: scan-reports/*.json
+          if-no-files-found: error
           retention-days: 30

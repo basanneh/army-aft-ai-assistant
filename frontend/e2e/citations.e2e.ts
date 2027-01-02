@@ -183,6 +183,10 @@ test("the reference used last is remembered while About is shown", async ({
   await assistant.reply(1).reference(1, 1).click();
 
   await assistant.goTo("About");
+  // Without this, Back can undo the address before About is ever drawn.
+  await expect(
+    page.getByRole("region", { name: "About this assistant" }),
+  ).toBeFocused();
   await page.goBack();
   await expect(assistant.conversation).toBeFocused();
 

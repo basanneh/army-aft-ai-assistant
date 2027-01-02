@@ -172,14 +172,18 @@ jobs:
     steps:
       - *checkout
       - *no-holdout
+      - name: Test the scanner with synthetic credentials
+        run: python3 ci/test_scan.py
       - name: Lockfiles, secrets and Dockerfiles
         run: ci/scan.sh repository
-      - name: Keep the full report
+      # Sanitized by ci/scan_report.py. Trivy's own report is never kept.
+      - name: Keep the sanitized report
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: scan-repository
-          path: scan-reports/
+          path: scan-reports/*.json
+          if-no-files-found: error
           retention-days: 7
 
   browser:
@@ -252,10 +256,11 @@ jobs:
       - name: Scan the web image
         if: ${{ !cancelled() }}
         run: ci/scan.sh image aft-ci-web
-      - name: Keep the full reports
+      - name: Keep the sanitized reports
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: scan-images
-          path: scan-reports/
+          path: scan-reports/*.json
+          if-no-files-found: error
           retention-days: 7

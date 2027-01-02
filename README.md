@@ -6457,7 +6457,7 @@ If a check fails, the jobs after it are skipped.
 | Backend | Ruff lint and format, unit tests, coverage report | `cd backend && uv run pytest -m "not timing" --cov` |
 | Algorithm timing | the timing tests, alone and without coverage | `cd backend && uv run pytest -m timing` |
 | Frontend | ESLint, Prettier, TypeScript, unit tests, build | see [frontend/README.md](frontend/README.md#commands) |
-| Dependency scan | lockfiles, secrets, Dockerfiles | `ci/scan.sh repository` |
+| Dependency scan | tests the scanner, then lockfiles, secrets, Dockerfiles | `python3 ci/test_scan.py`, `ci/scan.sh repository` |
 | Browser tests | Chromium, Firefox and touch | `cd frontend && npm run test:e2e` |
 | Database integration | migrations, retrieval, RAG and API on a temporary PostgreSQL | `ci/integration-tests.sh` |
 | Docker images | builds both images, then the next four lines | `docker build -t aft-ci-api backend`<br>`docker build -t aft-ci-web frontend` |
@@ -6477,20 +6477,33 @@ scheduled workflows off after 60 days without activity in a public repository.
 
 ### Verification (2 January 2027)
 
-**All results here are local,** from a copy without local changes, `.env` or the
-holdout. **No workflow had run on GitHub when this was written.** Actions-only
-behaviour is therefore unproven: runner speed, caches, the order of jobs, and that a
-failed check stops the jobs after it.
+**The results in this table are local,** from a copy without local changes, `.env` or
+the holdout.
 
 | Check | Local result |
 | --- | --- |
 | Backend unit tests | 2,729 passed, 213 skipped (opt-in), 90% coverage |
 | Timing tests | 37 passed; see [Timing tests](#timing-tests) for the failures found before |
 | Database integration | 84 passed |
-| Frontend | 520 unit and 174 browser tests passed |
+| Frontend | 520 unit tests passed; 262 browser tests passed, WebKit included |
 | Image contents and smoke test | passed; the smoke test fails with the AFT-025 web image, as it should |
+| Images made wrong on purpose | all blocked: `/root/.env`, `/root/credentials`, root as user, a synthetic credential in the history, a failing `docker history` |
+| Secret scanner | 26 of 26 checks with synthetic credentials passed |
 | Scans | nothing blocks; the AFT-025 web image is blocked with 39 findings |
 | Bad formatting, a failing test | both commands return an error |
+
+**On GitHub, the first run failed** (pull request #46, commit `7153760`, before the
+corrections above). Six of eight jobs passed, including the images and the database.
+
+- **Browser tests:** 173 passed, one failed (`citations.e2e.ts`, "the reference used
+  last is remembered while About is shown"). The same failure was reproduced locally:
+  the test went back 8 ms after following the link to About, before About was drawn.
+  The application was right; the test now waits for About.
+- **Algorithm timing:** 36 passed, one failed
+  (`test_segmentation.py::test_runtime_grows_linearly`): four times the input took 6.46
+  times the CPU time, limit 6. The cause is **under investigation**. No limit was changed.
+
+Not proven on GitHub: a successful run, and that a failed check stops the jobs after it.
 
 ### Workflow security
 
@@ -6501,6 +6514,15 @@ failed check stops the jobs after it.
   digests. The runner image `ubuntu-24.04` is not pinned further; GitHub updates it.
 - **Trivy runs from its own pinned image,** not through its GitHub Action. That action
   was compromised for a short time in March 2026 (GHSA-69fq-xp46-6x23).
+- **Published reports are sanitized.** Trivy's own report can contain the text around a
+  secret, and an image's history and environment. It stays in a temporary folder that
+  is always deleted. [ci/scan_report.py](ci/scan_report.py) copies only approved fields
+  (rule, severity, file, line, package, versions), and hides unusual file names. If
+  anything has an unexpected form, the job fails and nothing is published.
+- **Images are inspected as root,** because only root can read folders such as `/root`.
+  The inspection has no network, no mounts and a read-only file system. That both
+  images run as an ordinary user by default is checked separately. An image's history
+  is never printed, and if it cannot be read the job fails.
 - **Caches** hold only downloaded uv and npm packages, keyed by the lockfiles.
 
 ### Holdout
@@ -6534,6 +6556,19 @@ Exceptions are in [ci/trivyignore.yaml](ci/trivyignore.yaml). Each names the exa
 rule and files, a reason and an expiry date, after which the scan fails again. Every
 report lists the exceptions it used.
 
+**What the secret scan covers.** By default Trivy skips secrets in tests, Markdown,
+examples, `vendor` and installed packages.
+[ci/trivy-secret.yaml](ci/trivy-secret.yaml) turns off all 13 of these built-in
+exclusions, and `ci/test_scan.py` proves it with random credentials made during the
+test. Limits:
+
+- It finds **known patterns**, such as the keys of large providers. An ordinary password
+  or an unknown format is not found.
+- It does not read binary files, except compiled Python.
+- It does not read Git history, only the current files. Locally, that includes new files
+  that Git does not ignore.
+- After an update of Trivy, compare its built-in exclusions with the list again.
+
 **Results on 2 January 2027** (local, Trivy 0.77.0, images without local changes):
 
 | Image | Critical | High | Medium | Low | Unknown |
@@ -6548,15 +6583,22 @@ report lists the exceptions it used.
   unprivileged in [frontend/Dockerfile](frontend/Dockerfile). Four newer Alpine
   packages are installed in exact versions. Alpine removes old versions, so this build
   **will fail** one day; then move to a newer base image or update the versions.
-- **API image:** `pip` is removed. The 54 high findings are 17 CVEs in Debian packages
+- **API image:** `pip` is removed, and `ensurepip` with its bundled copy of `pip`, so
+  neither Python can install it again offline. Both are gone from the **file system of a
+  container**, not from the image: the layers of the base image still contain them, and
+  anyone with the image can extract them. The counts did not change. The 54 high findings are 17 CVEs in Debian packages
   of the base image, without a fix from Debian. They were not analysed one by one.
   Plan: the weekly scan fails as soon as a fix exists; then update the base image's
   digest. A public deployment needs the risk review first.
 - **Lockfiles:** no critical or high findings. Six findings with a fix (four medium, two
   low) are in `minimatch`, a development tool of the frontend. One medium finding,
   without a fix, is in `bleach`, which comes with Jupyter.
-- **Exceptions in use:** one, for 11 matches in seven files of Anthropic's Python SDK.
-  Each was read: documentation of a setting, not a credential. Expires 2 April 2027.
+- **Exceptions in use:** two, both until 2 April 2027. Every match was read.
+  - 11 matches in seven files of Anthropic's Python SDK: documentation of a setting,
+    not a credential.
+  - Two matches in one file of Hugging Face's `transformers` and its compiled copy: a
+    **real token, but not ours**. Hugging Face publishes it for its own test server.
+    This project never uses it. It was found only after the exclusions were turned off.
 - **Not scanned:** the PostgreSQL image.
 
 ### Protection against DNS rebinding
@@ -6598,8 +6640,8 @@ failures in AFT-025. AFT-026 changed the measurement, **not the limits**:
 because it depends on the speed of the machine. The failure above was
 `test_chunking.py::test_pathological_documents_are_linear[many-sections]`, with the
 limit `large < 10`. The limit was not raised and the test is not skipped. In CI the
-timing tests have a runner to themselves, but how fast that runner is has not been
-measured yet.
+timing tests have a runner to themselves. The failure of the first run there was another
+one, a ratio; see [Verification](#verification-2-january-2027).
 
 The fastest of three runs has a limit of its own: it would not show a slowdown that
 happens only in some runs.
@@ -6625,6 +6667,7 @@ The opt-in tests over the real publication still measure elapsed time.
 | `uv sync --locked` or `npm ci` fails | the lockfile does not match: run `uv lock` or `npm install` and commit the result |
 | The web image cannot install `busybox` or `zlib` | Alpine has replaced that version, see [Vulnerability policy](#vulnerability-policy) |
 | A scan fails without a change | a fix was published: update the package or the base image's digest |
+| A scan says "no report was made", or nothing was published | Trivy failed or its report has an unexpected form; run `python3 ci/test_scan.py` |
 | A scan fails on an exception | it has expired: check the finding again before you renew it |
 | The smoke test fails at the model download | Hugging Face was not reachable or limits the runner: run the job again |
 | A browser test fails | download `playwright-report` from the run and open it with `npx playwright show-report` |

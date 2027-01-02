@@ -17,3 +17,14 @@ secrets:
       - /app/.venv/lib/python3.12/site-packages/anthropic/types/beta/beta_managed_agents_agent.py
       - /app/.venv/lib/python3.12/site-packages/anthropic/types/beta/beta_managed_agents_session_agent.py
       - /app/.venv/lib/python3.12/site-packages/anthropic/types/beta/beta_managed_agents_session_thread_agent.py
+  - id: hugging-face-access-token
+    # Read on 2027-01-02. This is a real token, but not ours: Hugging Face publishes it
+    # in the source of transformers for its own test server (hub-ci.huggingface.co), with
+    # the comment "only usable on the sandboxed CI instance". This project never uses it.
+    # The installed file is identical to the public one at tag v5.27.1 (compared on
+    # 2027-01-02). The .pyc file is the compiled testing_utils.py.
+    statement: Public test token of Hugging Face in the transformers package
+    expired_at: 2027-04-02
+    paths:
+      - /app/.venv/lib/python3.12/site-packages/transformers/testing_utils.py
+      - /app/.venv/lib/python3.12/site-packages/transformers/__pycache__/testing_utils.cpython-312.pyc
