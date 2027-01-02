@@ -4,7 +4,7 @@ import itertools
 from collections.abc import Callable
 
 import pytest
-from cpu_time import fastest
+from cpu_time import fastest, fastest_normal
 
 from backend.ingestion.chunking_strategies import (
     CONFIG_ID_HEX_CHARS,
@@ -233,11 +233,11 @@ def test_recursive_is_linear_on_pathological_text(unit: str) -> None:
 
         return split
 
-    small, large = fastest(
-        work(250_000 // len(unit) * 2), work(1_000_000 // len(unit) * 2)
-    )
+    small_work = work(250_000 // len(unit) * 2)
+    large_work = work(1_000_000 // len(unit) * 2)
     # Without coverage, `large` measures 0.004-0.40 s; under coverage up to
     # about 2.2 s. The absolute bound only catches gross (e.g. quadratic)
     # regressions; the ratio below is the linearity check.
-    assert large < 10
+    assert fastest_normal(large_work) < 10
+    small, large = fastest(small_work, large_work)
     assert large / max(small, 1e-3) < 6  # 4x the input, at most 6x the time

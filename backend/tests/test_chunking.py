@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from cpu_time import fastest
+from cpu_time import fastest, fastest_normal
 from test_segmentation import FFFD, chapter_page, one_chapter, seg
 
 from backend.ingestion import (
@@ -673,6 +673,7 @@ def test_pathological_documents_are_linear(unit: str) -> None:
 
         return chunk
 
-    small, large = fastest(work(250_000), work(1_000_000))
-    assert large < 10
+    small_work, large_work = work(250_000), work(1_000_000)
+    assert fastest_normal(large_work) < 10
+    small, large = fastest(small_work, large_work)
     assert large / max(small, 1e-3) < 6

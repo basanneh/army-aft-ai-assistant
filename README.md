@@ -6482,7 +6482,7 @@ the holdout.
 
 | Check | Local result |
 | --- | --- |
-| Backend unit tests | 2,729 passed, 213 skipped (opt-in), 90% coverage |
+| Backend unit tests | 2,739 passed, 213 skipped (opt-in), 90% coverage |
 | Timing tests | 37 passed; see [Timing tests](#timing-tests) for the failures found before |
 | Database integration | 84 passed |
 | Frontend | 520 unit tests passed; 262 browser tests passed, WebKit included |
@@ -6492,18 +6492,19 @@ the holdout.
 | Scans | nothing blocks; the AFT-025 web image is blocked with 39 findings |
 | Bad formatting, a failing test | both commands return an error |
 
-**On GitHub, the first run failed** (pull request #46, commit `7153760`, before the
-corrections above). Six of eight jobs passed, including the images and the database.
+**On GitHub, the first two runs of pull request #46 failed** (commits `7153760` and
+`59182f1`). Six and then seven of the eight jobs passed.
 
 - **Browser tests:** 173 passed, one failed (`citations.e2e.ts`, "the reference used
   last is remembered while About is shown"). The same failure was reproduced locally:
   the test went back 8 ms after following the link to About, before About was drawn.
   The application was right; the test now waits for About.
-- **Algorithm timing:** 36 passed, one failed
+- **Algorithm timing:** 36 passed, one failed, in both runs
   (`test_segmentation.py::test_runtime_grows_linearly`): four times the input took 6.46
-  times the CPU time, limit 6. The cause is **under investigation**. No limit was changed.
+  and 7.43 times the CPU time, limit 6. The cause was Python's garbage collector, see
+  [Timing tests](#timing-tests). No limit was changed.
 
-Not proven on GitHub: a successful run, and that a failed check stops the jobs after it.
+For later results, see the checks of the pull request.
 
 ### Workflow security
 
@@ -6628,23 +6629,49 @@ failures in AFT-025. AFT-026 changed the measurement, **not the limits**:
    not enough: two comparisons still failed, at 6.03 and 6.43, because a processor
    runs slower when its cores are shared. All three runs always happen, so this is
    not a retry.
+3. **No garbage collection inside a comparison.** Garbage is collected before each of
+   the runs, outside the measurement, and Python's collector is paused during it. Its
+   earlier state is then restored, also after an error.
 
-| Measured with the final version (development machine) | Result |
+**Absolute limits still include the collector.** They are measured separately, in normal
+execution, with the same limits as before.
+
+**Why the collector is paused.** It made linear algorithms fail on GitHub. Measured on 2
+January 2027 in two diagnostic runs with three runners each (Intel and AMD):
+
+| Large input compared with small, limit 6 | Collector on | Collector paused |
+| --- | --- | --- |
+| `test_runtime_grows_linearly`, in the whole timing suite | 3.79, 6.36, 6.44, 6.45, 7.10, 9.43 | 4.07 to 4.17 (6 runs) |
+| `many-sections` in `test_chunking.py` | 4.97, 5.06, 6.03, 6.11 | 4.03 to 4.13 (6 runs) |
+| All 10 comparisons | 3.76 to 9.43 | 3.30 to 4.22 |
+
+- A full collection checks **every** live object of the process. When the test starts,
+  there are about 340,000, mostly from earlier tests. A small run sometimes avoided a
+  full collection and a large one never did. Taking the fastest run then compared one
+  without this cost with one that had it.
+- The algorithm is linear: for four times the input it executes 3.98 times as many
+  operations, the same on every machine, and needs four times the memory.
+- Neither the processor nor its cache was the cause: with the collector paused, all
+  machines gave nearly the same ratio.
+
+| Measured on the development machine | Result |
 | --- | --- |
-| The 10 tests that compare two sizes, alone | 3 of 3 rounds passed |
-| The same with four busy processes on four threads | no ratio above 6; in 1 of 2 rounds one **absolute** limit failed (10.47 s, limit 10 s) |
-| All 37 timing tests | passed |
-| A splitter made quadratic on purpose | all 5 cases fail, at ratios from 14 to 17 |
+| All 37 timing tests, final version | passed |
+| The splitter made quadratic on purpose, final version | all 5 cases fail, at ratios from 11.7 to 16.5 |
+| Segmentation made quadratic on purpose, final version | fails, at a ratio of 12.6 |
+| Four busy processes on four threads, **before point 3** | no ratio above 6; in 1 of 2 rounds one **absolute** limit failed (10.47 s, limit 10 s) |
 
 **Known technical debt (AFT-029): an absolute limit can still fail under full load,**
 because it depends on the speed of the machine. The failure above was
 `test_chunking.py::test_pathological_documents_are_linear[many-sections]`, with the
 limit `large < 10`. The limit was not raised and the test is not skipped. In CI the
-timing tests have a runner to themselves. The failure of the first run there was another
-one, a ratio; see [Verification](#verification-2-january-2027).
+timing tests have a runner to themselves.
 
-The fastest of three runs has a limit of its own: it would not show a slowdown that
-happens only in some runs.
+**Also open (AFT-029): which tests leave so many objects alive.** They make every full
+collection in the test process slower. This was not investigated.
+
+**What the comparisons cannot show:** the cost of garbage collection, for example if a
+change creates many more objects, and a slowdown that happens only in some runs.
 
 The opt-in tests over the real publication still measure elapsed time.
 
